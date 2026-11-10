@@ -1,0 +1,9 @@
+[package]
+name = "weaver-pager"
+version = "0.1.0"
+edition = "2021"
+description = "MoE expert pager: pinned blob store and stage-decoupled NVMe->VRAM ring"
+
+[[bin]]
+name = "bench-ring"
+path = "src/bin/bench_ring.rs"

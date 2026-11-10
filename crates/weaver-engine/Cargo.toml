@@ -1,0 +1,13 @@
+[package]
+name = "weaver-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Weaver inference engine: multi-family transformer forward, KV cache, paged MoE experts"
+
+[dependencies]
+weaver-model = { path = "../weaver-model" }
+weaver-pager = { path = "../weaver-pager" }
+
+[[bin]]
+name = "weaver"
+path = "src/bin/weaver.rs"

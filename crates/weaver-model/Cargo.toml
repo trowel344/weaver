@@ -1,0 +1,9 @@
+[package]
+name = "weaver-model"
+version = "0.1.0"
+edition = "2021"
+description = "Weaver model core: config, safetensors, MoE router and expert dispatch"
+
+[[bin]]
+name = "route-trace"
+path = "src/bin/route_trace.rs"
