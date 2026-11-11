@@ -93,7 +93,7 @@ impl Model {
     /// A 30B-A3B checkpoint is 29B parameters of expert weights; no machine here
     /// can hold them as f32, and a pager cannot stream them if they were already
     /// materialized. So the dense half (attention, router, norms, embedding) loads
-    /// normally and experts come from an [`expert::ExpertSource`] instead.
+    /// normally and experts come from an [`ExpertSource`] instead.
     pub fn load_dense(dir: impl AsRef<Path>) -> io::Result<Loaded> {
         Self::load_with(dir, false)
     }

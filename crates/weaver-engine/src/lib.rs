@@ -3,14 +3,24 @@
 //! Layers, top to bottom:
 //!
 //! * [`math`] — f32 kernels (matvec, RMSNorm, RoPE, softmax).
-//! * [`cfg`] — normalizes every family's `config.json` into one shape.
+//! * [`mod@cfg`] — normalizes every family's `config.json` into one shape.
 //! * [`weights`] — resolves each family's tensor names into layer structs.
-//! * [`attn`] — GQA and MLA attention with a KV cache.
+//! * [`attn`] — GQA, MLA and GatedDeltaNet attention with a KV cache.
 //! * [`moe`] — MoE block: route, group, dispatch through an [`expert::ExpertSource`].
 //! * [`model`] — the decoder stack, prefill and decode.
 //! * [`gen`] — sampling and the generation loop.
 //!
-//! Nothing here is per-family: a family is a set of *flags* in [`cfg`], and the
+//! And the pieces they lean on:
+//!
+//! * [`expert`] — where an expert's weights come from: resident, paged, or 4-bit.
+//! * [`gpu`] — VRAM-resident weights and the device GEMV, when there is a card.
+//! * [`kvtier`] — the KV cache's own tiering between host memory and the device.
+//! * [`tokenizer`] — the byte-pair tokenizer.
+//! * [`gptq`] — reading GPTQ-quantized checkpoints.
+//! * [`par`] — the thread pool and the cost-balanced split.
+//! * [`predict`] — the next-layer transition oracle the pager reads ahead with.
+//!
+//! Nothing here is per-family: a family is a set of *flags* in [`mod@cfg`], and the
 //! tensor names are resolved by trying every known spelling.
 
 pub mod attn;
