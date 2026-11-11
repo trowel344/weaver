@@ -1,0 +1,120 @@
+//! The CUDA backend: the real device.
+//!
+//! `build.rs` compiles `bench/weaver_gpu.cu` and defines `cfg(cuda)` only when
+//! nvcc is there, so this file exists only in a CUDA build; the CPU-only build
+//! gets `super::stub` instead, which answers the same surface with "no GPU".
+//!
+//! What lives here is the device's *own* machinery: the lifecycle (is there a
+//! card, how much memory, allocate, copy, free) and the re-exports of the
+//! four pieces that do the work:
+//!
+//! * `ffi` — the raw C++ shim. One declaration per kernel, one caller each.
+//! * `mirror` — the resident-weight mirror: which host tensors are on the card.
+//! * `kernels` — the GEMV kernels themselves.
+//! * `kv` — the device KV mirror, for long-context decode.
+//! * `prof` — where the time goes, by category.
+
+mod ffi;
+mod kernels;
+mod kv;
+mod mirror;
+mod prof;
+
+pub use kernels::{
+    gemv, gemv_bf16, q4_gemv, q4_gemv_batch, q4_gemv_batch_x, q4_gemv_expert, q4_matvec,
+    q4_matvec_bf16, q4_register, q4_register_bf16,
+};
+pub use kv::{attn_bytes, attn_decode};
+pub use mirror::{alias, resident, resident_bytes, to_bf16, upload, upload_bf16, upload_bf16_raw};
+pub use prof::{
+    prof_names, prof_totals, PROF_BATCH, PROF_BATCH_X, PROF_BF16, PROF_CATS, PROF_COPY, PROF_F32,
+    PROF_Q4_DENSE, PROF_Q4_EXPERT,
+};
+
+use std::sync::OnceLock;
+
+use ffi::{wg_alloc, wg_copy_in, wg_copy_out, wg_count, wg_free, wg_init, wg_last_error, wg_mem_info, wg_sync};
+
+/// Device count, 0 when there is no usable GPU.
+pub fn device_count() -> i32 {
+    unsafe { wg_count() }
+}
+
+static READY: OnceLock<bool> = OnceLock::new();
+
+pub fn init() -> bool {
+    *READY.get_or_init(|| unsafe { wg_init(0) == 0 })
+}
+
+pub fn last_error() -> String {
+    unsafe {
+        let p = wg_last_error();
+        if p.is_null() {
+            "unknown".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// `(free, total)` device memory in bytes.
+pub fn mem_info() -> Option<(i64, i64)> {
+    let (mut f, mut t) = (0i64, 0i64);
+    let rc = unsafe { wg_mem_info(&mut f, &mut t) };
+    (rc == 0).then_some((f, t))
+}
+
+pub fn sync() {
+    unsafe {
+        wg_sync();
+    }
+}
+
+/// Allocate device memory owned by the caller (the pager's expert slots).
+///
+/// Returns a raw device address. Slots are allocated once and refilled; a
+/// `cudaMalloc` per 2.4 MB expert miss would cost more than the disk read.
+pub fn alloc(bytes: usize) -> Option<u64> {
+    if bytes == 0 || !init() {
+        return None;
+    }
+    let p = unsafe { wg_alloc(bytes) };
+    (!p.is_null()).then_some(p as u64)
+}
+
+pub fn free_ptr(p: u64) {
+    if p != 0 {
+        unsafe { wg_free(p as *mut u8) }
+    }
+}
+
+/// Host → device copy into an existing slot.
+pub fn copy_in(dst: u64, src: &[u8]) -> bool {
+    if dst == 0 || src.is_empty() {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    let rc = unsafe { wg_copy_in(dst as *mut u8, src.as_ptr(), src.len()) };
+    prof::prof_add(prof::PROF_COPY, t0.elapsed().as_nanos() as u64, src.len());
+    rc == 0
+}
+
+/// Device → host copy, the return leg of [`copy_in`].
+///
+/// The KV tier demotes whole conversations into device memory and has to be
+/// able to bring them back; without this the "VRAM tier" could only ever be
+/// a write-only parking lot, so a promoted blob would silently fall through
+/// to the disk copy instead of being fast.
+pub fn copy_out(dst: &mut [u8], src: u64) -> bool {
+    if src == 0 || dst.is_empty() {
+        return false;
+    }
+    let rc = unsafe { wg_copy_out(dst.as_mut_ptr(), src as *const u8, dst.len()) };
+    rc == 0
+}
+
+pub fn release_all() {
+    mirror::release_mirrors();
+    kernels::release_q4();
+    kv::attn_release();
+}
