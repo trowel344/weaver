@@ -163,6 +163,113 @@ Gate B is a **floor, not a target**. It may never be relaxed to make a speed cha
 
 ---
 
+## Gate C — quality
+
+A 4-bit path must stay in the same quality band as the best 4-bit inference out there.
+Not the best possible, but good.
+
+The bar is stated as **perplexity against the same model in f32**, on a fixed corpus, so
+it is a number and not an adjective:
+
+| | gate |
+|---|---|
+| corpus | wikitext-2-raw-v1 test, first 2048 tokens (see `bench/QUALITY.md`) |
+| the engine's f32 PPL | must equal HuggingFace's f32 PPL (≤ 0.005 absolute) |
+| a 4-bit path's PPL | **≤ +8% over f32** |
+| suite | `bench/gate.sh` Gate C, zero failures |
+
+The +8% is set from a GPTQ-class reference: GPTQ 4-bit (group 128, act-order, Marlin
+kernel) costs **+5.3%** on Qwen2.5-0.5B, so the bar sits above what the best 4-bit
+implementation achieves and far below what round-to-nearest costs.
+
+Status: **FAIL, and this is the point.** Measured 2026-11-11, one corpus, one model:
+
+| implementation | PPL | vs f32 |
+|---|---|---|
+| HuggingFace f32 | 9.4014 | — |
+| **Weaver f32** | **9.4014** | 0.0% |
+| GPTQ 4-bit (g128) — the bar | 9.8998 | +5.3% |
+| Weaver dense half at 4 bits, head at f32 | 11.8472 | +26.0% |
+| Weaver dense half at 4 bits (default) | 12.5043 | +33.0% |
+
+Two things this settles. **The engine is exact** — Weaver's f32 PPL equals HuggingFace's
+to four decimals, so the speed gates are measuring the right thing and there is no
+hidden quality drift under them. **The dense 4-bit path is not in the GPTQ band and is
+not close**, and the cause is known: the dense quantizer is plain round-to-nearest
+(`weaver_pager::q4::quantize_row`), while GPTQ picks each rounding to minimize the
+layer's *output* error. The expert container already avoids this by copying GPTQ
+nibbles bit for bit (`gptq::repack`); the dense half dequantizes to f32 and
+re-quantizes, throwing away the rounding that was already paid for.
+
+So **P2-1 is not optional**: until the dense half is quantized with error compensation,
+the 4-bit dense path is not shippable quality, whatever it does for speed.
+
+Not measured, and named so it is not mistaken for covered: the int4 *expert* path
+(no MoE fixture was scored), any model other than Qwen2.5-0.5B, generation quality
+(this is a likelihood, not coherence), and the 35 B hybrid. `bench/QUALITY.md` carries
+the full list.
+
+---
+
+## The backlog
+
+Every open item, with its bar, its measured value and what is in the way. An item with
+no bar is not an item — it is a wish. A bar that is already met is closed.
+
+Ordered by leverage, not by ease. "Leverage" means: how much of the *purpose* line
+("run models that do not fit in this box's RAM and VRAM, at a speed worth using") moves
+if this lands.
+
+| # | item | bar | measured | status |
+|---|---|---|---|---|
+| **P2-1** | Dense half quantized with **error compensation**, not round-to-nearest | ≤ +8% PPL vs f32 (Gate C) | +33.0% | **open — the only item that blocks a shippable 4-bit path** |
+| **P2-2** | Score the int4 **expert** path against the same corpus | ≤ +8% PPL, on a MoE fixture | not measured | open — needs a small MoE fixture |
+| **P2-3** | 2-bit cold expert tier | MB/token 91 → ≤55, wait ≤30 ms, PPL within Gate C | 91 MB/token | open — format work with a quality question attached |
+| **P2-4** | Prefill scan inner loop | 16k turn 63 s → ≤45 s | 63 s | open — the scan runs at ~12% of AVX2 peak |
+| **P2-5** | Expert GEMV (V2-A) | ≤15 ms/token | 17.64 ms | partial — three theories killed by measurement |
+| **P2-6** | `rope_scaling`: `linear`, `dynamic`, `longrope` | parity vs HF on a fixture | `yarn` only | open — correctness, not speed |
+| **P2-7** | MLA caches the compressed latent (absorption) | KV bytes ↓, logits unchanged | expanded | open — equivalent math, more cache bytes |
+| **P2-8** | The real 16B target (V2-C, M4) | ≥70% of the resident baseline | never run | blocked — the checkpoint is not on this disk |
+| **P2-9** | The KV tier's record loss on an interrupted `take` | no record is ever destroyed | **data loss** | open — a real bug, fix staged |
+
+### Notes on individual items
+
+**P2-1 is the one that matters.** The 4-bit dense path is what buys the VRAM that buys
+the expert cache that buys the hit rate — it is upstream of most of the speed work. And
+it currently fails the quality bar by a factor of five. The fix is a calibration pass in
+the packer, not a change to the container format: the expert path already has the
+lossless GPTQ repack (`gptq::repack`), and the dense half needs the same discipline
+applied to a checkpoint that is not already GPTQ-quantized.
+
+**P2-3 is the biggest *speed* lever** and it carries a quality question, which is why
+Gate C exists now rather than after it. `DESIGN.md` §10.3 ranks bit-width above every
+I/O trick ("halving cold-expert precision is a 2× on the slowest tier"), but halving
+the bits halves the headroom too, so it cannot be attempted without a bar to measure
+against.
+
+**P2-9 is a bug, not a feature.** Found by running the 16k measurement: `take` deleted
+the record's only on-disk copy, the write-back was not atomic, and a header-only
+validation accepted the resulting truncated file. A killed process therefore destroys
+the conversation. The fix (atomic write, length check, recover an interrupted take) is
+staged in `git stash` and needs a decision before it is applied.
+
+### Rules that apply to every item
+
+- A bar is a **measured number**. Not "it runs", not "feels right".
+- Speed changes are A/B'd **back-to-back in one session**. Run-to-run spread on this
+  box is wide — the same binary at the same slot count measured 9.2 to 11.4 tok/s — and
+  it is clock, page-cache and thermal state, not code.
+- Every item ends with a **re-run of Gate B**. It is a floor.
+- Every item that touches the 4-bit path ends with a **re-run of Gate C**.
+- A negative result with a number attached is **kept, not deleted**. The prefetch
+  predictor that ran at 2% precision and made decode 2.4× slower is still in the tree
+  behind an off-by-default flag, because the mechanism is what a better predictor would
+  plug into.
+- Work that moves no bar **is not v1 work**, and saying so is not a failure of the
+  work — it is the file working.
+
+---
+
 ## Phase 2 — after v1 (opened 2026-11-09)
 
 v1 is the two gates above and nothing else, and both pass. The arbiter points here now. Same
@@ -340,11 +447,19 @@ bench/gate.sh
 
 Runs every gate that can run on this box, prints per-model ratios, exits non-zero if any
 fails. A2 and V3-A need checkpoints that are too big to be repo artifacts, so each prints NOT
-RUN instead of counting as a pass. The check is **green**, last full run 2026-11-10 exit 0:
-A1 2.2-2.7x / 1.1-1.4x, B 121 tests, A2 9.2-12.9 tok/s at 90.1-93.5% disk-free, V3-A
-11.3-13.1 tok/s at 89.7-94.1% with 86.6-89.3 s of 2048-token prefill, and its
-long-context kernel gated separately (synthetic KV, no checkpoint needed, <= 1.5 ms/layer
-at 18k). A single run's numbers are what the bars are checked
+RUN instead of counting as a pass.
+
+**Gate C (quality) fails today and the script now says so.** The 4-bit dense path costs
++33% perplexity against a +8% bar, because the dense quantizer is round-to-nearest and
+the bar is set by GPTQ-class 4-bit at +5.3%. That is P2-1, and it is the one open item
+that blocks shipping a 4-bit dense path at all. The failure is loud on purpose: the
+number is printed, the bar is printed, and the verdict is FAIL.
+
+The check was **green** on 2026-11-10 (before Gate C existed): A1 2.2-2.7x / 1.1-1.4x,
+B 121 tests, A2 9.2-12.9 tok/s at 90.1-93.5% disk-free, V3-A 11.3-13.1 tok/s at
+89.7-94.1% with 86.6-89.3 s of 2048-token prefill, and its long-context kernel gated
+separately (synthetic KV, no checkpoint needed, <= 1.5 ms/layer at 18k). A single run's
+numbers are what the bars are checked
 against; the ranges are the same binaries measured on different days and at different
 card temperatures, and the spread is clock, page-cache and thermal state, not code — which is why
 every speed change here is A/B'd inside one session rather than compared across runs. The low
@@ -355,6 +470,11 @@ A/B separated the drop from card temperature, so it is recorded as unexplained.
 That A2 number depends on the whole card being free — see the caveat above — and
 `WEAVER_A2_TPS_MIN` / `WEAVER_A2_HIT_MIN` / `WEAVER_DENSE_Q4=0` are there to measure a
 change against the same bar.
+
+Gate C's own knobs: `WEAVER_Q_FIXTURE` (the model to score, default
+`target/hf/Qwen2.5-0.5B`) and `WEAVER_Q_PPL_MAX_DELTA` (the bar, default `0.08`). The
+fixture must be a model whose tokenizer the harness can find; `bench/QUALITY.md` says
+where.
 
 
 ## V3: a second architecture — Qwen3.5 hybrid (GatedDeltaNet)
