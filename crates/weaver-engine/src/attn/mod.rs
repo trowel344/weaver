@@ -1,0 +1,75 @@
+//! Attention: GQA (most families), MLA (DeepSeek) and GatedDeltaNet.
+//!
+//! The KV cache is flat f32 per layer. Layouts differ by kind — GQA stores
+//! `[pos][kv_head][head_dim]`, MLA stores expanded `[pos][head][qk_nope]`,
+//! `[pos][head][v_head]` plus the shared `[pos][qk_rope]` key — and each
+//! implementation indexes its own. That is deliberate: one cache type, two
+//! indexings, no trait dispatch in the inner loop.
+//!
+//! # The submodules
+//!
+//! * `cache` — the per-layer cache and the conversation epoch that keeps the
+//!   device mirror from serving one conversation's keys to another.
+//! * `gqa` — grouped-query attention: the common case, and the one with the
+//!   host scan that the device kernel is checked against.
+//! * `mla` — multi-head latent attention: the DeepSeek layout, where the KV
+//!   cache holds a low-rank latent and the rope key beside it.
+//! * `gdn` — GatedDeltaNet: linear attention with a recurrent state instead of
+//!   a KV cache.
+//!
+//! [`Attn`] is the façade the decoder stack talks to; it picks the mixer and
+//! forwards to it.
+
+mod cache;
+#[cfg(test)]
+mod fixtures;
+mod gdn;
+mod gqa;
+mod mla;
+
+pub use cache::{KvCache, LayerCache, ATTN_GPU_MIN};
+pub use gdn::Gdn;
+pub use gqa::Gqa;
+pub use mla::Mla;
+pub(crate) use cache::next_epoch;
+
+use crate::cfg::ArchConfig;
+use crate::math::W;
+
+/// The three attention mixers, one per family of checkpoints.
+pub enum Attn {
+    Gqa(Gqa),
+    Mla(Mla),
+    Gdn(Gdn),
+}
+
+impl Attn {
+    pub fn forward(&self, cfg: &ArchConfig, cache: &mut LayerCache, x: &[f32], n: usize) -> Vec<f32> {
+        match self {
+            Attn::Gqa(g) => g.forward(cfg, cache, x, n),
+            Attn::Mla(m) => m.forward(cfg, cache, x, n),
+            Attn::Gdn(d) => d.forward(cfg, cache, x, n),
+        }
+    }
+
+    pub fn n_params(&self) -> u64 {
+        let sum = |v: &W| v.len() as u64;
+        let vsum = |v: &Vec<f32>| v.len() as u64;
+        let opt = |v: &Option<Vec<f32>>| v.as_ref().map_or(0, |v| v.len() as u64);
+        match self {
+            Attn::Gqa(g) => {
+                sum(&g.q) + opt(&g.q_b) + sum(&g.k) + opt(&g.k_b) + sum(&g.v) + opt(&g.v_b)
+                    + sum(&g.o) + opt(&g.q_norm) + opt(&g.k_norm)
+            }
+            Attn::Mla(m) => {
+                sum(&m.q_a) + vsum(&m.q_a_norm) + sum(&m.q_b)
+                    + sum(&m.kv_a) + vsum(&m.kv_a_norm) + sum(&m.kv_b) + sum(&m.o)
+            }
+            Attn::Gdn(d) => {
+                sum(&d.in_qkv) + sum(&d.in_z) + sum(&d.in_b) + sum(&d.in_a)
+                    + vsum(&d.conv) + vsum(&d.dt_bias) + vsum(&d.a_log) + vsum(&d.norm)
+                    + sum(&d.out_proj)
+            }
+        }
+    }
+}
