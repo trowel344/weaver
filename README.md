@@ -1,0 +1,193 @@
+# Weaver
+
+An inference engine for Mixture-of-Experts models that do not fit in this machine's RAM
+or VRAM, aimed at one box: an RTX 4060 Laptop (8 GiB), 15 GiB of DDR4, an NVMe drive,
+and a Linux/CUDA toolchain.
+
+The problem it exists to solve: a 4-bit 30B-class MoE is ~15 GB of expert weights
+against 8 GiB of VRAM and 15 GiB of RAM. Weaver keeps the *hot set* of experts in
+VRAM and streams the rest off the drive, then hides the streaming behind the compute.
+A 35B hybrid that needs 34.7 B parameters runs here at ~13 tok/s, and the 30B Qwen3
+MoE at ~10-12 tok/s, cold, from disk.
+
+It is not a chat app, not a server, and not portable. It emits tokens.
+
+---
+
+## Quick start
+
+```bash
+# Build (CUDA optional — without nvcc it builds a CPU-only binary)
+cargo build --release --offline
+
+# Run every gate that can run on this box
+bench/gate.sh
+```
+
+`bench/gate.sh` is the single check. It runs the test suite, compares decode speed
+against a torch bf16 baseline, and — when the large checkpoints are present on disk —
+decodes a 30B MoE and a 35B hybrid from cold. Gates whose checkpoints are absent print
+`NOT RUN` and never count as a pass. It exits non-zero if any gate fails.
+
+Requires no network and no crates.io access: the workspace has **zero external
+dependencies**. JSON parsing, safetensors reading, byte-level BPE, f16/bf16 conversion,
+and the whole CUDA FFI are hand-written.
+
+---
+
+## What is in here
+
+| Path | What it is |
+|---|---|
+| `crates/weaver-pager` | Storage tier. The `O_DIRECT` blob container, the int4 expert format, the reader/consumer ring. |
+| `crates/weaver-model` | Model core. Config parsing, safetensors, the router, and the dispatch oracle the kernels are checked against. |
+| `crates/weaver-engine` | The engine. Attention (GQA/MLA/GatedDeltaNet), the MoE block, the GPU FFI, the tiered KV cache, and the binaries. |
+| `bench/` | The CUDA kernels (`weaver_gpu.cu`), the gate script, and the Python reference oracles that produce the HF comparison data. |
+| `DESIGN.md` | *How* it works and why — the mechanics, the measurements, the failed theories. |
+| `GOALS.md` | *Whether it is done* — the gates, the bars, the status of each. |
+
+`DESIGN.md` says how; `GOALS.md` says whether. If they disagree, `GOALS.md` is the
+arbiter: if a change does not move a number in `GOALS.md`, it is not finished work.
+
+---
+
+## The two design rules that shape everything
+
+**1. Architecture-agnostic means config-driven.** There is no `if model_name == ...`
+anywhere. A family is a set of flags in `ArchConfig`, and tensor names are resolved by
+trying every known spelling. MLA is detected by *property* (`kv_lora_rank` present),
+not by a list of model names to maintain. `Shards::unused()` surfaces tensors nobody
+consumed, because an unconsumed tensor usually means a mis-detected architecture.
+
+**2. The CPU path always works.** Every feature degrades cleanly with no CUDA device
+present; `gpu.rs` carries a complete non-CUDA implementation behind `cfg(not(cuda))`.
+The GPU is required to be *fast*, never to be *present*.
+
+---
+
+## How a token gets computed
+
+At batch 1, decode is bandwidth-bound and nothing else matters until the token time
+drops below ~10 ms:
+
+```
+t_token  =  B_resident / 260 GB/s   +   B_streamed / 12.5 GB/s
+```
+
+`B_resident` is weight bytes already in VRAM, `B_streamed` is weight bytes crossing
+PCIe. A resident byte costs ~21x less than a streamed one, which makes **hit rate the
+only dial that matters** — and hit rate is a property of routing locality, not of cache
+size. Everything in the cache policy exists to serve that sentence.
+
+The loop, per layer:
+
+1. **Route.** The router picks `top_k` experts per token, stably (ties broken by
+   expert index, so cache statistics do not move between runs).
+2. **Announce.** The whole layer's expert set is published to the pager at once, so
+   every miss of that layer is issued together rather than one at a time.
+3. **Stream.** Reader threads `pread` the missing expert blobs (`O_DIRECT`, one blob
+   per layer/expert) and copy them into VRAM slots.
+4. **Compute, in arrival order.** The engine consumes experts as they land, so
+   compute overlaps the reads still in flight. Experts are grouped by id, so an expert
+   is read once per layer no matter how many tokens selected it.
+5. **Decode** proceeds when the layer's last expert has arrived.
+
+Attention is one of three mixers, chosen per layer from the config: GQA, MLA, or
+GatedDeltaNet (linear attention with a fixed-size recurrent state and no KV cache at
+all). Long contexts hand the attention row to the GPU, where the KV already lives.
+
+---
+
+## The 4-bit format
+
+Experts are stored groupwise-quantized at 4 bits, one blob per (layer, expert), so a
+miss is a single `pread` and a single DMA — no scatter-gather, nothing computed on the
+miss path.
+
+The nibbles are **biased by 8** (`value = (nibble - 8) * scale`), which is exactly GPTQ's
+encoding for symmetric checkpoints. That is deliberate: it lets `pack-q4` copy a GPTQ
+payload **bit for bit** without re-quantizing, instead of paying a second rounding on
+29 B of expert weights. Dequantization is fused into the dot product — f32 weights are
+never materialized.
+
+---
+
+## Running it
+
+```bash
+# Pack a checkpoint into what the pager reads
+cargo run --release --offline -p weaver-engine --bin pack_q4 -- \
+    --src <hf-dir> --dense target/qwen30b/dense --container target/qwen30b/experts.q4
+
+# Decode a 30B-class MoE from disk, cold
+WEAVER_GPU=1 ./target/release/bench_a2 target/qwen30b/dense target/qwen30b/experts.q4 auto 64 32
+
+# Talk to the 35B hybrid
+./target/release/weaver_chat target/ornith35b/dense target/ornith35b/experts.q4 --prompt "why is the sky blue"
+
+# Inspect a checkpoint's architecture
+./target/release/weaver inspect <hf-dir>
+```
+
+### Environment knobs
+
+Most of these exist because a measurement forced one.
+
+| Variable | Effect |
+|---|---|
+| `WEAVER_GPU=1` | Enable the CUDA path. |
+| `WEAVER_PROF=1` | Print the per-stage split of a token (where the milliseconds actually go). |
+| `WEAVER_DENSE_Q4=1` | Store the dense half at 4 bits instead of bf16. Frees ~2 GiB of VRAM, which buys ~900 expert slots: hit rate 81% -> 90%, decode 6.4 -> 10.0 tok/s. Opt-in because it reshuffles a quarter of the top-100 logits. |
+| `WEAVER_HOST_BF16=1` | Narrow host weights to bf16 (lossless for a bf16 checkpoint). |
+| `WEAVER_ATTN_GPU=0` | Force the host attention scan, so the two paths stay comparable inside one binary. |
+| `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |
+| `WEAVER_RAM_GIB=auto\|N` | Host-RAM tier for experts. Off by default; at this size it measured a net loss. |
+| `WEAVER_PREFETCH=m` | Speculative expert prefetch. Off by default — it measured *slower* (see `GOALS.md` V2-B). |
+| `WEAVER_ODIRECT=0` | Bypass `O_DIRECT`. Measured slower; the page cache is a tax here. |
+| `WEAVER_THREADS=N` | Host threads for the attention scan and matvecs. |
+
+---
+
+## Testing
+
+```bash
+cargo test --release --offline
+```
+
+124 tests. The interesting ones are the oracles rather than the unit tests:
+
+- **`tests/reference.rs`** compares the engine's logits against HuggingFace
+  `transformers` at *every position*, on 8 families, at ≤1e-4 relative error. The
+  reference data comes from `bench/ref_logits.py`. A missing dump is a **failure**,
+  not a skip — a green suite must never mean "nothing was tested".
+- **`tests/families.rs`** checks four properties per family on real tiny checkpoints:
+  loads with zero unconsumed tensors, prefill responds to the prompt, incremental
+  decode equals batched prefill, and paged experts equal resident ones.
+- **`tests/qwen35.rs`** exercises the GatedDeltaNet hybrid path on a synthetic
+  checkpoint, including that a linear layer carries recurrent state and *no* KV cache.
+
+Gate B is a **floor, not a target**: it may never be relaxed to let a speed change
+land.
+
+---
+
+## Status
+
+v1 is closed — both original gates pass. Phase 2 is open and is tracked in
+`GOALS.md`, which is the file to read for what is next.
+
+The interesting part of this repository is not the code, it is the measurement record.
+`GOALS.md` and `DESIGN.md` keep theories that were *killed by measurement* — the
+prefetch predictor that ran at 2% precision and made decode 2.4x slower, the expert
+kernel shapes that lost to the simpler one, the RAM tier that cost more than it saved.
+They are kept rather than deleted, because the mechanism they left behind is what any
+better predictor would plug into, and because a negative result with a number attached
+is worth more than a silence.
+
+---
+
+## Reference
+
+- `GOALS.md` — the gates, the bars, the status of each, and what phase 2 still owes.
+- `DESIGN.md` — the mechanics and every measurement behind them.
+- `bench/gate.sh` — the one command that checks the whole thing.
