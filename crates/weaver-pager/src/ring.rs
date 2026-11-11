@@ -9,13 +9,13 @@
 //! per expert miss.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::align::AlignedBuf;
-use crate::sink::SinkKind;
+use crate::sink::{Sink, SinkKind};
 use crate::store::Container;
 
 /// A slot in flight: the buffer plus which blob it currently holds.
@@ -162,13 +162,7 @@ pub fn run_pipelined(
         let done_c = Arc::clone(&done);
         handles.push(thread::spawn(move || {
             let mut sink = kind.make(blob_bytes);
-            while let Ok(job) = full_rx.recv() {
-                sink.consume(&job.buf, blob_bytes);
-                done_c.fetch_add(1, Ordering::Relaxed);
-                if free_tx.send(job).is_err() {
-                    return;
-                }
-            }
+            drain_full(full_rx, free_tx, sink.as_mut(), blob_bytes, &done_c);
         }));
     }
 
@@ -186,7 +180,94 @@ pub fn run_pipelined(
     }
 }
 
+/// Consumer stage: drain the "full" queue into the sink, handing slots back
+/// to the "free" pool.
+///
+/// The hand-back (`free_tx.send`) fails as soon as the producer is gone, and
+/// the producer is gone exactly once it has handed over its last job — which
+/// is *before* the consumer has necessarily drained the queue. So a failed
+/// hand-back must not stop the consumer: stopping there strands whatever is
+/// still buffered in the full queue, and those blobs are never consumed. The
+/// ring would then silently under-report the work it did, and the caller would
+/// treat the missing experts as a short read.
+///
+/// The loop therefore ends only when the producer's sender is dropped *and*
+/// the queue is empty, i.e. when every blob the producer handed over has been
+/// consumed. The slots that cannot be handed back are dropped with the queue,
+/// which is harmless: they are simply not recycled.
+///
+/// This cannot block indefinitely. The pool, the queue and the producer's hand
+/// hold a fixed number of slots, so the consumer can only block on a full pool
+/// while the producer is alive to drain it, and the producer can only block on
+/// a full queue while the consumer is alive to drain it.
+fn drain_full(
+    full_rx: Receiver<Job>,
+    free_tx: SyncSender<Job>,
+    sink: &mut dyn Sink,
+    blob_bytes: usize,
+    done: &AtomicU64,
+) {
+    while let Ok(job) = full_rx.recv() {
+        sink.consume(&job.buf, blob_bytes);
+        done.fetch_add(1, Ordering::Relaxed);
+        // A failed hand-back means the producer is gone. Keep draining.
+        let _ = free_tx.send(job);
+    }
+}
+
 /// Host memory the ring holds, which is RAM the expert cache cannot use.
 pub fn ring_bytes(store: &Container, threads: usize, queue: usize) -> usize {
     store.blob_bytes() * threads * queue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sink::SinkKind;
+
+    /// The consumer must not abandon the queue when the producer is gone.
+    ///
+    /// This is the termination condition of the ring, exercised without any
+    /// timing: the producer hands over three jobs, then dies (it drops both the
+    /// full queue's sender and the free pool's receiver). The consumer's
+    /// hand-back therefore fails on the very first job it tries to return.
+    ///
+    /// A consumer that stops there consumes 1 of 3 jobs and silently drops the
+    /// other two; the ring then reports fewer blobs than it was asked for.
+    /// The correct behaviour is to drain the queue to the end — 3 of 3.
+    #[test]
+    fn consumer_drains_the_queue_after_the_producer_exits() {
+        const N: u32 = 3;
+        let (full_tx, full_rx) = sync_channel::<Job>(N as usize);
+        let (free_tx, free_rx) = sync_channel::<Job>(N as usize);
+
+        // The pool starts with one slot per queue entry, as in `run_pipelined`.
+        for idx in 0..N {
+            free_tx
+                .send(Job {
+                    buf: AlignedBuf::new(4096),
+                    idx,
+                })
+                .unwrap();
+        }
+
+        // The producer takes every slot, fills it and pushes it, then exits.
+        for idx in 0..N {
+            let mut job = free_rx.recv().unwrap();
+            job.idx = idx;
+            full_tx.send(job).unwrap();
+        }
+        drop(full_tx);
+        drop(free_rx);
+
+        let done = AtomicU64::new(0);
+        let mut sink = SinkKind::Discard.make(4096);
+        drain_full(full_rx, free_tx, sink.as_mut(), 4096, &done);
+
+        assert_eq!(
+            done.load(Ordering::Relaxed),
+            N as u64,
+            "jobs still queued when the producer exited were stranded"
+        );
+    }
 }

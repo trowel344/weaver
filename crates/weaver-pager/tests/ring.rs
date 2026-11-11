@@ -88,3 +88,33 @@ fn degenerate_sizes_do_not_hang() {
     assert_eq!(s.blobs, 1);
     std::fs::remove_file(&path).ok();
 }
+
+/// The ring's termination condition, over many runs.
+///
+/// The producer exits as soon as it has handed over its last blob — which is
+/// *before* the consumer has necessarily drained the queue. A consumer that
+/// treats "the producer is gone" as "stop now" strands whatever is still
+/// queued, and the ring under-reports the blobs it consumed. The window is
+/// narrow (one scheduling quantum), so this hammers the ring over several
+/// shapes: every run must report every blob.
+#[test]
+fn pipelined_never_strands_a_blob() {
+    let (path, store) = make("strand", 64);
+    // (threads, queue): wide-and-deep, one-slot, and single-reader shapes.
+    for (threads, queue) in [(8, 3), (16, 1), (1, 1), (2, 8)] {
+        for i in 0..100 {
+            let s = ring::run_pipelined(
+                Arc::clone(&store),
+                SinkKind::Discard,
+                threads,
+                queue,
+                reversed(64),
+            );
+            assert_eq!(
+                s.blobs, 64,
+                "threads={threads} queue={queue} run={i} stranded a blob"
+            );
+        }
+    }
+    std::fs::remove_file(&path).ok();
+}
