@@ -319,6 +319,25 @@ impl Model {
         let before = crate::gpu::resident_bytes();
         let hidden = self.cfg.hidden;
         let n = std::cell::Cell::new(0usize);
+        // The tied token table is the logits head *and* the embedding, and it is
+        // the largest tensor in a small model by a wide margin (136 M of 494 M
+        // parameters here). Quantizing it is what makes the dense half cheap,
+        // but it is also the single worst thing to do to the quality: it is the
+        // one projection every token goes through twice, and the table is
+        // *tied*, so one rounding error corrupts the embedding and the output
+        // projection at once.
+        //
+        // `WEAVER_HEAD_BITS` chooses what it costs:
+        //   4 (default) -- quantize it with everything else.
+        //   0           -- leave it at full width on the device.
+        //
+        // Measured on Qwen2.5-0.5B, wikitext-2 (see `bench/QUALITY.md`):
+        // leaving the head alone is worth several points of perplexity, and
+        // it costs VRAM proportional to the table.
+        let head_bits = std::env::var("WEAVER_HEAD_BITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
         let put = |w: &W, rows: usize, cols: usize| {
             if rows == 0 || cols == 0 || w.len() != rows * cols {
                 return;
@@ -336,11 +355,13 @@ impl Model {
         // A host-resident embedding is a row lookup, never a projection, so there
         // is nothing to gain from registering it — and it would cost VRAM. A tied
         // table is the logits head and does get converted.
-        if self.tied {
-            put(&self.embed, self.cfg.vocab, hidden);
-        }
-        if !self.tied {
-            put(&self.lm_head, self.cfg.vocab, hidden);
+        if head_bits == 4 {
+            if self.tied {
+                put(&self.embed, self.cfg.vocab, hidden);
+            }
+            if !self.tied {
+                put(&self.lm_head, self.cfg.vocab, hidden);
+            }
         }
         for l in &self.layers {
             match &l.attn {

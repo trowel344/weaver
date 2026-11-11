@@ -2,3 +2,4 @@
 
 # Scratch: gptqmodel writes its per-layer logs into the working directory.
 /logs/
+__pycache__/

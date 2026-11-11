@@ -173,6 +173,63 @@ else
   echo "  pack one with: pack_q4 --src <hf dir> --dense $V3_DENSE --container $V3_CONT"
 fi
 
+# Gate C — quality. The speed gates above measure how fast a token comes out; this
+# one measures whether the token is worth having. A 4-bit path must not cost more
+# than a bounded amount of perplexity against the f32 model on the same corpus.
+#
+# The bar is set from a GPTQ-class reference (bench/QUALITY.md): GPTQ 4-bit on
+# Qwen2.5-0.5B costs +5.3% PPL over f32, so the bar sits at +8% -- above the best
+# 4-bit implementation and far below what round-to-nearest costs (+26%).
+#
+# Two numbers are checked:
+#   * the engine's f32 PPL must match HuggingFace's f32 PPL, or the speed gates are
+#     measuring a model that is quietly wrong;
+#   * the 4-bit PPL must be within the bar.
+#
+# The 4-bit leg needs the GPU (the dense half is quantized onto the card) and takes
+# about a minute; the f32 leg runs on the CPU and takes longer. A missing fixture
+# prints NOT RUN and never counts as a pass.
+echo "=== Gate C: quality (perplexity vs f32) ==="
+Q_FIXTURE=${WEAVER_Q_FIXTURE:-target/hf/Qwen2.5-0.5B}
+Q_PPL_MAX_DELTA=${WEAVER_Q_PPL_MAX_DELTA:-0.08}
+if [ -d "$Q_FIXTURE" ]; then
+  if python3 bench/ref_ppl.py --model "$Q_FIXTURE" >"$log" 2>&1; then
+    ref=$(sed -n 's/^ppl: \([0-9.]*\).*/\1/p' "$log")
+    printf '  %-18s %8s  (HF f32 reference)\n' "ppl f32 (HF)" "${ref:-?}"
+  else
+    echo "  ref_ppl.py failed:"; tail -3 "$log" | sed 's/^/  /'; fail=1
+  fi
+  if ./target/release/bench_ppl "$Q_FIXTURE" >"$log" 2>&1; then
+    eng=$(sed -n 's/^decode: ppl \([0-9.]*\).*/\1/p' "$log")
+    printf '  %-18s %8s  (Weaver f32; must match HF)\n' "ppl f32 (Weaver)" "${eng:-?}"
+    if [ -n "${ref:-}" ] && [ -n "${eng:-}" ]; then
+      awk -v a="$eng" -v b="$ref" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(d<=0.005)}' || {
+        echo "  GATE C: FAIL (Weaver f32 ppl ${eng} != HF f32 ppl ${ref}; the engine and the reference are scoring different things)"
+        fail=1
+      }
+    fi
+  else
+    echo "  bench_ppl failed:"; tail -3 "$log" | sed 's/^/  /'; fail=1
+  fi
+  if WEAVER_GPU=1 WEAVER_DENSE_Q4=1 ./target/release/bench_ppl "$Q_FIXTURE" >"$log" 2>&1; then
+    q4=$(sed -n 's/^decode: ppl \([0-9.]*\).*/\1/p' "$log")
+    printf '  %-18s %8s  (target <= %s over f32)\n' "ppl dense-4bit" "${q4:-?}" "+$Q_PPL_MAX_DELTA"
+    if [ -n "${ref:-}" ] && [ -n "${q4:-}" ]; then
+      awk -v g="$q4" -v b="$ref" -v m="$Q_PPL_MAX_DELTA" 'BEGIN{exit !((g-b)/b<=m)}' || {
+        echo "  GATE C: FAIL (dense-4bit ppl ${q4} is more than +${Q_PPL_MAX_DELTA} over f32 ${ref}; see bench/QUALITY.md)"
+        fail=1
+      }
+    else
+      echo "  GATE C: FAIL (no parseable perplexity from the 4-bit run)"
+      fail=1
+    fi
+  else
+    echo "  4-bit leg failed (no GPU?):"; tail -3 "$log" | sed 's/^/  /'; fail=1
+  fi
+else
+  echo "  NOT RUN: no quality fixture at $Q_FIXTURE"
+fi
+
 # The other half of V3-A: fused decode attention at 18k. Synthetic KV, so it runs
 # without the 35B — and it is where a regression would hide, because the host scan
 # it replaced was 5x slower and still works. The probe asserts parity against the
@@ -199,7 +256,7 @@ fi
 
 rm -f "$log" "$log.speed"
 if [ "$fail" -eq 0 ]; then
-  echo "VERDICT: PASS (every gate that could run: A1 beat torch bf16, B agreed with HF on 8 families, A2 30B MoE from disk, V3-A 35B hybrid)"
+  echo "VERDICT: PASS (every gate that could run: A1 beat torch bf16, B agreed with HF on 8 families, C quality within the perplexity bar, A2 30B MoE from disk, V3-A 35B hybrid)"
 else
   echo "VERDICT: FAIL"
 fi

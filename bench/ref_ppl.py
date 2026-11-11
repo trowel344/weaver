@@ -152,6 +152,38 @@ def corpus_text():
     return "\n\n".join(kept), len(rows), len(kept)
 
 
+def score_nll(logits, ids, chunk=64):
+    """Sum the negative log-likelihood of `ids[1:]` under `logits[:-1]`.
+
+    The naive form -- one f64 log-softmax over every position -- is
+    `[rows, vocab]` in float64, which for a 2048-token slice of a 152k vocab
+    is 2.5 GB of *intermediate*, and it OOMs an 8 GiB card with a quantized
+    model already resident. It does not have to be materialized: the
+    log-softmax of a row is only needed at the target's index, and
+
+        log p(t) = logit[t] - logsumexp(logits)
+
+    so one row at a time is enough. The rows are still summed in f64 -- the
+    f32 log-softmax is good to ~1e-4 in the mean NLL, which is visible in the
+    fourth digit of the PPL -- but the vocabulary axis is walked in chunks, so
+    the peak allocation is `chunk x vocab` rather than `rows x vocab`.
+
+    Returns (sum of NLL, number of scored positions).
+    """
+    tgt = ids[1:].to(logits.device)
+    total = 0.0
+    n = tgt.numel()
+    rows = logits[0] if logits.dim() == 3 else logits
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        block = rows[start:stop].double()
+        lse = torch.logsumexp(block, dim=-1)
+        picked = block.gather(1, tgt[start:stop].view(-1, 1)).squeeze(1)
+        total += float((lse - picked).sum().item())
+        del block, lse, picked
+    return total, n
+
+
 def load_model(model_dir, quant):
     cfg = AutoConfig.from_pretrained(model_dir, local_files_only=True)
     model, info = AutoModelForCausalLM.from_pretrained(
@@ -218,13 +250,8 @@ def main():
 
     with torch.no_grad():
         logits = model(input_ids=ids.view(1, -1), use_cache=False).logits.float()
-    # f64 for the softmax: the f32 log-softmax is good to ~1e-4 in the mean NLL,
-    # which is visible in the fourth digit of the PPL.
-    lp = torch.log_softmax(logits[0, :-1].double(), dim=-1)
-    tgt = ids[1:].view(-1, 1)
-    nll = -lp.gather(1, tgt).squeeze(1)
-    nll_sum = nll.sum().item()
-    nll_mean = nll_sum / nll.numel()
+    nll_sum, nll_count = score_nll(logits[0], ids)
+    nll_mean = nll_sum / nll_count
     ppl = float(torch.exp(torch.tensor(nll_mean)).item())
 
     out = args.out or os.path.join(model_dir, "ppl.json")
@@ -252,7 +279,7 @@ def main():
             "sha256": hashlib.sha256(text.encode()).hexdigest(),
         },
         "tokens": int(ids.numel()),
-        "scored": int(nll.numel()),
+        "scored": int(nll_count),
         "nll_sum": nll_sum,
         "nll_mean": nll_mean,
         "ppl": ppl,
@@ -260,13 +287,13 @@ def main():
         "tokenizer_source": how,
         "dtype": "float32",
         "attn": "eager",
-        "softmax_dtype": "float64",
+        "softmax_dtype": "float64 (chunked)",
         "torch": torch.__version__,
         "transformers": TRANSFORMERS_VERSION,
     }
     with open(out, "w") as f:
         json.dump(result, f, indent=1)
-    print(f"ppl: {ppl:.4f}   (mean nll {nll_mean:.6f} over {nll.numel()} tokens)")
+    print(f"ppl: {ppl:.4f}   (mean nll {nll_mean:.6f} over {nll_count} tokens)")
     print(f"wrote {out}")
     print(f"wrote {corpus_out}  {ids_out}")
     return 0
