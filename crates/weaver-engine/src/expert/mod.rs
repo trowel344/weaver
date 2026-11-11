@@ -3,8 +3,8 @@
 //! The engine never touches a file for expert weights directly; it asks an
 //! [`ExpertSource`]. That is what lets the same forward pass run against
 //! resident weights (correctness) or an `O_DIRECT` container with a slot cache
-//! (the actual product), and what makes the parity test in `tests/parity.rs`
-//! meaningful.
+//! (the actual product), and what makes the parity test — a paged source and a
+//! resident one serving the same layer, compared value for value — meaningful.
 //!
 //! Packed layout per expert: `gate[inter*hidden] ++ up[inter*hidden] ++
 //! down[hidden*inter]`, row-major, f32. One blob per expert, so a miss is one
