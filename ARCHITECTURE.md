@@ -31,6 +31,10 @@ the parts that would be pulled in are small enough to own.
 
 ### Module map
 
+The engine's three biggest modules are directories now. The rule was *group by
+concern*, and the split is deliberately uneven: a file that is one concept stays one
+file.
+
 | Module | Responsibility |
 |---|---|
 | `pager/align` | 4096-byte-aligned heap buffers, for `O_DIRECT` and future pinned slots. |
@@ -46,13 +50,24 @@ the parts that would be pulled in are small enough to own.
 | `engine/cfg` | `ArchConfig`: the single config shape every family is described by. |
 | `engine/weights` | Tensor-name resolution: every lookup is a list of accepted spellings. |
 | `engine/math` | The f32 reference kernels (matvec, RMSNorm, RoPE/YaRN, softmax) the CUDA path must match. |
-| `engine/attn` | The three attention mixers, the KV cache, and the host scan. |
-| `engine/expert` | Where expert weights come from: resident, paged f32, or paged int4. |
+| `engine/attn/` | `gqa` (the host scan), `mla`, `gdn`, `cache` (LayerCache/KvCache). The `Attn` façade dispatches. |
+| `engine/expert/` | `source` (the trait and the resident/paged sources), `q4` (the 4-bit types), `paged` (Q4Paged, Pool, RamTier), `container` (the writers), `stats`. |
+| `engine/gpu/` | `cuda/` (ffi, mirror, kernels, kv, prof) and `stub` (the CPU-only backend). Same surface, both sides. |
 | `engine/moe` | The MoE block: route, group, announce, compute in arrival order. |
-| `engine/gpu` | The CUDA FFI, with a complete non-CUDA stub behind `cfg(not(cuda))`. |
 | `engine/kvtier` | The tiered conversation KV: RAM -> VRAM -> SSD. |
 | `engine/gen` | Sampling, the decode loop, and the prefix-checked KV resume. |
 | `engine/predict` | The cross-layer transition oracle (a first-order Markov model over routing). |
+
+**`gpu` is two backends, not one file with two halves.** `cuda/` and `stub.rs` expose
+the same names with the same signatures and the same failure modes — a call that cannot
+be served returns `false`/`None`/`0` on both sides. That is what lets the CPU build be
+byte-identical in behaviour, and it is checked by the same code path on both.
+
+**`expert/paged.rs` is still the largest file** (1379 lines), deliberately. An inherent
+`impl` block in a sibling module cannot reach the type's private fields, so splitting
+`Q4Paged` further would mean making its fields `pub(super)` — an encapsulation loss
+bought for line count. The one thing that *was* fixed: `Q4Paged` had four separate
+`impl` blocks scattered across the file, and it now has one per concern.
 
 ---
 
@@ -304,6 +319,9 @@ stating because they shape what a change is allowed to claim.
   and it is clock, page-cache and thermal state, not code. No speed claim rests on two
   separate runs agreeing.
 - **Gate B is a floor.** It may never be relaxed to let a speed change land.
+- **Gate C is a floor too, and it currently fails.** The 4-bit dense path costs +33%
+  perplexity against a +8% bar. A failure here is loud rather than quiet, because the
+  alternative — shipping a 4-bit path whose quality nobody measured — is worse.
 - **A missing reference dump is a failure, not a skip.** A green suite must never
   mean "nothing was tested".
 - **A negative result with a number attached is kept, not deleted.** The prefetch
@@ -314,15 +332,38 @@ stating because they shape what a change is allowed to claim.
 The last rule is the one that makes the rest honest: a project that only records its
 successes cannot be trusted about its failures.
 
+### The quality harness
+
+`bench/ref_ppl.py` (the HuggingFace side) and `crates/weaver-engine/src/bin/bench_ppl.rs`
+(the engine's side) score the *same* corpus: wikitext-2-raw-v1's test split, first 2048
+tokens, written next to the model so the token ids are shared rather than "similar".
+
+`bench_ppl.rs` checks the engine's own tokenizer against the reference ids and reports
+the match count, so a vocabulary difference shows up as a number instead of a silently
+wrong PPL. It scores the corpus two ways — one token at a time through `forward(&[t])`,
+and the whole slice through `forward_trace` — because the two take different paths
+through the KV cache's position bookkeeping, and they must agree.
+
+They do: **9.4014 for the engine and 9.4014 for HuggingFace**, to four decimals. That
+is the number that says the speed gates are measuring the right thing.
+
+The one measurement that changed the plan was the 4-bit one. See `bench/QUALITY.md`.
+
 ---
 
 ## 9. Known boundaries
 
 These are real and are not hidden:
 
-- **Quality is not gated.** The dense half at 4 bits is opt-in because it reshuffles a
-  quarter of the top-100 logits (argmax unchanged, top-5 4/5, cosine 0.97, KL 1.7e-3).
-  Nobody set a quality bar, so none exists.
+- **The 4-bit dense path fails the quality bar.** It costs +33% perplexity against a
+  +8% bar, because the dense quantizer is plain round-to-nearest while the bar is set
+  by GPTQ-class 4-bit at +5.3%. The fix is known — error compensation in the packer,
+  the same discipline the expert container already gets — and it is P2-1 in
+  `GOALS.md`. Until then the dense half at 4 bits is a speed experiment, not a
+  shippable configuration.
+- **Quality is measured on one model and one corpus.** The int4 *expert* path is not
+  scored at all (no MoE fixture was measured), and neither is generation quality —
+  perplexity is a likelihood, not coherence. `bench/QUALITY.md` lists the gaps.
 - **Prefill's scan is the remaining O(context) cost** — 63 s of a 16k turn, running at
   ~12% of this chip's AVX2 peak. The next factor is the inner loop, not more threads.
 - **`rope_scaling` covers YaRN only.** `linear`, `dynamic` and `longrope` fall back to

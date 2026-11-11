@@ -25,13 +25,28 @@ bench/gate.sh
 ```
 
 `bench/gate.sh` is the single check. It runs the test suite, compares decode speed
-against a torch bf16 baseline, and — when the large checkpoints are present on disk —
-decodes a 30B MoE and a 35B hybrid from cold. Gates whose checkpoints are absent print
-`NOT RUN` and never count as a pass. It exits non-zero if any gate fails.
+against a torch bf16 baseline, measures **quality** as perplexity against the same model
+in f32, and — when the large checkpoints are present on disk — decodes a 30B MoE and a
+35B hybrid from cold. Gates whose checkpoints are absent print `NOT RUN` and never count
+as a pass. It exits non-zero if any gate fails.
 
 Requires no network and no crates.io access: the workspace has **zero external
 dependencies**. JSON parsing, safetensors reading, byte-level BPE, f16/bf16 conversion,
 and the whole CUDA FFI are hand-written.
+
+### Current state
+
+| gate | result |
+|---|---|
+| A1 — beat torch bf16 on models that fit | **PASS** — 2.30× / 1.26× |
+| B — agree with HF on 8 families | **PASS** — 126 tests, ~3e-7 on fixtures |
+| C — quality within the perplexity bar | **FAIL** — the 4-bit dense path costs +33% against a +8% bar |
+| A2 — 30B MoE from disk | **PASS** — 14.53 tok/s at 93.5% disk-free |
+| V3-A — 35B hybrid | **PASS** — 15.35 tok/s at 94.1% disk-free |
+
+Gate C failing is deliberate and loud. The 4-bit dense path is round-to-nearest; the bar
+is set by GPTQ-class 4-bit, which costs +5.3%. The fix is known (error compensation in
+the packer) and it is item P2-1 in `GOALS.md`. `bench/QUALITY.md` has the numbers.
 
 ---
 
@@ -154,8 +169,7 @@ Most of these exist because a measurement forced one.
 cargo test --release --offline
 ```
 
-124 tests. The interesting ones are the oracles rather than the unit tests:
-
+126 tests. The interesting ones are the oracles rather than the unit tests:
 - **`tests/reference.rs`** compares the engine's logits against HuggingFace
   `transformers` at *every position*, on 8 families, at ≤1e-4 relative error. The
   reference data comes from `bench/ref_logits.py`. A missing dump is a **failure**,
