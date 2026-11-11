@@ -173,6 +173,30 @@ else
   echo "  pack one with: pack_q4 --src <hf dir> --dense $V3_DENSE --container $V3_CONT"
 fi
 
+# The other half of V3-A: fused decode attention at 18k. Synthetic KV, so it runs
+# without the 35B — and it is where a regression would hide, because the host scan
+# it replaced was 5x slower and still works. The probe asserts parity against the
+# host scan at full length; the bar is per layer (measured 0.76, chunked; 2.5 with
+# one chunk), so it does not depend on how many full-attention layers a model has.
+V3_KERNEL_MS_MAX=${WEAVER_V3_KERNEL_MS_MAX:-1.5}
+if WEAVER_ATTN_BENCH=1 cargo test --release --offline -p weaver-engine --lib \
+   device_decode_probe -- --nocapture >"$log" 2>&1; then
+  kms=$(sed -n 's/^PROBE call 4: \([0-9.]*\) ms.*/\1/p' "$log")
+  if [ -z "${kms:-}" ]; then
+    echo "  long-context attn: NOT RUN (no GPU in this build)"
+  else
+    printf '  %-18s %8s ms  (per layer at 18k; target <= %s ms)\n' "attn kernel" "$kms" "$V3_KERNEL_MS_MAX"
+    awk -v g="$kms" -v b="$V3_KERNEL_MS_MAX" 'BEGIN{exit !(g<=b)}' || {
+      echo "  GATE V3-A: FAIL (attention kernel ${kms} ms/layer > ${V3_KERNEL_MS_MAX} ms)"
+      fail=1
+    }
+  fi
+else
+  echo "  GATE V3-A: FAIL (long-context attention probe failed: parity at 18k or the build)"
+  tail -3 "$log" | sed 's/^/  /'
+  fail=1
+fi
+
 rm -f "$log" "$log.speed"
 if [ "$fail" -eq 0 ]; then
   echo "VERDICT: PASS (every gate that could run: A1 beat torch bf16, B agreed with HF on 8 families, A2 30B MoE from disk, V3-A 35B hybrid)"

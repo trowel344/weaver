@@ -1484,3 +1484,54 @@ still ~290 ms/token.
   slower scan: every other turn in that process was 2.4-3.0x faster. It makes the
   16.6 min total conservative rather than flattering.
 
+
+### 17.10 Decode attention on the device: 5.3x at 18k (2026-11-10)
+
+**The gap.** §17.9 closed prefill's scan and left the one stated miss: a decode row is
+O(context) on one thread, ~290 ms/token at 16k, and it was ~85 % of the token. Threading
+cannot help — a decode is one row. The work is 640 MiB of KV against a card that moves
+it in milliseconds, so the fix is the one §17.9 named: attention on the device.
+
+**What is built.** `wg_attn_decode` in `bench/weaver_gpu.cu` plus `gpu::attn_decode`:
+the query row and the result cross the bus, the KV stays in VRAM. Each full-attention
+layer gets a device mirror of its cache, keyed by the address of the layer's `q` weight
+and by a per-layer **epoch** that `KvCache::new`/`reset` bump — a promoted record can be
+a different conversation of exactly the same length, so length cannot invalidate it, and
+the mirror appends only when the epoch matches. `attn::ATTN_GPU_MIN = 512` is where the
+device path takes over; below it a launch and two copies cost more than the scan, and
+A2's decode (64-token prompt, 128 steps) stays under it, so that gate's numbers are
+untouched by design.
+
+**Two shapes that failed, in order.**
+
+| shape | 18k decode attention | why |
+|---|---|---|
+| one warp per head, whole scan per warp | 284 ms | 16 warps on 24 SMs, and the loop is a dependency chain: load, shuffle-reduce, exponent, next. Nothing hides the latency; it was *slower* than the host scan. |
+| + split into (head, chunk) blocks | 63 ms | latency chain broken; 8 query heads sharing a KV head now each re-read the same K/V from DRAM |
+| + one block per (KV head, chunk), 8 warps | 61 ms | reads shared inside a block, but it was never bandwidth-bound — this bought 2 ms, so the redundant-read theory was wrong |
+| + chunk 1024 / 512 | 1.71 / **0.76 ms per layer** | the real constraint was parallelism: 20 blocks at 2048 tokens per chunk, 72 at 512 |
+
+Chunk sweep at 18,442 tokens, steady state (call 4 of 5), parity against `scan_row` at
+that length 1.2e-8 for all three: 2048 -> 2.52 ms, 1024 -> 1.71 ms, 512 -> 0.76 ms.
+
+**Measured, alternating legs in one session, same binary, 8 steps each, 4.0 GiB cache.**
+
+| leg | attention ms/token | decode tok/s |
+|---|---|---|
+| host (`WEAVER_ATTN_GPU=0`) | 280.9 | 2.50 |
+| device | 53.0 | 5.93 |
+| host again | 279.0 | 2.51 |
+| device again | 53.2 | 4.06 (MLP spike 190 ms, not attention) |
+
+**VRAM is the catch, and it is visible.** The mirror is 850 MiB at 18.4k (10 layers x
+2 x 18,442 x 256 x 4 B, +1/8 headroom). The expert cache's `auto` sizing takes
+`free - 256 MiB`, which on an idle card leaves ~500 MiB — not enough — so the first
+attempt allocated for two layers and fell back to the host scan for the rest while
+looking, from the numbers alone, like the kernel did nothing. It now prints one line
+when the mirror cannot fit; the measurement above used an explicit cache size (4.0 GiB)
+to leave room. Deciding how much VRAM conversations may claim is a policy question this
+change does not answer, and `WEAVER_ATTN_GPU=0` is the way back.
+
+**Not fixed by this.** Prefill's scan, which is still 63 s of a 16k turn, and the GDN
+state path (unrelated). Quality is untouched: the device path computes the same softmax
+in a different order, 1.2e-8 against the host at full length.

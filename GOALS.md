@@ -342,7 +342,9 @@ Runs every gate that can run on this box, prints per-model ratios, exits non-zer
 fails. A2 and V3-A need checkpoints that are too big to be repo artifacts, so each prints NOT
 RUN instead of counting as a pass. The check is **green**, last full run 2026-11-10 exit 0:
 A1 2.2-2.7x / 1.1-1.4x, B 121 tests, A2 9.2-12.9 tok/s at 90.1-93.5% disk-free, V3-A
-11.3-13.1 tok/s at 89.7-94.1% with 86.6-89.3 s of 2048-token prefill. A single run's numbers are what the bars are checked
+11.3-13.1 tok/s at 89.7-94.1% with 86.6-89.3 s of 2048-token prefill, and its
+long-context kernel gated separately (synthetic KV, no checkpoint needed, <= 1.5 ms/layer
+at 18k). A single run's numbers are what the bars are checked
 against; the ranges are the same binaries measured on different days and at different
 card temperatures, and the spread is clock, page-cache and thermal state, not code — which is why
 every speed change here is A/B'd inside one session rather than compared across runs. The low
@@ -481,12 +483,23 @@ serial* number so that a regression to one thread fails.
 | requests served without the drive | **≥ 0.89** | 0.897 – 0.9407 |
 | 2048-token cold prefill | **≤ 110 s** (= serial; measured threaded 86.6 – 88.9) | 86.6 |
 | 16k rebuild, cold, whole ladder | **≤ 1200 s** — recorded here only | 999 (2122 serial) |
+| 18,442-token decode, attention stage | **≤ 90 ms/token** (kernel ≤ 1.5 ms/layer, gated in `gate.sh`) | 53.0 – 53.2 (host 279 – 281) |
 | parity | Gate B zero failures; resumed vs full at 2060 ≤ 1e-5 with stepwise kernels | 7.7e-7 |
 
 The range is not noise, it is **spare VRAM**: 2026-11-09 measured 11.31 tok/s and 89.7% at
 3,230 cache slots, 2026-11-10 measured **13.07 tok/s and 94.07% at 3,935** with the whole card
 free. The bars sit below the *lower* session, so a busy card does not decide pass/fail, and
 the higher one is the honest ceiling for this configuration.
+
+**Long context, added 2026-11-10.** The decode row at 18,442 tokens was the worst
+number in this file: ~280 ms/token, all of it the host scan. It is 53 ms now (5.3x),
+measured back to back in one session, alternating legs, one binary
+(`WEAVER_ATTN_GPU=0/1`), 8 steps each: **280.9 / 279.0 against 53.0 / 53.2**. Whole-token
+went **2.50 / 2.51 -> 5.93 tok/s** on the quiet pair; the second device leg landed 4.06
+with an MLP spike of 190 ms that is not attention and is left in rather than dropped.
+Two kernel shapes failed first (one warp per head: 284 ms, slower than the host scan it
+replaced; group-blocked reads: 63 ms) and both are in `DESIGN.md` §17.10 — that is the
+sequence that got to 53, not a lucky first try.
 
 Status: **PASS, run 2026-11-10 end to end through `bench/gate.sh`, exit 0** (`V3-A` block:
 decode, disk-free rate, then a separate 2048-token prefill run; prints NOT RUN when
@@ -500,9 +513,10 @@ silently, so it gets re-run by hand whenever the scan or the tier changes.
 - **Quality.** Nothing here is gated. The dense half at 4 bits is opt-in because it reshuffles
 a quarter of the top-100; argmax/top-5/KL are recorded below, and no bar exists because nobody
 set one. Gate B still runs f32 and remains the floor.
-- **Decode at long context.** ~290 ms/token at 16k is a recorded miss, not a gate, because the
-fix is fused attention on the device (`DESIGN.md` §17.9's last paragraph) and that is a
-kernel project. It is the biggest remaining gap and it is not hidden.
+- **Decode at long context, closed 2026-11-10.** It was ~290 ms/token at 16k and is 53 ms
+  (`DESIGN.md` §17.10). What is left of the O(context) cost is the scan inside **prefill**:
+  63 s of a 16k turn is still that loop, and its inner loop runs at ~12 % of AVX2 peak.
+  Closing decode did not move that number at all.
 - **Speed of prefill beyond 2k.** The gate is one number at 2048; 16k is the hand-run bar
 above. The scan's throughput (~12% of AVX2 peak) is a target for the inner loop, not a gate.
 
