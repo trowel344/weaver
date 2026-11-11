@@ -1,0 +1,329 @@
+//! The [`ExpertSource`] trait and the three sources that implement it.
+//!
+//! A source answers one question — "give me expert `e` of layer `l`" — and the
+//! engine is written against that question alone. Everything else (where the
+//! bytes came from, whether they are in VRAM, whether the read is still in
+//! flight) is the source's own business, which is what lets the same forward
+//! pass run against RAM-resident weights and against a drive.
+//!
+//! Three sources ship here:
+//!
+//! * [`NoExperts`] — dense models have no experts at all.
+//! * [`ResidentExperts`] — every expert in RAM. The oracle: whatever the pager
+//!   serves must equal this.
+//! * [`PagedExperts`] — experts on disk, `cap` of them in RAM at a time,
+//!   LRU-evicted. The pager as the engine uses it: every distinct
+//!   `(layer, expert)` touched by a forward pass costs at most one blob read,
+//!   no matter how many tokens route to it — the grouped dispatch asks once and
+//!   reuses the slice for every slot.
+//!
+//! The 4-bit sources are a different family; see `super::paged`.
+
+use weaver_pager::align::AlignedBuf;
+use weaver_pager::store::Container;
+
+use super::layout::{blob_bytes, packed_bytes};
+use super::q4::Q4Expert;
+use super::stats::PagingStats;
+
+/// One expert's weights, in whichever form its source holds them.
+///
+/// f32 is the reference (resident source, tests, the CPU path); 4-bit is the
+/// product. The MoE dispatcher branches once per expert, not per weight.
+pub enum ExpertWeights<'a> {
+    F32(&'a [f32]),
+    Q4(Q4Expert<'a>),
+}
+
+impl<'a> ExpertWeights<'a> {
+    pub fn is_q4(&self) -> bool {
+        matches!(self, Self::Q4(_))
+    }
+}
+
+pub trait ExpertSource {
+    fn hidden(&self) -> usize;
+    fn inter(&self) -> usize;
+
+    /// Packed weights for `(layer, expert)`. The slice is valid until the next
+    /// call, which is enough because the dispatcher consumes it immediately.
+    fn weights(&mut self, layer: usize, expert: usize) -> &[f32];
+
+    /// Same expert, in whatever form the source stores it. Defaults to f32, so
+    /// only the 4-bit pager overrides this.
+    fn expert(&mut self, layer: usize, expert: usize) -> ExpertWeights<'_> {
+        ExpertWeights::F32(self.weights(layer, expert))
+    }
+
+    /// Announce every expert the coming layer will ask for, before the first ask.
+    ///
+    /// A miss costs a 2.4 MB read; issuing all of a layer's misses at once is
+    /// what turns N sequential stalls into one overlapped batch. Default: no-op.
+    fn begin_layer(&mut self, _layer: usize, _experts: &[u32]) {}
+
+    /// Hand back the next expert whose weights are ready, blocking only when none
+    /// are.
+    ///
+    /// The expert accumulation is order-independent (`out += w_e * expert_e(x)`),
+    /// so a source that pages can return them in *arrival* order and let compute
+    /// overlap the remaining reads instead of waiting for expert 0, then 1, then 2
+    /// in index order. Sources that hold everything return any order.
+    fn next_ready(&mut self, _layer: usize, pending: &mut Vec<u32>) -> Option<u32> {
+        pending.pop()
+    }
+
+    fn stats(&self) -> PagingStats {
+        PagingStats::default()
+    }
+
+    /// Compute a whole layer's experts against one input row, in as few launches
+    /// as the source can manage. `ys[e * hidden .. (e + 1) * hidden]` receives
+    /// expert `ids[e]`'s output.
+    ///
+    /// Decode has one row and `top_k` experts, and every expert costs a launch and
+    /// a stream sync; batching the *experts* turns 2 x top_k of those into 2. The
+    /// default is `false` (call `expert()` per id), so a source holding f32
+    /// weights, and every CPU build, is unaffected.
+    fn expert_mlp_batch(
+        &mut self,
+        _layer: usize,
+        _ids: &[u32],
+        _x: &[f32],
+        _hidden: usize,
+        _inter: usize,
+        _ys: &mut [f32],
+    ) -> bool {
+        false
+    }
+}
+
+/// Placeholder for dense models, which have no expert weights at all.
+pub struct NoExperts;
+
+impl ExpertSource for NoExperts {
+    fn hidden(&self) -> usize {
+        0
+    }
+
+    fn inter(&self) -> usize {
+        0
+    }
+
+    fn weights(&mut self, _layer: usize, _expert: usize) -> &[f32] {
+        &[]
+    }
+}
+
+/// All experts in RAM. The oracle.
+pub struct ResidentExperts {
+    /// Visible to the rest of the `expert` module: the container writer needs
+    /// the geometry to lay the blobs out, and a public accessor would widen the
+    /// API for one caller.
+    pub(super) hidden: usize,
+    pub(super) inter: usize,
+    n_experts: usize,
+    layers: Vec<Vec<f32>>,
+}
+
+impl ResidentExperts {
+    pub fn new(hidden: usize, inter: usize, n_experts: usize, layers: Vec<Vec<f32>>) -> Self {
+        let need = n_experts * packed_bytes(hidden, inter) / 4;
+        for (l, d) in layers.iter().enumerate() {
+            assert_eq!(d.len(), need, "layer {l} expert data size");
+        }
+        Self {
+            hidden,
+            inter,
+            n_experts,
+            layers,
+        }
+    }
+
+    pub fn n_experts(&self) -> usize {
+        self.n_experts
+    }
+
+    pub fn n_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn layer_data(&self, layer: usize) -> &[f32] {
+        &self.layers[layer]
+    }
+}
+
+impl ExpertSource for ResidentExperts {
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn inter(&self) -> usize {
+        self.inter
+    }
+
+    fn weights(&mut self, layer: usize, expert: usize) -> &[f32] {
+        let n = 3 * self.hidden * self.inter;
+        let base = expert * n;
+        &self.layers[layer][base..base + n]
+    }
+}
+
+/// Experts on disk, `cap` of them in RAM at a time, LRU-evicted.
+///
+/// This is the pager as the engine uses it: every distinct `(layer, expert)`
+/// touched by a forward pass costs at most one blob read, no matter how many
+/// tokens route to it — the grouped dispatch asks once and reuses the slice for
+/// every slot.
+pub struct PagedExperts {
+    container: Container,
+    hidden: usize,
+    inter: usize,
+    n_experts: usize,
+    cap: usize,
+    slots: Vec<AlignedBuf>,
+    /// `(layer, expert, last_used)` per slot; `None` while empty.
+    resident: Vec<Option<(usize, usize, u64)>>,
+    tick: u64,
+    stats: PagingStats,
+}
+
+impl PagedExperts {
+    pub fn new(container: Container, hidden: usize, inter: usize, n_experts: usize, cap: usize) -> Self {
+        assert!(cap > 0, "need at least one slot");
+        let blob = blob_bytes(hidden, inter);
+        assert_eq!(
+            container.blob_bytes(),
+            blob,
+            "container blob stride {} != packed expert size {blob}",
+            container.blob_bytes()
+        );
+        let slots = (0..cap).map(|_| AlignedBuf::new(blob)).collect();
+        Self {
+            container,
+            hidden,
+            inter,
+            n_experts,
+            cap,
+            slots,
+            resident: vec![None; cap],
+            tick: 0,
+            stats: PagingStats::default(),
+        }
+    }
+
+    pub fn blob_index(&self, layer: usize, expert: usize) -> u32 {
+        (layer * self.n_experts + expert) as u32
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+}
+
+impl ExpertSource for PagedExperts {
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn inter(&self) -> usize {
+        self.inter
+    }
+
+    fn weights(&mut self, layer: usize, expert: usize) -> &[f32] {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(slot) = self
+            .resident
+            .iter()
+            .position(|r| matches!(r, Some((l, e, _)) if *l == layer && *e == expert))
+        {
+            self.resident[slot] = Some((layer, expert, tick));
+            self.stats.hits += 1;
+            let n = 3 * self.hidden * self.inter;
+            return self.slots[slot].as_f32_slice(n);
+        }
+
+        // Miss: evict the least recently used slot, or take an empty one.
+        let slot = self
+            .resident
+            .iter()
+            .position(|r| r.is_none())
+            .unwrap_or_else(|| {
+                self.resident
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, r)| r.map(|(_, _, t)| t).unwrap_or(0))
+                    .map(|(i, _)| i)
+                    .expect("at least one slot")
+            });
+        let idx = self.blob_index(layer, expert);
+        let n = 3 * self.hidden * self.inter;
+        let bytes = self.container.read_blob(idx, &mut self.slots[slot]).unwrap_or_else(|e| {
+            panic!("read expert blob {idx} (layer {layer} expert {expert}): {e}")
+        });
+        self.resident[slot] = Some((layer, expert, tick));
+        self.stats.misses += 1;
+        self.stats.bytes_read += bytes as u64;
+        self.slots[slot].as_f32_slice(n)
+    }
+
+    fn stats(&self) -> PagingStats {
+        self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expert::container::write_container;
+    use crate::expert::fixtures::fixture;
+
+    #[test]
+    fn resident_slices_are_distinct_per_expert() {
+        let mut r = fixture(4, 3, 5, 2);
+        let a = r.weights(0, 1)[0];
+        let b = r.weights(0, 2)[0];
+        assert_ne!(a, b);
+        assert_eq!(r.weights(0, 1).len(), 3 * 4 * 3);
+    }
+
+    #[test]
+    fn paged_matches_resident_under_eviction() {
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-pack-{}.bin", std::process::id()));
+        let mut resident = fixture(8, 6, 4, 3);
+        let container = write_container(&tmp, &fixture(8, 6, 4, 3)).unwrap();
+        // 1 slot in a 12-expert workload: every access after the first misses.
+        let mut paged = PagedExperts::new(container, 8, 6, 4, 1);
+        for l in 0..3 {
+            for e in 0..4 {
+                assert_eq!(
+                    paged.weights(l, e),
+                    resident.weights(l, e),
+                    "layer {l} expert {e}"
+                );
+            }
+        }
+        let s = paged.stats();
+        assert_eq!(s.misses, 12);
+        assert_eq!(s.hits, 0);
+        assert_eq!(s.bytes_read, (12 * blob_bytes(8, 6)) as u64);
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn paged_counts_hits_when_the_slot_survives() {
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-hits-{}.bin", std::process::id()));
+        let r = fixture(4, 4, 4, 2);
+        let container = write_container(&tmp, &r).unwrap();
+        let mut paged = PagedExperts::new(container, 4, 4, 4, 8);
+        for _ in 0..3 {
+            paged.weights(0, 2);
+        }
+        let s = paged.stats();
+        assert_eq!((s.hits, s.misses), (2, 1));
+        assert!((s.hit_rate() - 2.0 / 3.0).abs() < 1e-12);
+        std::fs::remove_file(&tmp).ok();
+    }
+}

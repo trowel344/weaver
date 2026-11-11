@@ -1,18 +1,36 @@
-//! Where an expert's weights come from.
+//! The 4-bit pager: the product's expert path.
 //!
-//! The engine never touches a file for expert weights directly; it asks an
-//! [`ExpertSource`]. That is what lets the same forward pass run against
-//! resident weights (correctness) or an `O_DIRECT` container with a slot cache
-//! (the actual product), and what makes the parity test in `tests/parity.rs`
-//! meaningful.
+//! This is the part of the engine that exists to make the *right* number fast.
+//! At batch 1 a token's cost is dominated by the bytes that have to come off
+//! the drive, so an expert that is not resident is a 2.4 MB read, and the whole
+//! design is about overlapping those reads with the compute that does not need
+//! them yet.
 //!
-//! Packed layout per expert: `gate[inter*hidden] ++ up[inter*hidden] ++
-//! down[hidden*inter]`, row-major, f32. One blob per expert, so a miss is one
-//! `pread` of a known size (DESIGN.md M1).
+//! Four pieces, and the order they matter in:
+//!
+//! 1. **The slot cache** ([`Q4Paged`]) — a fixed number of expert blobs, held
+//!    in VRAM when there is a card and in host RAM when there is not. Eviction
+//!    is LRU by default, because MoE routing skew here is short-window rather
+//!    than global (measured: 68.9% hits with LRU against 36.9% with aging-LFU
+//!    at 1280 slots).
+//! 2. **The reader pool** ([`Pool`]) — a fixed set of threads, each with its
+//!    own staging buffer, so a layer's misses go out together instead of
+//!    queueing behind each other.
+//! 3. **The host-RAM tier** ([`RamTier`]) — the 90% working set is ~11 GB at 4
+//!    bits and no 8 GiB GPU holds it. A blob that lands here survives eviction
+//!    from VRAM, so a re-request promotes at a tenth of the latency instead of
+//!    going back to the drive.
+//! 4. **The next-layer oracle** ([`Q4Paged::with_prefetch`]) — the routing the
+//!    engine already did trains a transition matrix, and the experts it expects
+//!    next are read ahead into a staging window that is carved out of the cache
+//!    rather than added to it.
+//!
+//! The CPU path has to work too (GOALS.md hard limit 3), so the same cache is
+//! expressed twice: [`Tier::Host`] holds the slots in RAM and reads them
+//! synchronously, [`Tier::Device`] holds them in VRAM and reads them through
+//! the pool.
 
 use std::collections::HashMap;
-use std::io;
-use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -24,391 +42,9 @@ use weaver_pager::store::Container;
 use crate::gpu;
 use crate::predict::Transition;
 
-/// Bytes of actual payload per expert.
-pub fn packed_bytes(hidden: usize, inter: usize) -> usize {
-    (3 * hidden * inter) * 4
-}
-
-/// Blob stride: the payload rounded up to the device block size.
-///
-/// `O_DIRECT` refuses non-block-aligned I/O. Real expert payloads are already
-/// 512-aligned (34.6 MB for DeepSeek-V2-Lite), so this only pads tiny test
-/// checkpoints — but padding is the correct container rule either way.
-pub fn blob_bytes(hidden: usize, inter: usize) -> usize {
-    (packed_bytes(hidden, inter) + 511) & !511
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PagingStats {
-    /// Served from the VRAM cache.
-    pub hits: u64,
-    /// Served from the host-RAM tier: a device copy, not a drive read.
-    pub ram_hits: u64,
-    /// **Drive reads.** Not "VRAM misses" — a blob found in RAM is a `ram_hit`.
-    pub misses: u64,
-    pub bytes_read: u64,
-    /// Time the engine spent blocked on a read, in nanoseconds. The rest of a
-    /// token is compute; without this split, "slow" has no meaning.
-    pub wait_ns: u64,
-    /// Blobs read speculatively for the layer after the one that asked for them.
-    pub prefetch_issued: u64,
-    /// Speculative blobs the model then actually wanted: the oracle's own hit
-    /// rate, which is the number that decides whether the guess is worth bytes.
-    pub prefetch_used: u64,
-    /// Speculative bytes overwritten without ever being used. This is the cost
-    /// side of the trade and `GOALS.md` V2-B requires it reported per token.
-    pub prefetch_wasted_bytes: u64,
-}
-
-impl PagingStats {
-    pub fn accesses(&self) -> u64 {
-        self.hits + self.ram_hits + self.misses
-    }
-
-    /// Share served without touching the drive. This is the number the gate
-    /// means: at batch 1, bytes off the drive *are* the token rate.
-    pub fn cache_hit_rate(&self) -> f64 {
-        if self.accesses() == 0 {
-            0.0
-        } else {
-            (self.hits + self.ram_hits) as f64 / self.accesses() as f64
-        }
-    }
-
-    /// Share served from VRAM alone (the single-tier number).
-    pub fn hit_rate(&self) -> f64 {
-        if self.accesses() == 0 {
-            0.0
-        } else {
-            self.hits as f64 / self.accesses() as f64
-        }
-    }
-}
-
-/// One expert's weights, in whichever form its source holds them.
-///
-/// f32 is the reference (resident source, tests, the CPU path); 4-bit is the
-/// product. The MoE dispatcher branches once per expert, not per weight.
-pub enum ExpertWeights<'a> {
-    F32(&'a [f32]),
-    Q4(Q4Expert<'a>),
-}
-
-impl<'a> ExpertWeights<'a> {
-    pub fn is_q4(&self) -> bool {
-        matches!(self, Self::Q4(_))
-    }
-}
-
-/// One projection of one expert at 4 bits.
-///
-/// `Dev` carries device addresses inside a pager slot, so a resident expert is
-/// never copied back to the host to be used — that round trip is exactly what the
-/// pager exists to avoid.
-pub enum Q4Mat<'a> {
-    Host { q: &'a [u8], s: &'a [f32] },
-    Dev { q: u64, s: u64 },
-}
-
-pub struct Q4Expert<'a> {
-    pub layout: Layout,
-    pub gate: Q4Mat<'a>,
-    pub up: Q4Mat<'a>,
-    pub down: Q4Mat<'a>,
-}
-
-impl<'a> Q4Expert<'a> {
-    /// View a blob held in host memory (`layout.blob_bytes()` long).
-    pub fn from_host(blob: &'a [u8], layout: &Layout) -> Self {
-        let v = q4::view(blob, layout);
-        Self {
-            layout: *layout,
-            gate: Q4Mat::Host {
-                q: v.gate_q,
-                s: v.gate_s,
-            },
-            up: Q4Mat::Host {
-                q: v.up_q,
-                s: v.up_s,
-            },
-            down: Q4Mat::Host {
-                q: v.down_q,
-                s: v.down_s,
-            },
-        }
-    }
-
-    /// View a blob that lives in a device slot starting at `base`.
-    pub fn from_dev(base: u64, layout: &Layout) -> Self {
-        let at = |off: usize| base + off as u64;
-        Self {
-            layout: *layout,
-            gate: Q4Mat::Dev {
-                q: at(layout.gate_q()),
-                s: at(layout.gate_s()),
-            },
-            up: Q4Mat::Dev {
-                q: at(layout.up_q()),
-                s: at(layout.up_s()),
-            },
-            down: Q4Mat::Dev {
-                q: at(layout.down_q()),
-                s: at(layout.down_s()),
-            },
-        }
-    }
-}
-
-pub trait ExpertSource {
-    fn hidden(&self) -> usize;
-    fn inter(&self) -> usize;
-
-    /// Packed weights for `(layer, expert)`. The slice is valid until the next
-    /// call, which is enough because the dispatcher consumes it immediately.
-    fn weights(&mut self, layer: usize, expert: usize) -> &[f32];
-
-    /// Same expert, in whatever form the source stores it. Defaults to f32, so
-    /// only the 4-bit pager overrides this.
-    fn expert(&mut self, layer: usize, expert: usize) -> ExpertWeights<'_> {
-        ExpertWeights::F32(self.weights(layer, expert))
-    }
-
-    /// Announce every expert the coming layer will ask for, before the first ask.
-    ///
-    /// A miss costs a 2.4 MB read; issuing all of a layer's misses at once is
-    /// what turns N sequential stalls into one overlapped batch. Default: no-op.
-    fn begin_layer(&mut self, _layer: usize, _experts: &[u32]) {}
-
-    /// Hand back the next expert whose weights are ready, blocking only when none
-    /// are.
-    ///
-    /// The expert accumulation is order-independent (`out += w_e * expert_e(x)`),
-    /// so a source that pages can return them in *arrival* order and let compute
-    /// overlap the remaining reads instead of waiting for expert 0, then 1, then 2
-    /// in index order. Sources that hold everything return any order.
-    fn next_ready(&mut self, _layer: usize, pending: &mut Vec<u32>) -> Option<u32> {
-        pending.pop()
-    }
-
-    fn stats(&self) -> PagingStats {
-        PagingStats::default()
-    }
-
-    /// Compute a whole layer's experts against one input row, in as few launches
-    /// as the source can manage. `ys[e * hidden .. (e + 1) * hidden]` receives
-    /// expert `ids[e]`'s output.
-    ///
-    /// Decode has one row and `top_k` experts, and every expert costs a launch and
-    /// a stream sync; batching the *experts* turns 2 x top_k of those into 2. The
-    /// default is `false` (call `expert()` per id), so a source holding f32
-    /// weights, and every CPU build, is unaffected.
-    fn expert_mlp_batch(
-        &mut self,
-        _layer: usize,
-        _ids: &[u32],
-        _x: &[f32],
-        _hidden: usize,
-        _inter: usize,
-        _ys: &mut [f32],
-    ) -> bool {
-        false
-    }
-}
-
-/// Placeholder for dense models, which have no expert weights at all.
-pub struct NoExperts;
-
-impl ExpertSource for NoExperts {
-    fn hidden(&self) -> usize {
-        0
-    }
-
-    fn inter(&self) -> usize {
-        0
-    }
-
-    fn weights(&mut self, _layer: usize, _expert: usize) -> &[f32] {
-        &[]
-    }
-}
-
-/// All experts in RAM. The oracle.
-pub struct ResidentExperts {
-    hidden: usize,
-    inter: usize,
-    n_experts: usize,
-    layers: Vec<Vec<f32>>,
-}
-
-impl ResidentExperts {
-    pub fn new(hidden: usize, inter: usize, n_experts: usize, layers: Vec<Vec<f32>>) -> Self {
-        let need = n_experts * packed_bytes(hidden, inter) / 4;
-        for (l, d) in layers.iter().enumerate() {
-            assert_eq!(d.len(), need, "layer {l} expert data size");
-        }
-        Self {
-            hidden,
-            inter,
-            n_experts,
-            layers,
-        }
-    }
-
-    pub fn n_experts(&self) -> usize {
-        self.n_experts
-    }
-
-    pub fn n_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    pub fn layer_data(&self, layer: usize) -> &[f32] {
-        &self.layers[layer]
-    }
-}
-
-impl ExpertSource for ResidentExperts {
-    fn hidden(&self) -> usize {
-        self.hidden
-    }
-
-    fn inter(&self) -> usize {
-        self.inter
-    }
-
-    fn weights(&mut self, layer: usize, expert: usize) -> &[f32] {
-        let n = 3 * self.hidden * self.inter;
-        let base = expert * n;
-        &self.layers[layer][base..base + n]
-    }
-}
-
-/// Experts on disk, `cap` of them in RAM at a time, LRU-evicted.
-///
-/// This is the pager as the engine uses it: every distinct `(layer, expert)`
-/// touched by a forward pass costs at most one blob read, no matter how many
-/// tokens route to it — the grouped dispatch asks once and reuses the slice for
-/// every slot.
-pub struct PagedExperts {
-    container: Container,
-    hidden: usize,
-    inter: usize,
-    n_experts: usize,
-    cap: usize,
-    slots: Vec<AlignedBuf>,
-    /// `(layer, expert, last_used)` per slot; `None` while empty.
-    resident: Vec<Option<(usize, usize, u64)>>,
-    tick: u64,
-    stats: PagingStats,
-}
-
-impl PagedExperts {
-    pub fn new(container: Container, hidden: usize, inter: usize, n_experts: usize, cap: usize) -> Self {
-        assert!(cap > 0, "need at least one slot");
-        let blob = blob_bytes(hidden, inter);
-        assert_eq!(
-            container.blob_bytes(),
-            blob,
-            "container blob stride {} != packed expert size {blob}",
-            container.blob_bytes()
-        );
-        let slots = (0..cap).map(|_| AlignedBuf::new(blob)).collect();
-        Self {
-            container,
-            hidden,
-            inter,
-            n_experts,
-            cap,
-            slots,
-            resident: vec![None; cap],
-            tick: 0,
-            stats: PagingStats::default(),
-        }
-    }
-
-    pub fn blob_index(&self, layer: usize, expert: usize) -> u32 {
-        (layer * self.n_experts + expert) as u32
-    }
-
-    pub fn cap(&self) -> usize {
-        self.cap
-    }
-}
-
-impl ExpertSource for PagedExperts {
-    fn hidden(&self) -> usize {
-        self.hidden
-    }
-
-    fn inter(&self) -> usize {
-        self.inter
-    }
-
-    fn weights(&mut self, layer: usize, expert: usize) -> &[f32] {
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some(slot) = self
-            .resident
-            .iter()
-            .position(|r| matches!(r, Some((l, e, _)) if *l == layer && *e == expert))
-        {
-            self.resident[slot] = Some((layer, expert, tick));
-            self.stats.hits += 1;
-            let n = 3 * self.hidden * self.inter;
-            return self.slots[slot].as_f32_slice(n);
-        }
-
-        // Miss: evict the least recently used slot, or take an empty one.
-        let slot = self
-            .resident
-            .iter()
-            .position(|r| r.is_none())
-            .unwrap_or_else(|| {
-                self.resident
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, r)| r.map(|(_, _, t)| t).unwrap_or(0))
-                    .map(|(i, _)| i)
-                    .expect("at least one slot")
-            });
-        let idx = self.blob_index(layer, expert);
-        let n = 3 * self.hidden * self.inter;
-        let bytes = self.container.read_blob(idx, &mut self.slots[slot]).unwrap_or_else(|e| {
-            panic!("read expert blob {idx} (layer {layer} expert {expert}): {e}")
-        });
-        self.resident[slot] = Some((layer, expert, tick));
-        self.stats.misses += 1;
-        self.stats.bytes_read += bytes as u64;
-        self.slots[slot].as_f32_slice(n)
-    }
-
-    fn stats(&self) -> PagingStats {
-        self.stats
-    }
-}
-
-/// Serialize resident experts into an `O_DIRECT` container, one blob per
-/// `(layer, expert)`, in the order `PagedExperts::blob_index` expects.
-pub fn write_container(
-    path: impl AsRef<Path>,
-    src: &ResidentExperts,
-) -> io::Result<Container> {
-    let blob = blob_bytes(src.hidden, src.inter);
-    let n_layers = src.n_layers();
-    let n_experts = src.n_experts();
-    let f32_per_blob = packed_bytes(src.hidden, src.inter) / 4;
-    // `write_packed` zeroes the slot first, so the padding stays zero.
-    Container::write_packed(path.as_ref(), blob, (n_layers * n_experts) as u32, |idx, dst| {
-        let (layer, expert) = (idx as usize / n_experts, idx as usize % n_experts);
-        let base = expert * f32_per_blob;
-        let vals = &src.layer_data(layer)[base..base + f32_per_blob];
-        for (i, v) in vals.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-    })
-}
-
-// --- 4-bit paging -----------------------------------------------------------
+use super::q4::Q4Expert;
+use super::source::{ExpertSource, ExpertWeights};
+use super::stats::PagingStats;
 
 /// One expert read in flight: where it will land, and whether it has landed.
 pub struct Pending {
@@ -727,7 +363,7 @@ impl Q4Paged {
     /// Prefetch `m` predicted next-layer experts into a staging window.
     ///
     /// The window is **carved out of** the cache, not added to it: the top `m`
-    /// slots become staging and [`Self::victim`] stops handing them out, because
+    /// slots become staging and `victim` stops handing them out, because
     /// the guardrail is that speculation must never evict a resident expert. The
     /// price is `m` slots of demand capacity — at this box's 2,288 slots, 8 is
     /// 0.3%. Zero (and a cache too small to spare anything) leaves prefetch
@@ -1122,6 +758,260 @@ impl Q4Paged {
             }
         }
     }
+
+    /// Queue every miss this layer is about to need, all of it at once.
+    ///
+    /// Split from `begin_layer` so the speculative reads are issued strictly
+    /// after the demand ones: a guess must never take a reader slot ahead of a
+    /// blob this layer is about to block on.
+    fn demand_layer(&mut self, layer: usize, experts: &[u32]) {
+        let blob = self.layout.blob_bytes() as u64;
+        let tick = self.tick;
+        for &e in experts {
+            let e = e as usize;
+            if let Some(s) = self.find(layer, e) {
+                // Touch only: `expert()` counts the hit when the weights are
+                // actually used. Counting here too made every hit count twice and
+                // reported a 57% hit rate for a 40% one.
+                self.touch(s);
+                continue;
+            }
+            let idx = self.blob_index(layer, e);
+            if self.pending.contains_key(&idx) {
+                continue;
+            }
+            let slot = self.victim();
+            self.reserved[slot] = true;
+            self.resident[slot] = Some((layer, e, 0, tick));
+            let dst = self.dev_base(slot);
+
+            // Host RAM has it: a device copy, not a drive read.
+            let promote = match self.ram.as_mut() {
+                Some(r) => r.find(layer, e).map(|rs| {
+                    r.touch(rs, tick);
+                    r.busy[rs] = true;
+                    (rs, r.addr(rs))
+                }),
+                None => None,
+            };
+            if let Some((rs, src)) = promote {
+                self.stats.ram_hits += 1;
+                self.pending.insert(
+                    idx,
+                    Pending {
+                        slot,
+                        ready: false,
+                        ram: Some(rs),
+                    },
+                );
+                if let Tier::Device { pool, .. } = &mut self.tier {
+                    pool.submit(Job::Promote { idx, src, dst });
+                }
+                continue;
+            }
+
+            self.stats.misses += 1;
+            // Counted here, not when the bytes arrive: a read that was issued is a
+            // read the drive is doing, and the gate's MB/token must include it.
+            self.stats.bytes_read += blob;
+            let claim = match self.ram.as_mut() {
+                Some(r) => r.claim(layer, e, tick).map(|rs| (rs, r.addr(rs))),
+                None => None,
+            };
+            let ram_slot = claim.map(|(rs, _)| rs);
+            let ram_addr = claim.map(|(_, a)| a).unwrap_or(0);
+            self.pending.insert(
+                idx,
+                Pending {
+                    slot,
+                    ready: false,
+                    ram: ram_slot,
+                },
+            );
+            if let Tier::Device { pool, .. } = &mut self.tier {
+                pool.submit(Job::Disk {
+                    idx,
+                    ram: ram_addr,
+                    dst,
+                });
+            }
+        }
+    }
+
+    /// Land one expert in a slot and return its device base, with the accounting
+    /// `expert()` has always kept: a hit only when the weights were already there,
+    /// a miss counted when the read was issued.
+    ///
+    /// `wait_ready` times itself into `stats.wait_ns`, so nothing is timed here:
+    /// adding a second timer around it doubled every wait and made the batched
+    /// path report more waiting than the wall clock it was measured over.
+    fn resolve_dev(&mut self, layer: usize, expert: usize) -> u64 {
+        self.tick += 1;
+        let idx = self.blob_index(layer, expert);
+        if self.pending.contains_key(&idx) {
+            // Reserved by begin_layer: finish its read and hand back the slot. The
+            // miss was already counted when the slot was reserved.
+            self.wait_ready(idx);
+            let slot = self.pending.remove(&idx).expect("just checked").slot;
+            self.reserved[slot] = false;
+            // A slot in the staging window was read ahead of this request, so
+            // this access is a cache hit with no demand read behind it. A slot
+            // below it was a demand miss that was already counted when the layer
+            // began, and counting a hit here too would inflate the access total.
+            if self.stage_m > 0 && slot >= self.stage_start {
+                self.note_hit(slot);
+            }
+            return self.dev_base(slot);
+        }
+        let slot = match self.find(layer, expert) {
+            Some(s) => {
+                self.touch(s);
+                self.note_hit(s);
+                s
+            }
+            None => self.load_now(layer, expert),
+        };
+        self.dev_base(slot)
+    }
+
+    fn dev_base(&self, slot: usize) -> u64 {
+        match &self.tier {
+            Tier::Device { base, .. } => base + (slot * self.layout.blob_bytes()) as u64,
+            Tier::Host => 0,
+        }
+    }
+
+    /// Count a hit, and if it landed in the staging window, count the oracle as
+    /// having been right. Once per staged blob: after its first use the slot holds
+    /// ordinary resident weights, and its next hit is just a cache hit.
+    fn note_hit(&mut self, slot: usize) {
+        self.stats.hits += 1;
+        if self.stage_m > 0 && slot >= self.stage_start {
+            let i = slot - self.stage_start;
+            if !self.stage_used[i] {
+                self.stage_used[i] = true;
+                self.stats.prefetch_used += 1;
+            }
+        }
+    }
+
+    /// Fold the layer boundary this call represents into the oracle.
+    ///
+    /// `begin_layer` is handed a whole layer's expert set, so consecutive calls
+    /// are `(prev, next)` pairs for free — the transition matrix is trained by the
+    /// routing the engine already did, with no calibration corpus and no offline
+    /// artifact to keep in sync with the container.
+    fn learn(&mut self, layer: usize, experts: &[u32]) {
+        if self.prefetch.is_none() {
+            return;
+        }
+        let prev = self.last.replace((layer, experts.to_vec()));
+        if let Some((prev_layer, prev)) = prev {
+            if prev_layer + 1 == layer {
+                if let Some(t) = self.prefetch.as_mut() {
+                    t.observe(&prev, experts);
+                }
+            }
+        }
+    }
+
+    /// A staging slot that is not already in flight, least recently touched first
+    /// so a stale guess is the next thing to go.
+    fn free_stage(&self) -> Option<usize> {
+        if self.stage_m == 0 {
+            return None;
+        }
+        (self.stage_start..self.cap)
+            .filter(|&s| !self.reserved[s])
+            .min_by_key(|&s| self.resident[s].map(|(_, _, _, t)| t).unwrap_or(0))
+    }
+
+    /// Read ahead the experts the oracle expects at `layer + 1`.
+    ///
+    /// Skips anything already resident or in flight, and stops when the staging
+    /// window has no free slot, so the speculative traffic is bounded by
+    /// `stage_m` reads per layer. Every byte issued here is counted in
+    /// `bytes_read`, and a guess that is overwritten unused is counted in
+    /// `prefetch_wasted_bytes` — an oracle that looks free is an oracle nobody
+    /// measured.
+    fn prefetch_next(&mut self, layer: usize, experts: &[u32]) {
+        if self.stage_m == 0 || layer + 1 >= self.n_layers {
+            return;
+        }
+        let next = layer + 1;
+        // Rank well past the window. At a 90% hit rate the experts most likely to
+        // follow the current ones are themselves already resident, so a top-`m`
+        // list prefetches nothing at all — measured: 0 of 8 issued on every layer
+        // of a Qwen3-30B decode. The window exists to go and get the *cold* part
+        // of the next layer, so walk the ranking until `m` of it is not resident.
+        let want = self.stage_m;
+        let ids = match self.prefetch.as_ref() {
+            Some(t) => t.predict(experts, (want * 4).min(self.n_experts)),
+            None => return,
+        };
+        let blob = self.layout.blob_bytes() as u64;
+        let tick = self.tick;
+        let mut issued = 0;
+        for e in ids {
+            if issued == want {
+                break;
+            }
+            let e = e as usize;
+            if self.find(next, e).is_some() {
+                continue;
+            }
+            let idx = self.blob_index(next, e);
+            if self.pending.contains_key(&idx) {
+                continue;
+            }
+            let Some(slot) = self.free_stage() else { return };
+            // Whatever was staged here is about to be overwritten. If the model
+            // never asked for it, those bytes were a mispredict.
+            if let Some((ol, oe, _, _)) = self.resident[slot] {
+                if !self.stage_used[slot - self.stage_start] {
+                    self.stats.prefetch_wasted_bytes += blob;
+                }
+                let old = self.blob_index(ol, oe);
+                if self.pending.get(&old).map(|p| p.ready).unwrap_or(false) {
+                    self.pending.remove(&old);
+                }
+            }
+            self.stage_used[slot - self.stage_start] = false;
+            self.resident[slot] = Some((next, e, 0, tick));
+            self.reserved[slot] = true;
+            issued += 1;
+            self.stats.prefetch_issued += 1;
+            let dst = self.dev_base(slot);
+            match &mut self.tier {
+                Tier::Device { pool, .. } => {
+                    self.stats.bytes_read += blob;
+                    self.pending.insert(
+                        idx,
+                        Pending {
+                            slot,
+                            ready: false,
+                            ram: None,
+                        },
+                    );
+                    // `ram: 0` on purpose: a guess must not evict a resident of
+                    // the RAM tier either, and a promotion it does not need is a
+                    // second copy of the blob to pay for.
+                    pool.submit(Job::Disk { idx, ram: 0, dst });
+                }
+                Tier::Host => {
+                    // The host tier is the correctness path and has no reader
+                    // threads; read ahead synchronously so the logic stays one
+                    // code path and a CPU build can test it.
+                    let n = self
+                        .container
+                        .read_blob(idx, &mut self.host_slots[slot])
+                        .unwrap_or_else(|err| panic!("prefetch read blob {idx}: {err}"));
+                    self.stats.bytes_read += n as u64;
+                    self.reserved[slot] = false;
+                }
+            }
+        }
+    }
 }
 
 impl ExpertSource for Q4Paged {
@@ -1319,265 +1209,6 @@ impl ExpertSource for Q4Paged {
     }
 }
 
-impl Q4Paged {
-    /// Queue every miss this layer is about to need, all of it at once.
-    ///
-    /// Split from `begin_layer` so the speculative reads are issued strictly
-    /// after the demand ones: a guess must never take a reader slot ahead of a
-    /// blob this layer is about to block on.
-    fn demand_layer(&mut self, layer: usize, experts: &[u32]) {
-        let blob = self.layout.blob_bytes() as u64;
-        let tick = self.tick;
-        for &e in experts {
-            let e = e as usize;
-            if let Some(s) = self.find(layer, e) {
-                // Touch only: `expert()` counts the hit when the weights are
-                // actually used. Counting here too made every hit count twice and
-                // reported a 57% hit rate for a 40% one.
-                self.touch(s);
-                continue;
-            }
-            let idx = self.blob_index(layer, e);
-            if self.pending.contains_key(&idx) {
-                continue;
-            }
-            let slot = self.victim();
-            self.reserved[slot] = true;
-            self.resident[slot] = Some((layer, e, 0, tick));
-            let dst = self.dev_base(slot);
-
-            // Host RAM has it: a device copy, not a drive read.
-            let promote = match self.ram.as_mut() {
-                Some(r) => r.find(layer, e).map(|rs| {
-                    r.touch(rs, tick);
-                    r.busy[rs] = true;
-                    (rs, r.addr(rs))
-                }),
-                None => None,
-            };
-            if let Some((rs, src)) = promote {
-                self.stats.ram_hits += 1;
-                self.pending.insert(
-                    idx,
-                    Pending {
-                        slot,
-                        ready: false,
-                        ram: Some(rs),
-                    },
-                );
-                if let Tier::Device { pool, .. } = &mut self.tier {
-                    pool.submit(Job::Promote { idx, src, dst });
-                }
-                continue;
-            }
-
-            self.stats.misses += 1;
-            // Counted here, not when the bytes arrive: a read that was issued is a
-            // read the drive is doing, and the gate's MB/token must include it.
-            self.stats.bytes_read += blob;
-            let claim = match self.ram.as_mut() {
-                Some(r) => r.claim(layer, e, tick).map(|rs| (rs, r.addr(rs))),
-                None => None,
-            };
-            let ram_slot = claim.map(|(rs, _)| rs);
-            let ram_addr = claim.map(|(_, a)| a).unwrap_or(0);
-            self.pending.insert(
-                idx,
-                Pending {
-                    slot,
-                    ready: false,
-                    ram: ram_slot,
-                },
-            );
-            if let Tier::Device { pool, .. } = &mut self.tier {
-                pool.submit(Job::Disk {
-                    idx,
-                    ram: ram_addr,
-                    dst,
-                });
-            }
-        }
-    }
-
-}
-
-impl Q4Paged {
-    /// Land one expert in a slot and return its device base, with the accounting
-    /// `expert()` has always kept: a hit only when the weights were already there,
-    /// a miss counted when the read was issued.
-    ///
-    /// `wait_ready` times itself into `stats.wait_ns`, so nothing is timed here:
-    /// adding a second timer around it doubled every wait and made the batched
-    /// path report more waiting than the wall clock it was measured over.
-    fn resolve_dev(&mut self, layer: usize, expert: usize) -> u64 {
-        self.tick += 1;
-        let idx = self.blob_index(layer, expert);
-        if self.pending.contains_key(&idx) {
-            // Reserved by begin_layer: finish its read and hand back the slot. The
-            // miss was already counted when the slot was reserved.
-            self.wait_ready(idx);
-            let slot = self.pending.remove(&idx).expect("just checked").slot;
-            self.reserved[slot] = false;
-            // A slot in the staging window was read ahead of this request, so
-            // this access is a cache hit with no demand read behind it. A slot
-            // below it was a demand miss that was already counted when the layer
-            // began, and counting a hit here too would inflate the access total.
-            if self.stage_m > 0 && slot >= self.stage_start {
-                self.note_hit(slot);
-            }
-            return self.dev_base(slot);
-        }
-        let slot = match self.find(layer, expert) {
-            Some(s) => {
-                self.touch(s);
-                self.note_hit(s);
-                s
-            }
-            None => self.load_now(layer, expert),
-        };
-        self.dev_base(slot)
-    }
-
-    fn dev_base(&self, slot: usize) -> u64 {
-        match &self.tier {
-            Tier::Device { base, .. } => base + (slot * self.layout.blob_bytes()) as u64,
-            Tier::Host => 0,
-        }
-    }
-
-    /// Count a hit, and if it landed in the staging window, count the oracle as
-    /// having been right. Once per staged blob: after its first use the slot holds
-    /// ordinary resident weights, and its next hit is just a cache hit.
-    fn note_hit(&mut self, slot: usize) {
-        self.stats.hits += 1;
-        if self.stage_m > 0 && slot >= self.stage_start {
-            let i = slot - self.stage_start;
-            if !self.stage_used[i] {
-                self.stage_used[i] = true;
-                self.stats.prefetch_used += 1;
-            }
-        }
-    }
-
-    /// Fold the layer boundary this call represents into the oracle.
-    ///
-    /// `begin_layer` is handed a whole layer's expert set, so consecutive calls
-    /// are `(prev, next)` pairs for free — the transition matrix is trained by the
-    /// routing the engine already did, with no calibration corpus and no offline
-    /// artifact to keep in sync with the container.
-    fn learn(&mut self, layer: usize, experts: &[u32]) {
-        if self.prefetch.is_none() {
-            return;
-        }
-        let prev = self.last.replace((layer, experts.to_vec()));
-        if let Some((prev_layer, prev)) = prev {
-            if prev_layer + 1 == layer {
-                if let Some(t) = self.prefetch.as_mut() {
-                    t.observe(&prev, experts);
-                }
-            }
-        }
-    }
-
-    /// A staging slot that is not already in flight, least recently touched first
-    /// so a stale guess is the next thing to go.
-    fn free_stage(&self) -> Option<usize> {
-        if self.stage_m == 0 {
-            return None;
-        }
-        (self.stage_start..self.cap)
-            .filter(|&s| !self.reserved[s])
-            .min_by_key(|&s| self.resident[s].map(|(_, _, _, t)| t).unwrap_or(0))
-    }
-
-    /// Read ahead the experts the oracle expects at `layer + 1`.
-    ///
-    /// Skips anything already resident or in flight, and stops when the staging
-    /// window has no free slot, so the speculative traffic is bounded by
-    /// `stage_m` reads per layer. Every byte issued here is counted in
-    /// `bytes_read`, and a guess that is overwritten unused is counted in
-    /// `prefetch_wasted_bytes` — an oracle that looks free is an oracle nobody
-    /// measured.
-    fn prefetch_next(&mut self, layer: usize, experts: &[u32]) {
-        if self.stage_m == 0 || layer + 1 >= self.n_layers {
-            return;
-        }
-        let next = layer + 1;
-        // Rank well past the window. At a 90% hit rate the experts most likely to
-        // follow the current ones are themselves already resident, so a top-`m`
-        // list prefetches nothing at all — measured: 0 of 8 issued on every layer
-        // of a Qwen3-30B decode. The window exists to go and get the *cold* part
-        // of the next layer, so walk the ranking until `m` of it is not resident.
-        let want = self.stage_m;
-        let ids = match self.prefetch.as_ref() {
-            Some(t) => t.predict(experts, (want * 4).min(self.n_experts)),
-            None => return,
-        };
-        let blob = self.layout.blob_bytes() as u64;
-        let tick = self.tick;
-        let mut issued = 0;
-        for e in ids {
-            if issued == want {
-                break;
-            }
-            let e = e as usize;
-            if self.find(next, e).is_some() {
-                continue;
-            }
-            let idx = self.blob_index(next, e);
-            if self.pending.contains_key(&idx) {
-                continue;
-            }
-            let Some(slot) = self.free_stage() else { return };
-            // Whatever was staged here is about to be overwritten. If the model
-            // never asked for it, those bytes were a mispredict.
-            if let Some((ol, oe, _, _)) = self.resident[slot] {
-                if !self.stage_used[slot - self.stage_start] {
-                    self.stats.prefetch_wasted_bytes += blob;
-                }
-                let old = self.blob_index(ol, oe);
-                if self.pending.get(&old).map(|p| p.ready).unwrap_or(false) {
-                    self.pending.remove(&old);
-                }
-            }
-            self.stage_used[slot - self.stage_start] = false;
-            self.resident[slot] = Some((next, e, 0, tick));
-            self.reserved[slot] = true;
-            issued += 1;
-            self.stats.prefetch_issued += 1;
-            let dst = self.dev_base(slot);
-            match &mut self.tier {
-                Tier::Device { pool, .. } => {
-                    self.stats.bytes_read += blob;
-                    self.pending.insert(
-                        idx,
-                        Pending {
-                            slot,
-                            ready: false,
-                            ram: None,
-                        },
-                    );
-                    // `ram: 0` on purpose: a guess must not evict a resident of
-                    // the RAM tier either, and a promotion it does not need is a
-                    // second copy of the blob to pay for.
-                    pool.submit(Job::Disk { idx, ram: 0, dst });
-                }
-                Tier::Host => {
-                    // The host tier is the correctness path and has no reader
-                    // threads; read ahead synchronously so the logic stays one
-                    // code path and a CPU build can test it.
-                    let n = self
-                        .container
-                        .read_blob(idx, &mut self.host_slots[slot])
-                        .unwrap_or_else(|err| panic!("prefetch read blob {idx}: {err}"));
-                    self.stats.bytes_read += n as u64;
-                    self.reserved[slot] = false;
-                }
-            }
-        }
-    }
-}
-
 impl Drop for Q4Paged {
     fn drop(&mut self) {
         if let Tier::Device { base, .. } = &self.tier {
@@ -1586,104 +1217,11 @@ impl Drop for Q4Paged {
     }
 }
 
-/// Pack resident f32 experts into a 4-bit container.
-///
-/// This is how a model that did not arrive quantized gets one: quantize to the
-/// same groupwise format the GPTQ repacker writes, so every downstream path (CPU
-/// GEMV, GPU kernel, pager) has exactly one layout to understand.
-pub fn write_q4_container(
-    path: impl AsRef<Path>,
-    src: &ResidentExperts,
-    group: usize,
-) -> io::Result<Container> {
-    let l = Layout::new(src.hidden, src.inter, group);
-    let n_layers = src.n_layers();
-    let n_experts = src.n_experts();
-    let per = 3 * src.hidden * src.inter;
-    let mut blob = vec![0u8; l.blob_bytes()];
-    l.write_header(&mut blob);
-    let (hn, gn) = (l.n_groups(l.hidden), l.n_groups(l.inter));
-    Container::write_packed(path.as_ref(), l.blob_bytes(), (n_layers * n_experts) as u32, |idx, dst| {
-        let (layer, expert) = (idx as usize / n_experts, idx as usize % n_experts);
-        let data = &src.layer_data(layer)[expert * per..(expert + 1) * per];
-        dst.copy_from_slice(&blob);
-        // One base pointer for the scale regions: taking `&mut dst[..]` for the
-        // nibbles and a borrowed view for the scales at the same time is the kind
-        // of split the borrow checker refuses even though the regions are disjoint.
-        let base_ptr = dst.as_mut_ptr();
-        for (mat, off_q, off_s, rows, cols, ngroups) in [
-            (0usize, l.gate_q(), l.gate_s(), l.inter, l.hidden, hn),
-            (1, l.up_q(), l.up_s(), l.inter, l.hidden, hn),
-            (2, l.down_q(), l.down_s(), l.hidden, l.inter, gn),
-        ] {
-            let base = mat * l.inter * l.hidden;
-            for r in 0..rows {
-                let row = &data[base + r * cols..base + (r + 1) * cols];
-                let s = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        base_ptr.add(off_s + r * ngroups * 4) as *mut f32,
-                        ngroups,
-                    )
-                };
-                q4::quantize_row(
-                    row,
-                    group,
-                    &mut dst[off_q + r * (cols / 2)..off_q + (r + 1) * (cols / 2)],
-                    s,
-                );
-            }
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fixture(hidden: usize, inter: usize, n_experts: usize, n_layers: usize) -> ResidentExperts {
-        let per = 3 * hidden * inter;
-        let layers = (0..n_layers)
-            .map(|l| {
-                (0..n_experts * per)
-                    .map(|i| (l * 1000 + i) as f32 * 0.001)
-                    .collect()
-            })
-            .collect();
-        ResidentExperts::new(hidden, inter, n_experts, layers)
-    }
-
-    #[test]
-    fn resident_slices_are_distinct_per_expert() {
-        let mut r = fixture(4, 3, 5, 2);
-        let a = r.weights(0, 1)[0];
-        let b = r.weights(0, 2)[0];
-        assert_ne!(a, b);
-        assert_eq!(r.weights(0, 1).len(), 3 * 4 * 3);
-    }
-
-    #[test]
-    fn paged_matches_resident_under_eviction() {
-        let mut tmp = std::env::temp_dir();
-        tmp.push(format!("weaver-engine-pack-{}.bin", std::process::id()));
-        let mut resident = fixture(8, 6, 4, 3);
-        let container = write_container(&tmp, &fixture(8, 6, 4, 3)).unwrap();
-        // 1 slot in a 12-expert workload: every access after the first misses.
-        let mut paged = PagedExperts::new(container, 8, 6, 4, 1);
-        for l in 0..3 {
-            for e in 0..4 {
-                assert_eq!(
-                    paged.weights(l, e),
-                    resident.weights(l, e),
-                    "layer {l} expert {e}"
-                );
-            }
-        }
-        let s = paged.stats();
-        assert_eq!(s.misses, 12);
-        assert_eq!(s.hits, 0);
-        assert_eq!(s.bytes_read, (12 * blob_bytes(8, 6)) as u64);
-        std::fs::remove_file(&tmp).ok();
-    }
+    use crate::expert::container::{write_container, write_q4_container};
+    use crate::expert::fixtures::fixture;
 
     #[test]
     fn ram_tier_claims_lru_and_refuses_busy_slots() {
@@ -1836,22 +1374,6 @@ mod tests {
         let paged = Q4Paged::new(container, Layout::new(8, 6, 4), 4, 8, false).with_prefetch(1000);
         assert_eq!(paged.prefetch_slots(), 1, "a window must stay a slice, not the cache");
         assert_eq!(paged.stage_start, 7);
-        std::fs::remove_file(&tmp).ok();
-    }
-
-    #[test]
-    fn paged_counts_hits_when_the_slot_survives() {
-        let mut tmp = std::env::temp_dir();
-        tmp.push(format!("weaver-engine-hits-{}.bin", std::process::id()));
-        let r = fixture(4, 4, 4, 2);
-        let container = write_container(&tmp, &r).unwrap();
-        let mut paged = PagedExperts::new(container, 4, 4, 4, 8);
-        for _ in 0..3 {
-            paged.weights(0, 2);
-        }
-        let s = paged.stats();
-        assert_eq!((s.hits, s.misses), (2, 1));
-        assert!((s.hit_rate() - 2.0 / 3.0).abs() < 1e-12);
         std::fs::remove_file(&tmp).ok();
     }
 }
