@@ -5,8 +5,10 @@
 //! engine's answer to "what does this model think the next token is" has to
 //! agree with the reference's, or the speed gates are measuring garbage.
 //!
-//!     cargo run --release --offline -p weaver-engine --bin bench_ppl -- \
-//!         target/hf/Qwen2.5-0.5B
+//! ```text
+//! cargo run --release --offline -p weaver-engine --bin bench_ppl -- \
+//!     target/hf/Qwen2.5-0.5B
+//! ```
 //!
 //! The corpus is the one `bench/ref_ppl.py` writes: `<model>/ppl_corpus.txt`,
 //! the joined wikitext-2 text, and `<model>/ppl_tokens.bin`, the token ids

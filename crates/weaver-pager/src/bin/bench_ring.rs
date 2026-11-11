@@ -1,7 +1,9 @@
 //! bench-ring: serial vs stage-decoupled, on a real container on this drive.
 //!
 //! Usage:
-//!   bench-ring [dir] [size_gib] [blob_kib] [threads] [queue] [seq|shuffle]
+//! ```text
+//! bench-ring [dir] [size_gib] [blob_kib] [threads] [queue] [seq|shuffle]
+//! ```
 //!
 //! Defaults: target/bench, 4 GiB, 2048 KiB blobs, 8 threads, 2 slots, shuffle.
 //!
