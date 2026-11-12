@@ -96,6 +96,29 @@ skipping. Regenerate them with:
 python3 bench/ref_logits.py
 ```
 
+### The calibration corpus
+
+The quality gate's 4-bit leg needs a **calibration corpus** next to the model:
+`target/hf/Qwen2.5-0.5B/calib_corpus.txt`, 2 M characters of wikitext-2
+**train** (never the test split — a solve that had seen the scored corpus would
+be measuring nothing).
+
+```bash
+python3 crates/weaver-engine/src/bin/calib_corpus.py \
+    --out target/hf/Qwen2.5-0.5B/calib_corpus.txt
+```
+
+**Without it the dense half silently stays at round-to-nearest**, and Gate C
+reports 12.5043 instead of ~10.85 — a 2-point difference with nothing but a
+missing file. That is worth knowing: the failure is quiet. The gate still
+fails, so it is not a silent pass, but the number is misleading.
+
+The solved payload itself is cached next to the model as
+`dense_q4-<samples>x<seqlen>g<group><act>d<damp><search>.wvq4`, and the cache
+key carries every setting that changes the result. A first run spends about
+13 minutes (3 min of calibration, 10 min of solve); later runs read the
+cached payload.
+
 ---
 
 ## What was deleted, and why
@@ -119,3 +142,10 @@ the tensor it came from; the reconstruction matches the published config on all
 
 **The journal is 4.1 G** and cannot be vacuumed without sudo:
 `sudo journalctl --vacuum-size=256M` gives it back.
+
+**The calibration corpus was missed the first time**, and the gate's 4-bit leg
+fell back to round-to-nearest — 12.5043 instead of 10.8546 — with only a line
+of stderr to say so. The gate still failed, so it was not a silent pass, but the
+number was misleading. It is regenerated now, and `bench/gate.sh` refuses to
+start at all with less than 2 GiB free, because a full disk truncates files
+mid-write rather than failing cleanly.

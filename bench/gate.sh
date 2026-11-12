@@ -22,6 +22,20 @@ TEST_FLOOR=136
 fail=0
 log=$(mktemp)
 
+# A full disk is not a nuisance here: it truncated a checkpoint's config.json
+# to zero bytes and wedged the shell so badly that commands stopped returning
+# at all. The gates write (a solved payload, a KV record, a build), so a run
+# that starts with 2% free is a run that can destroy what it is measuring.
+# `bench/CHECKPOINTS.md` says what is on disk and how to get it back.
+MIN_FREE_MB=${WEAVER_MIN_FREE_MB:-2048}
+free_mb=$(df -Pm . | awk 'NR==2 {print $4}')
+if [ "${free_mb:-0}" -lt "$MIN_FREE_MB" ]; then
+  echo "=== disk: only ${free_mb} MiB free (need ${MIN_FREE_MB}) ==="
+  echo "  Refusing to run: a full disk truncates files mid-write."
+  echo "  See bench/CHECKPOINTS.md for what can be deleted."
+  exit 1
+fi
+
 echo "=== Gate B: correctness (engine vs HF logits) ==="
 cargo test --release --offline >"$log" 2>&1
 status=$?

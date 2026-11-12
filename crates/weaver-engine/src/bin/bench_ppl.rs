@@ -431,6 +431,7 @@ fn calibrate_dense(
                 "  write one with: python3 crates/weaver-engine/src/bin/calib_corpus.py --out {}",
                 path.display()
             );
+            eprintln!("  (run that from the repository root)");
             return false;
         }
     };
