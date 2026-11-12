@@ -24,10 +24,12 @@
 //! tensor names are resolved by trying every known spelling.
 
 pub mod attn;
+pub mod calib;
 pub mod cfg;
 pub mod expert;
 pub mod gen;
 pub mod gptq;
+pub mod gptq_solve;
 pub mod kvtier;
 // Compiles to a no-op unless build.rs found nvcc (`cfg(cuda)`).
 pub mod gpu;
@@ -36,6 +38,7 @@ pub mod model;
 pub mod moe;
 pub mod par;
 pub mod predict;
+pub mod q4file;
 pub mod tokenizer;
 pub mod weights;
 

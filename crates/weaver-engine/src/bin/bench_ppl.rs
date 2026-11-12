@@ -49,6 +49,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use weaver_engine::calib;
 use weaver_engine::expert::{ExpertSource, NoExperts};
 use weaver_engine::model::{Loaded, Model};
 use weaver_engine::tokenizer::Tokenizer;
@@ -215,7 +216,53 @@ fn main() {
         let n = model.upload_to_gpu();
         eprintln!("gpu: {n} tensors mirrored (f32)");
     }
+    let src: &mut dyn ExpertSource = match experts.as_mut() {
+        Some(r) => r,
+        None => &mut noexp,
+    };
+    if q4 && gpu {
+        // A checkpoint that already carries the dense half at 4 bits keeps its
+        // own rounding; a plain one is solved here, against calibration data.
+        if model.dense_is_quantized() {
+            eprintln!("calibration: the dense half already carries a 4-bit payload");
+        } else {
+            let cache = payload_cache_path(&args.model);
+            if cache.exists() {
+                let t0 = Instant::now();
+                match model.load_dense_payloads(&cache) {
+                    Ok(n) => eprintln!(
+                        "calibration: {n} payloads from {} in {:.1}s",
+                        cache.display(),
+                        t0.elapsed().as_secs_f32()
+                    ),
+                    Err(e) => eprintln!("calibration: {}: {e}", cache.display()),
+                }
+                weaver_engine::gpu::release_all();
+                model.upload_to_gpu();
+            } else if calibrate_dense(&mut model, &tk, &args.model, src) {
+                // The mirrors point at weights that have just been replaced by
+                // payloads; free them and re-mirror what is still full width.
+                weaver_engine::gpu::release_all();
+                model.upload_to_gpu();
+                match model.save_dense_payloads(&cache) {
+                    Ok(n) => eprintln!("  wrote {n} payloads to {}", cache.display()),
+                    Err(e) => eprintln!("  could not write {}: {e}", cache.display()),
+                }
+            }
+        }
+    }
     if q4 {
+        // The dense half at 4 bits. Two ways to get there:
+        //
+        // * the checkpoint ships the payload (a GPTQ checkpoint, or a directory
+        //   packed by `weaver pack-q4`): its rounding is used as it is;
+        // * the checkpoint is plain: the dense half is *solved* against
+        //   calibration data first, so the rounding is chosen to minimize the
+        //   layer's output error rather than each weight's own error.
+        //
+        // The second path costs a calibration pass — a forward run over the
+        // calibration corpus — and a solve. It is the difference between
+        // +33% perplexity and the GPTQ band.
         let (n, before) = model.shed_dense_to_q4();
         q4_tensors = n;
         eprintln!(
@@ -230,10 +277,6 @@ fn main() {
     println!("model: {}  ({} params)", args.model.display(), params);
 
     // ---- scoring ---------------------------------------------------------
-    let src: &mut dyn ExpertSource = match experts.as_mut() {
-        Some(r) => r,
-        None => &mut noexp,
-    };
     let n = ids.len();
     let mut results: Vec<(&str, f64, f64)> = Vec::new(); // (mode, nll_sum, secs)
 
@@ -314,8 +357,116 @@ fn main() {
     }
 }
 
-/// `log p(target)` from the logits, in f64.
+/// Where the solved payload is cached.
 ///
+/// The calibration parameters are in the name: a different corpus size is a
+/// different solve, and the cache must not be reused across it.
+fn payload_cache_path(model_dir: &Path) -> PathBuf {
+    let samples: usize = std::env::var("WEAVER_CALIB_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let seqlen: usize = std::env::var("WEAVER_CALIB_SEQLEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let group: usize = std::env::var("WEAVER_DENSE_GROUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    model_dir.join(format!("dense_q4-{samples}x{seqlen}g{group}.wvq4"))
+}
+
+/// Collect the calibration statistics and solve the dense half against them.
+///
+/// The corpus is a plain text file: `<model>/calib_corpus.txt`, or whatever
+/// `WEAVER_CALIB_TEXT` points at. It is *train* text and never the corpus that
+/// is being scored — a solve that had seen the test set would be measuring
+/// nothing.
+///
+/// Returns `true` when the dense half was solved. `WEAVER_CALIB=0` skips the
+/// whole thing, which leaves the dense half at round-to-nearest.
+fn calibrate_dense(
+    model: &mut Model,
+    tk: &Tokenizer,
+    model_dir: &Path,
+    src: &mut dyn ExpertSource,
+) -> bool {
+    if std::env::var("WEAVER_CALIB").map(|v| v == "0").unwrap_or(false) {
+        eprintln!("calibration: skipped (WEAVER_CALIB=0)");
+        return false;
+    }
+    let path = std::env::var("WEAVER_CALIB_TEXT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| model_dir.join("calib_corpus.txt"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("calibration: {}: {e}", path.display());
+            eprintln!("  the dense half stays at round-to-nearest without it.");
+            eprintln!(
+                "  write one with: python3 crates/weaver-engine/src/bin/calib_corpus.py --out {}",
+                path.display()
+            );
+            return false;
+        }
+    };
+    let ids = tk.encode(&text);
+    let seqlen: usize = std::env::var("WEAVER_CALIB_SEQLEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let samples: usize = std::env::var("WEAVER_CALIB_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let seqs = calib::sequences(&ids, seqlen, samples);
+    if seqs.is_empty() {
+        eprintln!(
+            "calibration: {} has {} tokens, not enough for one {seqlen}-token sequence",
+            path.display(),
+            ids.len()
+        );
+        return false;
+    }
+    eprintln!(
+        "calibration: {} sequences of {seqlen} tokens from {} ({} tokens)",
+        seqs.len(),
+        path.display(),
+        ids.len()
+    );
+    let t0 = Instant::now();
+    let collector = calib::Collector::new(model.layers.len());
+    calib::set_sink(Some(collector.sink()));
+    for (i, seq) in seqs.iter().enumerate() {
+        model.reset();
+        model.forward(seq, src);
+        if i % 4 == 3 || i + 1 == seqs.len() {
+            eprint!(
+                "\r  calibration: {}/{} sequences  {:.0}s",
+                i + 1,
+                seqs.len(),
+                t0.elapsed().as_secs_f32()
+            );
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        }
+    }
+    calib::set_sink(None);
+    eprintln!(
+        "\r  calibration: {} sequences in {:.1}s",
+        seqs.len(),
+        t0.elapsed().as_secs_f32()
+    );
+    let t1 = Instant::now();
+    let n = model.quantize_dense_gptq(&collector);
+    eprintln!("  solved: {n} projections in {:.1}s", t1.elapsed().as_secs_f32());
+    if let Some(r) = weaver_engine::gptq_solve::ratio_report() {
+        eprintln!("  output error vs round-to-nearest: {r:.3} (lower is better)");
+    }
+    n > 0
+}
+
+/// `log p(target)` from the logits, in f64.///
 /// The softmax is computed the way `torch.log_softmax` computes it on a f64
 /// tensor — subtract the max, exponentiate, sum, divide — so the reference
 /// script and this binary agree to the last digit instead of differing by the

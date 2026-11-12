@@ -268,7 +268,104 @@ pub fn rope_inplace_yarn(
     }
 }
 
-/// A dense projection's host storage: exact f32, or bf16.
+/// A projection held at 4 bits: the pager's `q4` payload, and its device copy.
+///
+/// The payload is exactly what `weaver_pager::q4` stores for an expert: nibbles
+/// biased by eight (`value = (nibble - 8) * scale`), two per byte, low nibble
+/// first, and one f32 scale per group of `group` weights along the input
+/// dimension, in row-major `[rows][groups]` order. That is the same encoding a
+/// GPTQ checkpoint uses, which is why a GPTQ payload can be carried here without
+/// a single weight being re-rounded.
+///
+/// The device copy is uploaded once and kept: `gpu::alloc` plus `gpu::copy_in`
+/// are the same two calls the pager makes for an expert blob, and the same
+/// `gpu::q4_gemv` kernel reads it. Nothing here re-quantizes anything — the
+/// bytes that arrive on the card are the bytes the solver produced.
+#[derive(Debug)]
+pub struct Q4Weight {
+    /// `rows * cols / 2` bytes: two nibbles per weight.
+    pub q: Vec<u8>,
+    /// `rows * ceil(cols / group)` scales.
+    pub s: Vec<f32>,
+    pub rows: usize,
+    pub cols: usize,
+    pub group: usize,
+    /// `(nibbles, scales)` device addresses, once uploaded.
+    dev: std::sync::Mutex<Option<(u64, u64)>>,
+}
+
+impl Clone for Q4Weight {
+    fn clone(&self) -> Self {
+        // A clone carries the payload and nothing else: the device copy belongs
+        // to the allocation, and a second one would have to be uploaded again.
+        Q4Weight {
+            q: self.q.clone(),
+            s: self.s.clone(),
+            rows: self.rows,
+            cols: self.cols,
+            group: self.group,
+            dev: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for Q4Weight {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.dev.lock() {
+            if let Some((dq, ds)) = g.take() {
+                crate::gpu::free_ptr(dq);
+                crate::gpu::free_ptr(ds);
+            }
+        }
+    }
+}
+
+impl Q4Weight {
+    pub fn new(q: Vec<u8>, s: Vec<f32>, rows: usize, cols: usize, group: usize) -> Self {
+        assert_eq!(q.len(), rows * cols / 2, "q4 payload: nibble count");
+        assert!(group > 0 && group.is_power_of_two(), "q4 group must be a power of two");
+        Q4Weight { q, s, rows, cols, group, dev: std::sync::Mutex::new(None) }
+    }
+
+    /// The device copy of this payload, uploaded on first use.
+    ///
+    /// Returns `None` when there is no card, or when the card is out of memory —
+    /// the caller then runs the host path, which computes the same numbers out
+    /// of the same nibbles.
+    pub fn device(&self) -> Option<(u64, u64)> {
+        let mut g = self.dev.lock().ok()?;
+        if let Some(v) = *g {
+            return Some(v);
+        }
+        if !crate::gpu::init() || self.q.is_empty() {
+            return None;
+        }
+        let dq = crate::gpu::alloc(self.q.len())?;
+        let ds = crate::gpu::alloc(self.s.len() * 4)?;
+        // SAFETY: `s` is a live f32 slice; this view is exactly its bytes.
+        let sb = unsafe {
+            std::slice::from_raw_parts(self.s.as_ptr() as *const u8, self.s.len() * 4)
+        };
+        if !crate::gpu::copy_in(dq, &self.q) || !crate::gpu::copy_in(ds, sb) {
+            crate::gpu::free_ptr(dq);
+            crate::gpu::free_ptr(ds);
+            return None;
+        }
+        *g = Some((dq, ds));
+        Some((dq, ds))
+    }
+
+    /// Expand one row back to f32.
+    pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
+        let cols = self.cols;
+        let ng = cols.div_ceil(self.group);
+        let q = &self.q[r * cols / 2..(r + 1) * cols / 2];
+        let s = &self.s[r * ng..(r + 1) * ng];
+        weaver_pager::q4::dequant_row(q, s, cols, self.group, out);
+    }
+}
+
+/// A dense projection's host storage: exact f32, bf16, or 4 bits.
 ///
 /// The 35B's dense half is 9.3 GB as f32 and this box leaves 8.9 GB free, so the
 /// host copy can be half width while the arithmetic stays f32: a matvec widens
@@ -276,10 +373,17 @@ pub fn rope_inplace_yarn(
 /// because the device copy is already bf16 — so narrowing buys RAM and nothing
 /// else. Off by default (`WEAVER_HOST_BF16=1`), which keeps every model that
 /// already worked bit-identical.
+///
+/// [`W::Q4`] is the third width: a projection that was quantized *before* it
+/// reached the engine, either because the checkpoint shipped it that way (a
+/// GPTQ checkpoint) or because a calibration pass quantized it (see
+/// [`crate::gptq_solve`]). The payload is carried as-is; nothing is re-rounded
+/// on the way to the card.
 #[derive(Clone, Debug)]
 pub enum W {
     F32(Vec<f32>),
     Bf16(Vec<u16>),
+    Q4(Q4Weight),
 }
 
 fn host_bf16() -> bool {
@@ -306,6 +410,7 @@ impl W {
         match self {
             W::F32(v) => v.len(),
             W::Bf16(v) => v.len(),
+            W::Q4(q) => q.rows * q.cols,
         }
     }
 
@@ -316,7 +421,27 @@ impl W {
     pub fn as_f32(&self) -> Option<&[f32]> {
         match self {
             W::F32(v) => Some(v),
-            W::Bf16(_) => None,
+            _ => None,
+        }
+    }
+
+    /// A copy of the weights as f32.
+    ///
+    /// The GPTQ solver works in f32 whatever the host width is; a bf16 host
+    /// copy is widened here, one matrix at a time.
+    pub fn f32_copy(&self) -> Vec<f32> {
+        match self {
+            W::F32(v) => v.clone(),
+            W::Bf16(v) => v.iter().map(|&h| bf16_to_f32(h)).collect(),
+            W::Q4(q) => {
+                let mut out = vec![0.0f32; q.rows * q.cols];
+                let mut row = vec![0.0f32; q.cols];
+                for r in 0..q.rows {
+                    q.dequant_row(r, &mut row);
+                    out[r * q.cols..(r + 1) * q.cols].copy_from_slice(&row);
+                }
+                out
+            }
         }
     }
 
@@ -329,6 +454,10 @@ impl W {
                     *o = bf16_to_f32(*h);
                 }
             }
+            // A quantized token table is read one row at a time, so the row is
+            // expanded here and thrown away: the lookup is a row copy, not a
+            // matvec, and the table is never touched twice.
+            W::Q4(q) => q.dequant_row(r, out),
         }
     }
 }
@@ -363,6 +492,34 @@ pub fn matvec_w(w: &W, rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>
                 }
                 out[r] = dot(&row, x) + bias.map_or(0.0, |b| b[r]);
             }
+        }
+        // A projection that arrived already quantized. The payload goes to the
+        // card as it is — no re-rounding, no second scale — and the kernel
+        // computes the same product the host path would.
+        W::Q4(q) => {
+            assert_eq!(x.len(), cols, "matvec input shape");
+            assert!(out.len() >= rows, "matvec output too small");
+            if let Some((dq, ds)) = q.device() {
+                if crate::gpu::q4_gemv(dq, ds, rows, cols, q.group, x, out) {
+                    add_bias(out, rows, bias);
+                    return;
+                }
+            }
+            // No card, or the card refused: the same nibbles, expanded inside the
+            // dot product on the host.
+            weaver_pager::q4::gemv(&q.q, &q.s, rows, cols, q.group, x, out, threads());
+            add_bias(out, rows, bias);
+        }
+    }
+}
+
+/// The q4 kernel has no bias add, so a biased projection gets its bias here.
+/// It is `rows` adds against a matvec that just did `rows * cols` multiplies.
+#[inline]
+fn add_bias(out: &mut [f32], rows: usize, bias: Option<&[f32]>) {
+    if let Some(b) = bias {
+        for (o, v) in out[..rows].iter_mut().zip(b) {
+            *o += v;
         }
     }
 }

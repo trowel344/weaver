@@ -11,9 +11,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::attn::{Attn, KvCache};
+use crate::calib::{self, Role};
 use crate::cfg::ArchConfig;
 use crate::expert::{ExpertSource, ResidentExperts};
-use crate::math::{self, W};
+use crate::gptq_solve;
+use crate::math::{self, W, Q4Weight};
 use crate::moe::{self, Mlp};
 use crate::weights::{self, Shards};
 
@@ -62,6 +64,8 @@ impl Layer {
 
 pub struct Model {
     pub cfg: ArchConfig,
+    /// The tensor-name prefix of the checkpoint (`model.` and friends).
+    pub prefix: String,
     /// `[vocab x hidden]`
     pub embed: W,
     pub layers: Vec<Layer>,
@@ -120,7 +124,7 @@ impl Model {
         }
         cfg.vocab = vocab;
         let tied = !sh.has("lm_head.weight");
-        let lm_head = if !tied {
+        let mut lm_head = if !tied {
             let w = sh.get("lm_head.weight")?;
             if w.len() != vocab * cfg.hidden {
                 return Err(io::Error::new(
@@ -135,6 +139,17 @@ impl Model {
             // RAM wants — to duplicate bytes that are already in `embed`.
             W::F32(Vec::new())
         };
+        // A checkpoint that ships the head at 4 bits: use its payload. The
+        // rounding it carries was paid for by whoever made the checkpoint, and
+        // re-quantizing it would throw that away for a worse one.
+        let mut embed = embed;
+        if tied {
+            if let Some(w) = load_payload(&sh, &format!("{prefix}embed_tokens"), vocab, cfg.hidden) {
+                embed = w;
+            }
+        } else if let Some(w) = load_payload(&sh, "lm_head", vocab, cfg.hidden) {
+            lm_head = w;
+        }
         let mut norm = sh.require(
             &[format!("{prefix}norm.weight"), "model.norm.weight".to_string()],
             "final norm",
@@ -155,7 +170,11 @@ impl Model {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut expert_layers: Vec<Vec<f32>> = Vec::new();
         for i in 0..cfg.n_layers {
-            layers.push(weights::load_layer(&sh, &cfg, i)?);
+            let mut layer = weights::load_layer(&sh, &cfg, i)?;
+            // A checkpoint that ships the dense half at 4 bits keeps its own
+            // rounding; use it rather than quantizing again.
+            apply_payloads(&sh, &cfg, i, &mut layer);
+            layers.push(layer);
             if any_moe {
                 if cfg.is_moe_layer(i) {
                     expert_layers.push(weights::load_experts(&sh, &cfg, i)?);
@@ -186,6 +205,7 @@ impl Model {
             model: Model {
                 cache: KvCache::new(cfg.n_layers, 0),
                 cfg,
+                prefix: prefix.clone(),
                 embed,
                 layers,
                 norm,
@@ -220,6 +240,9 @@ impl Model {
                 }
                 // Already bf16 in RAM: straight copy, no second conversion.
                 W::Bf16(v) => crate::gpu::upload_bf16_raw(v),
+                // Already 4 bits: the payload goes to the card when it is first
+                // used, and there is nothing wider to mirror.
+                W::Q4(_) => true,
             };
             if ok {
                 n.set(n.get() + 1);
@@ -245,7 +268,11 @@ impl Model {
         // projection and has to be on the device.
         let host_embed = !self.tied
             && std::env::var("WEAVER_EMBED_HOST").map(|v| v != "0").unwrap_or(true);
-        if !host_embed {
+        // A tied table that has been quantized on its own is only the lookup
+        // now: the payload is the logits projection, and mirroring the table
+        // would cost VRAM for nothing.
+        let head_separate = !self.lm_head.is_empty();
+        if !host_embed && !(self.tied && head_separate) {
             up(&self.embed);
         }
         if !self.tied {
@@ -347,6 +374,12 @@ impl Model {
                 // Host bf16 is the normal case for a checkpoint this size on this
                 // box, and it quantizes row by row, so no f32 copy is materialized.
                 W::Bf16(v) => crate::gpu::q4_register_bf16(v, rows, cols),
+                // Already 4 bits, and already the *right* 4 bits: the payload
+                // was solved (or shipped) before it got here, so re-quantizing
+                // it would throw away a rounding that was paid for. The
+                // payload goes to the card now, so the VRAM is claimed before
+                // the KV cache grows into it.
+                W::Q4(q) => q.device().is_some(),
             };
             if ok {
                 n.set(n.get() + 1);
@@ -355,8 +388,13 @@ impl Model {
         // A host-resident embedding is a row lookup, never a projection, so there
         // is nothing to gain from registering it — and it would cost VRAM. A tied
         // table is the logits head and does get converted.
+        //
+        // When the head has been quantized separately (`lm_head` holds a
+        // payload), the table is *only* the lookup: it stays at full width, and
+        // the payload is what the logits projection uses.
+        let head_separate = !self.lm_head.is_empty();
         if head_bits == 4 {
-            if self.tied {
+            if self.tied && !head_separate {
                 put(&self.embed, self.cfg.vocab, hidden);
             }
             if !self.tied {
@@ -403,6 +441,309 @@ impl Model {
             }
         }
         (n.get(), before)
+    }
+
+    /// Whether the dense half already carries a 4-bit payload.
+    ///
+    /// A GPTQ checkpoint (or a directory packed from one) ships its own
+    /// rounding, and there is nothing to solve: re-solving it would throw away
+    /// the rounding the checkpoint's author paid for.
+    pub fn dense_is_quantized(&self) -> bool {
+        if !self.lm_head.is_empty() {
+            return true;
+        }
+        self.layers.iter().any(|l| match &l.attn {
+            Attn::Gqa(g) => {
+                matches!(g.q, W::Q4(_))
+                    || matches!(g.k, W::Q4(_))
+                    || matches!(g.v, W::Q4(_))
+                    || matches!(g.o, W::Q4(_))
+            }
+            Attn::Gdn(d) => {
+                matches!(d.in_qkv, W::Q4(_)) || matches!(d.out_proj, W::Q4(_))
+            }
+            Attn::Mla(_) => false,
+        })
+    }
+
+    /// Every dense projection, with the name it is stored under.
+    ///
+    /// The names are the ones a GPTQ checkpoint uses, so a payload written
+    /// here and a payload read from a checkpoint are the same thing.
+    pub fn dense_projections(&self) -> Vec<(String, &W, usize, usize)> {
+        let mut out = Vec::new();
+        let hidden = self.cfg.hidden;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let pre = format!("{}layers.{i}.", self.prefix);
+            match &layer.attn {
+                Attn::Gqa(g) => {
+                    out.push((format!("{pre}self_attn.q_proj"), &g.q, g.q.len() / hidden, hidden));
+                    out.push((format!("{pre}self_attn.k_proj"), &g.k, g.k.len() / hidden, hidden));
+                    out.push((format!("{pre}self_attn.v_proj"), &g.v, g.v.len() / hidden, hidden));
+                    out.push((format!("{pre}self_attn.o_proj"), &g.o, hidden, g.o.len() / hidden));
+                }
+                Attn::Gdn(d) => {
+                    out.push((
+                        format!("{pre}linear_attn.in_proj_qkv"),
+                        &d.in_qkv,
+                        d.in_qkv.len() / hidden,
+                        hidden,
+                    ));
+                    out.push((
+                        format!("{pre}linear_attn.out_proj"),
+                        &d.out_proj,
+                        hidden,
+                        d.out_proj.len() / hidden,
+                    ));
+                }
+                Attn::Mla(_) => {}
+            }
+            match &layer.mlp {
+                Mlp::Dense(d) => {
+                    let inter = d.gate.len() / hidden;
+                    out.push((format!("{pre}mlp.gate_proj"), &d.gate, inter, hidden));
+                    out.push((format!("{pre}mlp.up_proj"), &d.up, inter, hidden));
+                    out.push((format!("{pre}mlp.down_proj"), &d.down, hidden, inter));
+                }
+                Mlp::Moe(p) => {
+                    if let Some(s) = &p.shared {
+                        let inter = s.gate.len() / hidden;
+                        out.push((format!("{pre}mlp.shared_expert.gate_proj"), &s.gate, inter, hidden));
+                        out.push((format!("{pre}mlp.shared_expert.up_proj"), &s.up, inter, hidden));
+                        out.push((format!("{pre}mlp.shared_expert.down_proj"), &s.down, hidden, inter));
+                    }
+                }
+            }
+        }
+        // The logits projection. A tied checkpoint's head is the embedding
+        // table until it is quantized on its own.
+        let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+        out.push(("lm_head".to_string(), head, self.cfg.vocab, hidden));
+        out
+    }
+
+    /// Write the solved payloads next to the model.
+    ///
+    /// The calibration pass is expensive and its result does not change from
+    /// one run to the next, so it is cached: the next run reads the payload
+    /// back instead of solving it again.
+    pub fn save_dense_payloads(&self, path: impl AsRef<Path>) -> io::Result<usize> {
+        let mut records = Vec::new();
+        for (name, w, rows, cols) in self.dense_projections() {
+            let W::Q4(q) = w else { continue };
+            records.push(crate::q4file::Record {
+                name,
+                rows,
+                cols,
+                group: q.group,
+                scales: q.s.clone(),
+                nibbles: q.q.clone(),
+            });
+        }
+        crate::q4file::write(path, &records)?;
+        Ok(records.len())
+    }
+
+    /// Read the solved payloads back.
+    ///
+    /// Returns how many projections were replaced.
+    pub fn load_dense_payloads(&mut self, path: impl AsRef<Path>) -> io::Result<usize> {
+        let records = crate::q4file::read(path)?;
+        let head_bits = std::env::var("WEAVER_HEAD_BITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        let mut n = 0;
+        for r in records {
+            if r.name == "lm_head" && head_bits == 0 {
+                continue;
+            }
+            let w = W::Q4(Q4Weight::new(r.nibbles, r.scales, r.rows, r.cols, r.group));
+            let name = r.name.clone();
+            if self.set_dense_projection(&name, &w) || self.set_dense_mlp_projection(&name, &w) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Replace one projection by name.
+    fn set_dense_projection(&mut self, name: &str, w: &W) -> bool {
+        let hidden = self.cfg.hidden;
+        if name == "lm_head" {
+            self.lm_head = w.clone();
+            return true;
+        }
+        // `model.layers.3.self_attn.q_proj`
+        let Some(rest) = name.strip_prefix(&format!("{}layers.", self.prefix)) else {
+            return false;
+        };
+        let Some((l, rest)) = rest.split_once('.') else { return false };
+        let Ok(layer) = l.parse::<usize>() else { return false };
+        if layer >= self.layers.len() {
+            return false;
+        }
+        let layer = &mut self.layers[layer];
+        match &mut layer.attn {
+            Attn::Gqa(g) => match rest {
+                "self_attn.q_proj" => g.q = w.clone(),
+                "self_attn.k_proj" => g.k = w.clone(),
+                "self_attn.v_proj" => g.v = w.clone(),
+                "self_attn.o_proj" => g.o = w.clone(),
+                _ => return false,
+            },
+            Attn::Gdn(d) => match rest {
+                "linear_attn.in_proj_qkv" => d.in_qkv = w.clone(),
+                "linear_attn.out_proj" => d.out_proj = w.clone(),
+                _ => return false,
+            },
+            Attn::Mla(_) => return false,
+        }
+        let _ = hidden;
+        true
+    }
+
+    /// Replace one projection by name, in the MLP.
+    fn set_dense_mlp_projection(&mut self, name: &str, w: &W) -> bool {
+        let Some(rest) = name.strip_prefix(&format!("{}layers.", self.prefix)) else {
+            return false;
+        };
+        let Some((l, rest)) = rest.split_once('.') else { return false };
+        let Ok(layer) = l.parse::<usize>() else { return false };
+        if layer >= self.layers.len() {
+            return false;
+        }
+        let layer = &mut self.layers[layer];
+        match &mut layer.mlp {
+            Mlp::Dense(d) => match rest {
+                "mlp.gate_proj" => d.gate = w.clone(),
+                "mlp.up_proj" => d.up = w.clone(),
+                "mlp.down_proj" => d.down = w.clone(),
+                _ => return false,
+            },
+            Mlp::Moe(p) => {
+                let Some(s) = &mut p.shared else { return false };
+                match rest {
+                    "mlp.shared_expert.gate_proj" => s.gate = w.clone(),
+                    "mlp.shared_expert.up_proj" => s.up = w.clone(),
+                    "mlp.shared_expert.down_proj" => s.down = w.clone(),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// The weights of the logits projection.
+    ///
+    /// A tied checkpoint's head *is* the embedding table — unless the head has
+    /// been quantized on its own, in which case `lm_head` holds the payload and
+    /// the table stays what it always was: the lookup.
+    pub fn head(&self) -> &W {
+        if self.lm_head.is_empty() {
+            &self.embed
+        } else {
+            &self.lm_head
+        }
+    }
+
+    /// Replace the dense projections with 4-bit payloads solved against the
+    /// calibration statistics.
+    ///
+    /// The payload is GPTQ's: the rounding of each weight is chosen to
+    /// minimize the *output* error of the projection, given the statistics of
+    /// its input. Nothing is rounded twice — the bytes that come out of the
+    /// solver are the bytes that go to the card.
+    ///
+    /// Returns the number of projections that were replaced. A projection
+    /// without usable statistics (an attention kind this path does not
+    /// capture, say) is left alone, and keeps whatever width it had.
+    pub fn quantize_dense_gptq(&mut self, calib: &calib::Collector) -> usize {
+        // The group size is the dense half's own choice: the experts keep the
+        // checkpoint's, but the dense weights are solved here, and a smaller
+        // group means a finer scale per weight (and more scales: one f32 per
+        // group, so a group of 32 costs a bit per weight instead of a bit per
+        // four).
+        let group = std::env::var("WEAVER_DENSE_GROUP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|g| *g > 0 && g.is_power_of_two())
+            .unwrap_or(weaver_pager::q4::DEFAULT_GROUP);
+        let hidden = self.cfg.hidden;
+        let mut n = 0;
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            match &mut layer.attn {
+                Attn::Gqa(g) => {
+                    let h = calib.take(Role::AttnIn, i);
+                    let qd = g.q.len() / hidden;
+                    let kd = g.k.len() / hidden;
+                    n += solve("q_proj", &mut g.q, qd, hidden, group, h.as_ref());
+                    n += solve("k_proj", &mut g.k, kd, hidden, group, h.as_ref());
+                    n += solve("v_proj", &mut g.v, kd, hidden, group, h.as_ref());
+                    let ho = calib.take(Role::AttnOut, i);
+                    let od = g.o.len() / hidden;
+                    n += solve("o_proj", &mut g.o, hidden, od, group, ho.as_ref());
+                }
+                Attn::Gdn(d) => {
+                    let h = calib.take(Role::AttnIn, i);
+                    let qd = d.in_qkv.len() / hidden;
+                    let zd = d.in_z.len() / hidden;
+                    n += solve("in_proj_qkv", &mut d.in_qkv, qd, hidden, group, h.as_ref());
+                    n += solve("in_proj_z", &mut d.in_z, zd, hidden, group, h.as_ref());
+                    let ho = calib.take(Role::AttnOut, i);
+                    let od = d.out_proj.len() / hidden;
+                    n += solve("out_proj", &mut d.out_proj, hidden, od, group, ho.as_ref());
+                }
+                // MLA's low-rank pair is not a plain row-major projection.
+                Attn::Mla(_) => {}
+            }
+            match &mut layer.mlp {
+                Mlp::Dense(d) => {
+                    let h = calib.take(Role::MlpIn, i);
+                    let inter = d.gate.len() / hidden;
+                    n += solve("gate_proj", &mut d.gate, inter, hidden, group, h.as_ref());
+                    n += solve("up_proj", &mut d.up, inter, hidden, group, h.as_ref());
+                    let hd = calib.take(Role::MlpDown, i);
+                    n += solve("down_proj", &mut d.down, hidden, inter, group, hd.as_ref());
+                }
+                Mlp::Moe(p) => {
+                    if let Some(s) = &mut p.shared {
+                        let h = calib.take(Role::MlpIn, i);
+                        let inter = s.gate.len() / hidden;
+                        n += solve("shared.gate_proj", &mut s.gate, inter, hidden, group, h.as_ref());
+                        n += solve("shared.up_proj", &mut s.up, inter, hidden, group, h.as_ref());
+                        let hd = calib.take(Role::MlpDown, i);
+                        n += solve("shared.down_proj", &mut s.down, hidden, inter, group, hd.as_ref());
+                    }
+                }
+            }
+        }
+        // The head. A tied table is the lookup *and* the projection, so the
+        // payload goes to `lm_head` and the table stays at full width for the
+        // lookup: the two are different jobs and only one of them is a
+        // projection.
+        //
+        // `WEAVER_HEAD_BITS=0` leaves the head at full width, which is what
+        // the quality gate compares against: the head is the largest tensor
+        // in a small model, and the anchor (GPTQ) left it in f32.
+        let head_bits = std::env::var("WEAVER_HEAD_BITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        if head_bits == 0 {
+            return n;
+        }
+        let hh = calib.take(Role::Head, 0);
+        let rows = self.cfg.vocab;
+        if self.tied {
+            if let Some(w) = solve_payload("lm_head", &self.embed, rows, hidden, group, hh.as_ref()) {
+                self.lm_head = w;
+                n += 1;
+            }
+        } else {
+            n += solve("lm_head", &mut self.lm_head, rows, hidden, group, hh.as_ref());
+        }
+        n
     }
 
     pub fn reset(&mut self) {
@@ -466,6 +807,12 @@ impl Model {
                 math::rmsnorm(d, &layer.input_norm, eps);
             }
             stage_add(1, s0);
+            // The input of `q_proj`, `k_proj` and `v_proj`: the calibration
+            // statistics of the attention's input.
+            calib::capture(|s| {
+                s.layer(i);
+                s.attn_in(&normed, n);
+            });
             let s0 = std::time::Instant::now();
             let a = layer.attn.forward(cfg, cache, &normed, n);
             stage_add(2, s0);
@@ -480,21 +827,57 @@ impl Model {
                 math::rmsnorm(d, &layer.post_norm, eps);
             }
             stage_add(1, s0);
+            // The input of `gate_proj` and `up_proj`.
+            calib::capture(|s| s.mlp_in(&normed, n));
             let s0 = std::time::Instant::now();
             let m = match &layer.mlp {
                 Mlp::Dense(d) => {
                     let mut out = vec![0.0f32; n * hidden];
                     let inter = d.down.len() / hidden;
-                    for r in 0..n {
-                        let y = moe::expert_mlp(
-                            &normed[r * hidden..(r + 1) * hidden],
-                            &d.gate,
-                            &d.up,
-                            &d.down,
-                            hidden,
-                            inter,
-                        );
-                        out[r * hidden..(r + 1) * hidden].copy_from_slice(&y);
+                    // The intermediate is the input of `down_proj`, and the
+                    // capture needs it. Without a capture the MLP is the
+                    // library's, unchanged.
+                    let capturing = calib::capture(|_| true).is_some();
+                    if capturing {
+                        // The whole batch at once: the statistics are
+                        // accumulated per batch, and a capture per row would
+                        // mean a thread spawn per row per layer.
+                        let mut inter_buf = vec![0.0f32; n * inter];
+                        for r in 0..n {
+                            let x = &normed[r * hidden..(r + 1) * hidden];
+                            let mut g = vec![0.0f32; inter];
+                            let mut u = vec![0.0f32; inter];
+                            math::matvec_w(&d.gate, inter, hidden, x, None, &mut g);
+                            math::matvec_w(&d.up, inter, hidden, x, None, &mut u);
+                            for j in 0..inter {
+                                inter_buf[r * inter + j] = math::silu(g[j]) * u[j];
+                            }
+                        }
+                        calib::capture(|s| s.mlp_down(&inter_buf, n));
+                        for r in 0..n {
+                            let mut y = vec![0.0f32; hidden];
+                            math::matvec_w(
+                                &d.down,
+                                hidden,
+                                inter,
+                                &inter_buf[r * inter..(r + 1) * inter],
+                                None,
+                                &mut y,
+                            );
+                            out[r * hidden..(r + 1) * hidden].copy_from_slice(&y);
+                        }
+                    } else {
+                        for r in 0..n {
+                            let y = moe::expert_mlp(
+                                &normed[r * hidden..(r + 1) * hidden],
+                                &d.gate,
+                                &d.up,
+                                &d.down,
+                                hidden,
+                                inter,
+                            );
+                            out[r * hidden..(r + 1) * hidden].copy_from_slice(&y);
+                        }
                     }
                     out
                 }
@@ -512,8 +895,10 @@ impl Model {
         let s0 = std::time::Instant::now();
         let mut last = x[(n - 1) * hidden..].to_vec();
         math::rmsnorm(&mut last, &self.norm, eps);
+        // The input of the logits projection.
+        calib::capture(|s| s.head_in(&last, 1));
         let mut logits = vec![0.0f32; self.cfg.vocab];
-        let head = if self.tied { &self.embed } else { &self.lm_head };
+        let head = self.head();
         math::matvec_w(head, self.cfg.vocab, hidden, &last, None, &mut logits);
         stage_add(4, s0);
         logits
@@ -525,5 +910,168 @@ impl Model {
             + if self.tied { 0 } else { self.lm_head.len() as u64 }
             + self.norm.len() as u64
             + self.layers.iter().map(|l| l.n_params()).sum::<u64>()
+    }
+}
+
+/// Solve one projection against its Hessian and replace it with the payload.
+///
+/// Returns 1 when the projection was replaced, 0 when it was left alone —
+/// which happens when there are no statistics for it, when they describe a
+/// different width, or when the factorisation failed.
+fn solve(
+    name: &str,
+    w: &mut W,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    h: Option<&gptq_solve::Hessian>,
+) -> usize {
+    match solve_payload(name, w, rows, cols, group, h) {
+        Some(nw) => {
+            *w = nw;
+            1
+        }
+        None => 0,
+    }
+}
+
+/// The payload for one projection, if it can be solved.
+fn solve_payload(
+    name: &str,
+    w: &W,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    h: Option<&gptq_solve::Hessian>,
+) -> Option<W> {
+    let h = h?;
+    if h.n != cols || h.samples == 0 {
+        return None;
+    }
+    if matches!(w, W::Q4(_)) {
+        // Already quantized: the payload it carries is the one to keep.
+        return None;
+    }
+    if w.len() != rows * cols || rows == 0 || cols == 0 {
+        return None;
+    }
+    if cols % 2 != 0 || group == 0 || cols % group != 0 {
+        return None;
+    }
+    let wf = w.f32_copy();
+    let m = h.inverse_hessian(gptq_solve::DAMP)?;
+    let p = gptq_solve::quantize(&wf, rows, cols, group, &m);
+    // What the solver is worth, measured the way a perplexity sees it: the
+    // error of the layer's *output* against the calibration data, against the
+    // same number for round-to-nearest.
+    if std::env::var("WEAVER_QUIET").is_err() {
+        let rtn = gptq_solve::rtn_payload(&wf, rows, cols, group);
+        let a = gptq_solve::output_error(&wf, &p, h, 32);
+        let b = gptq_solve::output_error(&wf, &rtn, h, 32);
+        if b > 0.0 {
+            gptq_solve::record_ratio(a / b);
+            if std::env::var("WEAVER_CALIB_DEBUG").is_ok() {
+                eprintln!("    {name}: output error {a:.6e} vs rtn {b:.6e}  ratio {:.3}", a / b);
+            }
+        }
+    }
+    gptq_solve::count_solved();
+    Some(W::Q4(Q4Weight::new(p.q, p.s, rows, cols, group)))
+}
+
+/// Load the 4-bit payload of a projection, if the checkpoint ships one.
+///
+/// A GPTQ checkpoint stores `qweight` and `scales` where a plain checkpoint
+/// stores `weight`. The payload is carried across unchanged: the nibbles are
+/// the ones the checkpoint's author chose, and they are read in the pager's
+/// layout — the same encoding, transposed.
+fn load_payload(sh: &Shards, stem: &str, rows: usize, cols: usize) -> Option<W> {
+    let qw = format!("{stem}.qweight");
+    if !sh.has(&qw) {
+        return None;
+    }
+    let q = sh.get_i32(&qw).ok()?;
+    let s = sh.get(&format!("{stem}.scales")).ok()?;
+    if rows == 0 || cols == 0 || cols % 8 != 0 {
+        return None;
+    }
+    if q.len() != (cols / 8) * rows {
+        return None;
+    }
+    let ng = s.len() / rows;
+    if ng == 0 || ng * rows != s.len() {
+        return None;
+    }
+    let group = cols / ng;
+    if group * ng != cols || !group.is_power_of_two() {
+        return None;
+    }
+    let mut nib = vec![0u8; rows * cols / 2];
+    let mut sc = vec![0.0f32; rows * ng];
+    crate::gptq::repack(&q, &s, rows, cols, &mut nib, &mut sc);
+    Some(W::Q4(Q4Weight::new(nib, sc, rows, cols, group)))
+}
+
+/// Replace a layer's projections with the payloads the checkpoint ships.
+fn apply_payloads(sh: &Shards, cfg: &ArchConfig, i: usize, layer: &mut Layer) {
+    let pre = format!("{}layers.{i}.", sh.prefix());
+    let hidden = cfg.hidden;
+    match &mut layer.attn {
+        Attn::Gqa(g) => {
+            let qd = g.q.len() / hidden;
+            let kd = g.k.len() / hidden;
+            let od = g.o.len() / hidden;
+            if let Some(w) = load_payload(sh, &format!("{pre}self_attn.q_proj"), qd, hidden) {
+                g.q = w;
+            }
+            if let Some(w) = load_payload(sh, &format!("{pre}self_attn.k_proj"), kd, hidden) {
+                g.k = w;
+            }
+            if let Some(w) = load_payload(sh, &format!("{pre}self_attn.v_proj"), kd, hidden) {
+                g.v = w;
+            }
+            if let Some(w) = load_payload(sh, &format!("{pre}self_attn.o_proj"), hidden, od) {
+                g.o = w;
+            }
+        }
+        Attn::Gdn(d) => {
+            let qd = d.in_qkv.len() / hidden;
+            let od = d.out_proj.len() / hidden;
+            if let Some(w) = load_payload(sh, &format!("{pre}linear_attn.in_proj_qkv"), qd, hidden) {
+                d.in_qkv = w;
+            }
+            if let Some(w) = load_payload(sh, &format!("{pre}linear_attn.out_proj"), hidden, od) {
+                d.out_proj = w;
+            }
+        }
+        Attn::Mla(_) => {}
+    }
+    match &mut layer.mlp {
+        Mlp::Dense(d) => {
+            let inter = d.gate.len() / hidden;
+            if let Some(w) = load_payload(sh, &format!("{pre}mlp.gate_proj"), inter, hidden) {
+                d.gate = w;
+            }
+            if let Some(w) = load_payload(sh, &format!("{pre}mlp.up_proj"), inter, hidden) {
+                d.up = w;
+            }
+            if let Some(w) = load_payload(sh, &format!("{pre}mlp.down_proj"), hidden, inter) {
+                d.down = w;
+            }
+        }
+        Mlp::Moe(p) => {
+            if let Some(s) = &mut p.shared {
+                let inter = s.gate.len() / hidden;
+                if let Some(w) = load_payload(sh, &format!("{pre}mlp.shared_expert.gate_proj"), inter, hidden) {
+                    s.gate = w;
+                }
+                if let Some(w) = load_payload(sh, &format!("{pre}mlp.shared_expert.up_proj"), inter, hidden) {
+                    s.up = w;
+                }
+                if let Some(w) = load_payload(sh, &format!("{pre}mlp.shared_expert.down_proj"), hidden, inter) {
+                    s.down = w;
+                }
+            }
+        }
     }
 }

@@ -78,6 +78,10 @@ impl Gdn {
         let mut qh = vec![0.0f32; dk];
         let mut kh = vec![0.0f32; dk];
         let mut res = vec![0.0f32; n * hidden];
+        // The gated delta net's own output: the input of `out_proj`, and one
+        // of the things a calibration pass collects. The scan is per token, so
+        // the rows are gathered here and handed over in one go.
+        let mut collected = vec![0.0f32; n * vd];
 
         for r in 0..n {
             let xr = &x[r * hidden..(r + 1) * hidden];
@@ -167,10 +171,12 @@ impl Gdn {
                 o[h * dv..(h + 1) * dv].copy_from_slice(&head);
             }
 
+            collected[r * vd..(r + 1) * vd].copy_from_slice(&o);
             math::matvec_w(
                 &self.out_proj, hidden, vd, &o, None, &mut res[r * hidden..(r + 1) * hidden],
             );
         }
+        crate::calib::capture(|s| s.attn_out(&collected, n));
         res
     }
 }

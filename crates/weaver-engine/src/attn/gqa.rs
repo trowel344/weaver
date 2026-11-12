@@ -259,6 +259,10 @@ impl Gqa {
             }
         }
 
+        // The attention's own output: the input of `o_proj`, and one of the
+        // five things a calibration pass collects.
+        crate::calib::capture(|s| s.attn_out(&out, n));
+
         let mut res = vec![0.0f32; n * hidden];
         for r in 0..n {
             math::matvec_w(&self.o, hidden, qd, &out[r * qd..(r + 1) * qd], None, &mut res[r * hidden..(r + 1) * hidden]);
