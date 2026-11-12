@@ -365,7 +365,7 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
     let samples: usize = std::env::var("WEAVER_CALIB_SAMPLES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(16);
+        .unwrap_or(32);
     let seqlen: usize = std::env::var("WEAVER_CALIB_SEQLEN")
         .ok()
         .and_then(|v| v.parse().ok())

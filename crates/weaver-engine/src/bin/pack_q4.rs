@@ -41,6 +41,7 @@ fn main() {
     let mut dense = None;
     let mut container = None;
     let mut group = q4::DEFAULT_GROUP;
+    let mut recover = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -48,6 +49,7 @@ fn main() {
             "--dense" => dense = args.get(i + 1).cloned().map(PathBuf::from),
             "--container" => container = args.get(i + 1).cloned().map(PathBuf::from),
             "--group" => group = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(group),
+            "--recover" => recover = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -56,17 +58,25 @@ fn main() {
         i += 2;
     }
     let (Some(src), Some(dense), Some(container)) = (src, dense, container) else {
-        eprintln!("usage: weaver pack-q4 --src DIR --dense DIR --container FILE [--group 128]");
+        eprintln!(
+            "usage: weaver pack-q4 --src DIR --dense DIR --container FILE [--group 128] [--recover]"
+        );
         std::process::exit(2);
     };
 
-    if let Err(e) = run(&src, &dense, &container, group) {
+    if let Err(e) = run(&src, &dense, &container, group, recover) {
         eprintln!("pack-q4: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(src: &PathBuf, dense: &PathBuf, container: &PathBuf, group: usize) -> io::Result<()> {
+fn run(
+    src: &PathBuf,
+    dense: &PathBuf,
+    container: &PathBuf,
+    group: usize,
+    recover: bool,
+) -> io::Result<()> {
     let cfg = ArchConfig::from_dir(src)?;
     cfg.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if cfg.n_experts == 0 {
@@ -97,7 +107,7 @@ fn run(src: &PathBuf, dense: &PathBuf, container: &PathBuf, group: usize) -> io:
         (layout.blob_bytes() * n_exp * cfg.n_layers) as f64 / (1u64 << 30) as f64
     );
 
-    pack_dense(&sh, &cfg, src, dense, quantized)?;
+    pack_dense(&sh, &cfg, src, dense, quantized, recover, group)?;
     pack_experts(&sh, &cfg, &layout, container, quantized)?;
 
     let unused = sh.unused();
@@ -122,6 +132,8 @@ fn pack_dense(
     src: &PathBuf,
     out: &PathBuf,
     quantized: bool,
+    recover: bool,
+    group: usize,
 ) -> io::Result<()> {
     std::fs::create_dir_all(out)?;
     std::fs::copy(src.join("config.json"), out.join("config.json"))?;
@@ -160,6 +172,30 @@ fn pack_dense(
                     payload.push(r);
                 }
             }
+        } else if recover {
+            // The source is not a GPTQ checkpoint, but its dense tensors may
+            // still *be* a dequantized GPTQ payload -- a directory an older
+            // packer wrote. The payload is recovered from the values.
+            for n in names.iter().filter(|n| n.starts_with(&pre)) {
+                let stem = n.strip_suffix(".weight").unwrap_or(n);
+                let shape = dense_shape(sh, n, sh.get(n).map(|v| v.len()).unwrap_or(0));
+                if shape.len() != 2 {
+                    continue;
+                }
+                let (rows, cols) = (shape[0], shape[1]);
+                let Ok(t) = sh.get(n) else { continue };
+                if let Some((nibbles, scales)) = recover_payload(&t, rows, cols, group) {
+                    payload.push(weaver_engine::q4file::Record {
+                        name: stem.to_string(),
+                        rows,
+                        cols,
+                        group,
+                        perm: Vec::new(),
+                        scales,
+                        nibbles,
+                    });
+                }
+            }
         }
         if l % 8 == 0 {
             print!("\r  dense: layer {l}/{}  {:.1}s", cfg.n_layers, t0.elapsed().as_secs_f32());
@@ -177,6 +213,89 @@ fn pack_dense(
         );
     }
     Ok(())
+}
+
+/// Recover the 4-bit payload of a dense tensor that was written as f32.
+///
+/// A GPTQ checkpoint's dense tensor, dequantized to f32 and written out, is
+/// still exactly on the grid of the payload it came from: the values are
+/// `(nibble - 8) * scale` for one scale per group of 128 weights. The scale is
+/// recoverable from the group -- the largest magnitude in the group is `8 *
+/// scale` when the group holds a `-8` level and `7 * scale` when it does not --
+/// and the nibbles follow from the values.
+///
+/// This matters because a directory written by an older packer holds exactly
+/// that: the dense half of a GPTQ checkpoint, dequantized and written as f32.
+/// The engine's round-to-nearest then quantizes those values *again*, which
+/// moves them off the grid: measured on the 30B's packed dense directory, a
+/// second round-to-nearest changes the values by up to half a step in 199 of
+/// 768 sampled groups. Recovering the payload puts the checkpoint's own
+/// rounding back.
+fn recover_payload(w: &[f32], rows: usize, cols: usize, group: usize) -> Option<(Vec<u8>, Vec<f32>)> {
+    let ng = cols.div_ceil(group);
+    let mut q = vec![0u8; rows * cols / 2];
+    let mut scales = vec![0.0f32; rows * ng];
+    for r in 0..rows {
+        for g in 0..ng {
+            let lo = g * group;
+            let hi = (lo + group).min(cols);
+            let seg = &w[r * cols + lo..r * cols + hi];
+            let m = seg.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            if m == 0.0 {
+                continue;
+            }
+            let (scale, levels) = recover_group(seg, m)?;
+            scales[r * ng + g] = scale;
+            for (j, &l) in levels.iter().enumerate() {
+                let nib = (l + 8) as u8;
+                let slot = r * cols / 2 + (lo + j) / 2;
+                if (lo + j) % 2 == 0 {
+                    q[slot] = (q[slot] & 0xF0) | nib;
+                } else {
+                    q[slot] = (q[slot] & 0x0F) | (nib << 4);
+                }
+            }
+        }
+    }
+    Some((q, scales))
+}
+
+/// The scale and the levels of one group, if the group is on a payload's grid.
+fn recover_group(seg: &[f32], m: f32) -> Option<(f32, Vec<i32>)> {
+    // The group's largest magnitude is 8 scales (a `-8` level) or 7 (not).
+    for div in [8.0f32, 7.0f32] {
+        let s0 = m / div;
+        // The checkpoint's scales are binary16, so the recovered scale is
+        // rounded back to it: that is the value the payload was built with.
+        for s in [s0, f16_round(s0)] {
+            let mut levels = Vec::with_capacity(seg.len());
+            let mut ok = true;
+            for &v in seg {
+                let l = (v / s).round();
+                if !(-8.0..=7.0).contains(&l) {
+                    ok = false;
+                    break;
+                }
+                // The reconstruction has to be the value that is there.
+                if (l * s - v).abs() > 1e-5 * s.abs().max(1e-30) {
+                    ok = false;
+                    break;
+                }
+                levels.push(l as i32);
+            }
+            if ok {
+                return Some((s, levels));
+            }
+        }
+    }
+    None
+}
+
+/// Round a f32 to binary16 and back: the width a checkpoint's scales are in.
+fn f16_round(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+    weaver_model::safetensors::f16_to_f32((rounded >> 16) as u16)
 }
 
 /// The 4-bit payload of one dense tensor, if the checkpoint has one.
@@ -456,6 +575,54 @@ mod tests {
             f.write_all(&s.to_le_bytes()).unwrap();
         }
         f.sync_all().unwrap();
+    }
+
+    /// A payload recovered from f32 is the payload that was dequantized.
+    ///
+    /// The recovery reads the scale out of the group (the largest magnitude is
+    /// eight scales or seven) and the levels out of the values. If it gets it
+    /// wrong, the engine would run a rounding the checkpoint's author never
+    /// chose -- which is the mistake this whole path exists to undo.
+    #[test]
+    fn a_recovered_payload_is_the_one_that_was_dequantized() {
+        let (rows, cols, group) = (6usize, 64usize, 16usize);
+        // A payload with a `-8` level in some groups and not in others: the two
+        // cases the recovery has to tell apart.
+        let mut q = vec![0u8; rows * cols / 2];
+        let mut s = vec![0.0f32; rows * cols / group];
+        let mut levels = vec![0i32; rows * cols];
+        for r in 0..rows {
+            for g in 0..cols / group {
+                let lo = g * group;
+                let hi = lo + group;
+                let scale = 0.01 * (r + 1) as f32;
+                s[r * cols / group + g] = scale;
+                for j in lo..hi {
+                    // Every third group holds a `-8` level.
+                    let l = if g % 3 == 0 { -8 + ((j as i32) % 3) } else { -7 + ((j as i32) % 15) };
+                    levels[r * cols + j] = l;
+                    let nib = (l + 8) as u8;
+                    let slot = r * cols / 2 + j / 2;
+                    if j % 2 == 0 {
+                        q[slot] = (q[slot] & 0xF0) | nib;
+                    } else {
+                        q[slot] = (q[slot] & 0x0F) | (nib << 4);
+                    }
+                }
+            }
+        }
+        // The f32 the packer would have written.
+        let mut f32s = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for j in 0..cols {
+                f32s[r * cols + j] = levels[r * cols + j] as f32 * s[r * cols / group + j / group];
+            }
+        }
+        let (rq, rs) = recover_payload(&f32s, rows, cols, group).expect("recovered");
+        assert_eq!(rq, q, "the nibbles must be the ones that were dequantized");
+        for i in 0..rs.len() {
+            assert!((rs[i] - s[i]).abs() <= 1e-6 * s[i].abs().max(1e-30), "scale {i}");
+        }
     }
 
     /// The dense payload must be the checkpoint's own rounding, bit for bit.

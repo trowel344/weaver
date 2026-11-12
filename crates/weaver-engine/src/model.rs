@@ -1026,7 +1026,22 @@ fn solve_payload(
         Some(gptq_solve::permute_hessian(h, &perm))
     };
     let href = permuted.as_ref().unwrap_or(h);
-    let m = match href.inverse_hessian(gptq_solve::DAMP) {
+    // The damping is what makes the factorisation possible at all: a
+    // projection whose input the calibration barely moved has a singular
+    // Hessian. If the first attempt still fails, the damping is raised: a
+    // weaker compensation is better than no compensation.
+    let mut m = None;
+    for k in 0..4 {
+        let damp = gptq_solve::DAMP * 10f64.powi(k);
+        match href.inverse_hessian(damp) {
+            Some(m_) => {
+                m = Some(m_);
+                break;
+            }
+            None => continue,
+        }
+    }
+    let m = match m {
         Some(m) => m,
         None => {
             // Loud, because a silent failure here means the dense half quietly
