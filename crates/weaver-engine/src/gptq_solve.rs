@@ -94,7 +94,14 @@ impl Hessian {
         if rows == 0 || n == 0 {
             return;
         }
+        // The two block sizes matter for the same reason: the matrix is 94 MB
+        // for a 4864-wide projection, so it cannot stay in cache. The samples
+        // are blocked so that a band of the matrix is written once per block of
+        // samples instead of once per sample (which is 48 GB of traffic for a
+        // batch of 512), and the rows are blocked so that the band fits in the
+        // cache while the samples stream past it.
         const SB: usize = 32;
+        const IB: usize = 64;
         let threads = crate::par::threads().min(n);
         let band = n.div_ceil(threads);
         let h = &mut self.h;
@@ -108,15 +115,21 @@ impl Hessian {
                 s.spawn(move || {
                     for r0 in (0..rows).step_by(SB) {
                         let r1 = (r0 + SB).min(rows);
-                        for i in i0..i1 {
-                            let row = &mut chunk[(i - i0) * n..(i - i0 + 1) * n];
-                            for j in i..n {
-                                let mut acc = 0.0f32;
-                                for r in r0..r1 {
-                                    acc += x[r * n + i] * x[r * n + j];
+                        let mut ib = i0;
+                        while ib < i1 {
+                            let ie = (ib + IB).min(i1);
+                            let band_rows = &mut chunk[(ib - i0) * n..(ie - i0) * n];
+                            for r in r0..r1 {
+                                let xr = &x[r * n..(r + 1) * n];
+                                for i in ib..ie {
+                                    let xi = xr[i];
+                                    let row = &mut band_rows[(i - ib) * n..(i - ib + 1) * n];
+                                    for j in i..n {
+                                        row[j] += xi * xr[j];
+                                    }
                                 }
-                                row[j] += acc;
                             }
+                            ib = ie;
                         }
                     }
                 });
@@ -414,19 +427,46 @@ pub struct Payload {
     pub rows: usize,
     pub cols: usize,
     pub group: usize,
+    /// The order the columns are in.
+    ///
+    /// Empty is the natural order. Otherwise it is GPTQ's act-order: the
+    /// columns are quantized in the order of how much the layer's output
+    /// depends on them, so the important ones are quantized first and their
+    /// errors are pushed into the unimportant ones. The groups are formed over
+    /// that order too, which concentrates the outlier columns into one group
+    /// instead of spreading them over all of them.
+    ///
+    /// The payload's columns are in this order, so whoever multiplies it has to
+    /// put the input in the same order: the dot product is the same dot
+    /// product, with the columns relabelled.
+    pub perm: Vec<u16>,
 }
 
 impl Payload {
-    /// Expand one row back to f32.
+    /// Expand one row back to f32, in the natural column order.
     pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
         let ng = self.cols.div_ceil(self.group);
+        if self.perm.is_empty() {
+            weaver_pager::q4::dequant_row(
+                &self.q[r * self.cols / 2..(r + 1) * self.cols / 2],
+                &self.s[r * ng..(r + 1) * ng],
+                self.cols,
+                self.group,
+                out,
+            );
+            return;
+        }
+        let mut tmp = vec![0.0f32; self.cols];
         weaver_pager::q4::dequant_row(
             &self.q[r * self.cols / 2..(r + 1) * self.cols / 2],
             &self.s[r * ng..(r + 1) * ng],
             self.cols,
             self.group,
-            out,
+            &mut tmp,
         );
+        for (k, &c) in self.perm.iter().enumerate() {
+            out[c as usize] = tmp[k];
+        }
     }
 }
 
@@ -446,6 +486,7 @@ pub fn quantize(
     cols: usize,
     group: usize,
     m: &[f32],
+    perm: &[u16],
 ) -> Payload {
     assert_eq!(w.len(), rows * cols, "gptq weight shape");
     assert_eq!(m.len(), cols * cols, "gptq hessian shape");
@@ -475,8 +516,14 @@ pub fn quantize(
                 let mut sb = vec![0.0f32; nrows * ng];
                 let mut wr = vec![0.0f32; nrows * cols];
                 for r in 0..nrows {
-                    wr[r * cols..(r + 1) * cols]
-                        .copy_from_slice(&w[(r0 + r) * cols..(r0 + r + 1) * cols]);
+                    let src = &w[(r0 + r) * cols..(r0 + r + 1) * cols];
+                    if perm.is_empty() {
+                        wr[r * cols..(r + 1) * cols].copy_from_slice(src);
+                    } else {
+                        for (k, &c) in perm.iter().enumerate() {
+                            wr[r * cols + k] = src[c as usize];
+                        }
+                    }
                 }
                 for g in 0..ng {
                     let lo = g * group;
@@ -537,26 +584,81 @@ pub fn quantize(
             });
         }
     });
-    Payload { q, s, rows, cols, group }
+    Payload { q, s, rows, cols, group, perm: perm.to_vec() }
+}
+
+/// The column order GPTQ's act-order uses.
+///
+/// The columns are sorted by how much the layer's output depends on them (the
+/// Hessian's diagonal), most important first. The solve then quantizes them in
+/// that order, so the errors of the important columns are pushed into the
+/// unimportant ones — and the groups, which are formed over the same order,
+/// collect the outlier columns together instead of spreading one outlier over
+/// every group of the tensor.
+pub fn act_order(h: &Hessian) -> Vec<u16> {
+    let n = h.n;
+    let mut idx: Vec<u16> = (0..n as u16).collect();
+    idx.sort_by(|&a, &b| {
+        let da = h.h[a as usize * n + a as usize];
+        let db = h.h[b as usize * n + b as usize];
+        db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    idx
+}
+
+/// The Hessian with its columns and rows permuted.
+///
+/// The solve runs in the permuted basis, so this is the matrix it factorizes.
+pub fn permute_hessian(h: &Hessian, perm: &[u16]) -> Hessian {
+    let n = h.n;
+    let mut out = Hessian::new(n);
+    for i in 0..n {
+        let pi = perm[i] as usize;
+        for j in i..n {
+            let pj = perm[j] as usize;
+            // The accumulator keeps the upper triangle, so the pair is sorted
+            // before it is read.
+            let (lo, hi) = if pi <= pj { (pi, pj) } else { (pj, pi) };
+            out.h[i * n + j] = h.h[lo * n + hi];
+        }
+    }
+    out.samples = h.samples;
+    out
 }
 
 /// Round-to-nearest, in the pager's own format.
 ///
 /// The reference the solver is measured against: same groups, same scales, but
 /// every weight rounded to the level closest to it.
-pub fn rtn_payload(w: &[f32], rows: usize, cols: usize, group: usize) -> Payload {
+pub fn rtn_payload(w: &[f32], rows: usize, cols: usize, group: usize, perm: &[u16]) -> Payload {
     let ng = cols.div_ceil(group);
     let mut q = vec![0u8; rows * cols / 2];
     let mut s = vec![0.0f32; rows * ng];
+    let mut row = vec![0.0f32; cols];
     for r in 0..rows {
-        weaver_pager::q4::quantize_row(
-            &w[r * cols..(r + 1) * cols],
-            group,
-            &mut q[r * cols / 2..(r + 1) * cols / 2],
-            &mut s[r * ng..(r + 1) * ng],
-        );
+        let src = &w[r * cols..(r + 1) * cols];
+        if perm.is_empty() {
+            weaver_pager::q4::quantize_row(
+                src,
+                group,
+                &mut q[r * cols / 2..(r + 1) * cols / 2],
+                &mut s[r * ng..(r + 1) * ng],
+            );
+        } else {
+            // The same groups as the solve, so the comparison measures the
+            // compensation and not the grouping.
+            for (k, &c) in perm.iter().enumerate() {
+                row[k] = src[c as usize];
+            }
+            weaver_pager::q4::quantize_row(
+                &row,
+                group,
+                &mut q[r * cols / 2..(r + 1) * cols / 2],
+                &mut s[r * ng..(r + 1) * ng],
+            );
+        }
     }
-    Payload { q, s, rows, cols, group }
+    Payload { q, s, rows, cols, group, perm: perm.to_vec() }
 }
 
 /// The relative *output* error of a payload, estimated on the Hessian.
@@ -797,7 +899,7 @@ mod tests {
         let mut h = Hessian::new(n);
         h.add_batch(&x, ns);
         let m = h.inverse_hessian(DAMP).expect("factorisation");
-        let p = quantize(&w, rows, cols, 128, &m);
+        let p = quantize(&w, rows, cols, 128, &m, &[]);
 
         // Round-to-nearest, in the pager's own format.
         let mut rq = vec![0u8; rows * cols / 2];
@@ -853,7 +955,7 @@ mod tests {
         let mut h = Hessian::new(cols);
         h.add_batch(&x, 256);
         let m = h.inverse_hessian(DAMP).expect("factorisation");
-        let p = quantize(&w, rows, cols, group, &m);
+        let p = quantize(&w, rows, cols, group, &m, &[]);
         assert_eq!(p.q.len(), rows * cols / 2);
         assert_eq!(p.s.len(), rows * cols / group);
         // Every value is an exact multiple of its group's scale: that is the

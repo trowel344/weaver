@@ -194,7 +194,14 @@ impl Model {
             let records = crate::q4file::read(&payload_file)?;
             let mut n = 0;
             for r in records {
-                let w = W::Q4(Q4Weight::new(r.nibbles, r.scales, r.rows, r.cols, r.group));
+                let w = W::Q4(Q4Weight::with_perm(
+                    r.nibbles,
+                    r.scales,
+                    r.rows,
+                    r.cols,
+                    r.group,
+                    r.perm,
+                ));
                 if set_projection(&mut layers, &prefix, &r.name, &w) {
                     n += 1;
                 }
@@ -552,6 +559,7 @@ impl Model {
                 rows,
                 cols,
                 group: q.group,
+                perm: q.perm.clone(),
                 scales: q.s.clone(),
                 nibbles: q.q.clone(),
             });
@@ -565,6 +573,12 @@ impl Model {
     /// Returns how many projections were replaced.
     pub fn load_dense_payloads(&mut self, path: impl AsRef<Path>) -> io::Result<usize> {
         let records = crate::q4file::read(path)?;
+        if std::env::var("WEAVER_DEBUG_LOAD").is_ok() {
+            eprintln!("  payload file: {} records", records.len());
+            for r in records.iter().take(3) {
+                eprintln!("    {} {}x{} group {} perm {}", r.name, r.rows, r.cols, r.group, r.perm.len());
+            }
+        }
         let head_bits = std::env::var("WEAVER_HEAD_BITS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -574,7 +588,14 @@ impl Model {
             if r.name == "lm_head" && head_bits == 0 {
                 continue;
             }
-            let w = W::Q4(Q4Weight::new(r.nibbles, r.scales, r.rows, r.cols, r.group));
+            let w = W::Q4(Q4Weight::with_perm(
+                r.nibbles,
+                r.scales,
+                r.rows,
+                r.cols,
+                r.group,
+                r.perm,
+            ));
             if set_projection(&mut self.layers, &self.prefix, &r.name, &w) {
                 n += 1;
             } else if r.name == "lm_head" {
@@ -865,6 +886,15 @@ impl Model {
     }
 }
 
+/// Whether the solve uses GPTQ's act-order.
+///
+/// On by default: it is the reference implementation's own setting, and the
+/// anchor in `bench/QUALITY.md` was measured with it.
+fn act_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WEAVER_ACT_ORDER").map(|v| v != "0").unwrap_or(true))
+}
+
 /// Put a payload into the projection its name names.
 ///
 /// The names are the ones a checkpoint uses: `model.layers.3.self_attn.q_proj`.
@@ -878,20 +908,41 @@ fn set_projection(layers: &mut [Layer], prefix: &str, name: &str, w: &W) -> bool
         return false;
     }
     let layer = &mut layers[layer];
-    match &mut layer.attn {
+    let attn_hit = match &mut layer.attn {
         Attn::Gqa(g) => match rest {
-            "self_attn.q_proj" => g.q = w.clone(),
-            "self_attn.k_proj" => g.k = w.clone(),
-            "self_attn.v_proj" => g.v = w.clone(),
-            "self_attn.o_proj" => g.o = w.clone(),
-            _ => return false,
+            "self_attn.q_proj" => {
+                g.q = w.clone();
+                true
+            }
+            "self_attn.k_proj" => {
+                g.k = w.clone();
+                true
+            }
+            "self_attn.v_proj" => {
+                g.v = w.clone();
+                true
+            }
+            "self_attn.o_proj" => {
+                g.o = w.clone();
+                true
+            }
+            _ => false,
         },
         Attn::Gdn(d) => match rest {
-            "linear_attn.in_proj_qkv" => d.in_qkv = w.clone(),
-            "linear_attn.out_proj" => d.out_proj = w.clone(),
-            _ => return false,
+            "linear_attn.in_proj_qkv" => {
+                d.in_qkv = w.clone();
+                true
+            }
+            "linear_attn.out_proj" => {
+                d.out_proj = w.clone();
+                true
+            }
+            _ => false,
         },
-        Attn::Mla(_) => return false,
+        Attn::Mla(_) => false,
+    };
+    if attn_hit {
+        return true;
     }
     match &mut layer.mlp {
         Mlp::Dense(d) => match rest {
@@ -959,13 +1010,37 @@ fn solve_payload(
         return None;
     }
     let wf = w.f32_copy();
-    let m = h.inverse_hessian(gptq_solve::DAMP)?;
-    let p = gptq_solve::quantize(&wf, rows, cols, group, &m);
+    // Act-order: the columns are quantized in the order of how much the layer's
+    // output depends on them, so the important ones are quantized first and
+    // their errors are pushed into the unimportant ones. The groups are formed
+    // over that order too, which collects the outlier columns together instead
+    // of spreading one outlier over every group.
+    //
+    // The payload's columns are in that order, so the engine puts the input in
+    // the same order when it multiplies it: the dot product is the same dot
+    // product with the columns relabelled.
+    let perm = if act_order() { gptq_solve::act_order(h) } else { Vec::new() };
+    let permuted = if perm.is_empty() {
+        None
+    } else {
+        Some(gptq_solve::permute_hessian(h, &perm))
+    };
+    let href = permuted.as_ref().unwrap_or(h);
+    let m = match href.inverse_hessian(gptq_solve::DAMP) {
+        Some(m) => m,
+        None => {
+            // Loud, because a silent failure here means the dense half quietly
+            // falls back to round-to-nearest.
+            eprintln!("  {name}: the factorisation failed; left at its current width");
+            return None;
+        }
+    };
+    let p = gptq_solve::quantize(&wf, rows, cols, group, &m, &perm);
     // What the solver is worth, measured the way a perplexity sees it: the
     // error of the layer's *output* against the calibration data, against the
-    // same number for round-to-nearest.
+    // same number for round-to-nearest over the same groups.
     if std::env::var("WEAVER_QUIET").is_err() {
-        let rtn = gptq_solve::rtn_payload(&wf, rows, cols, group);
+        let rtn = gptq_solve::rtn_payload(&wf, rows, cols, group, &perm);
         let a = gptq_solve::output_error(&wf, &p, h, 32);
         let b = gptq_solve::output_error(&wf, &rtn, h, 32);
         if b > 0.0 {
@@ -976,7 +1051,7 @@ fn solve_payload(
         }
     }
     gptq_solve::count_solved();
-    Some(W::Q4(Q4Weight::new(p.q, p.s, rows, cols, group)))
+    Some(W::Q4(Q4Weight::with_perm(p.q, p.s, rows, cols, group, p.perm)))
 }
 
 /// Load the 4-bit payload of a projection, if the checkpoint ships one.

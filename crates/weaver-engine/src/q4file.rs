@@ -12,6 +12,7 @@
 //! per projection:
 //!   name_len: u32  name bytes
 //!   rows: u64  cols: u64  group: u64
+//!   perm_len: u64  perm: u16 * perm_len
 //!   scales:  f32 * rows * ceil(cols / group)
 //!   nibbles: u8  * rows * cols / 2
 //! ```
@@ -31,6 +32,8 @@ pub struct Record {
     pub rows: usize,
     pub cols: usize,
     pub group: usize,
+    /// The order the columns are in, if the solver permuted them.
+    pub perm: Vec<u16>,
     pub scales: Vec<f32>,
     pub nibbles: Vec<u8>,
 }
@@ -48,6 +51,10 @@ pub fn write(path: impl AsRef<std::path::Path>, records: &[Record]) -> io::Resul
         f.write_all(&(r.rows as u64).to_le_bytes())?;
         f.write_all(&(r.cols as u64).to_le_bytes())?;
         f.write_all(&(r.group as u64).to_le_bytes())?;
+        f.write_all(&(r.perm.len() as u64).to_le_bytes())?;
+        for p in &r.perm {
+            f.write_all(&p.to_le_bytes())?;
+        }
         let mut buf = Vec::with_capacity(r.scales.len() * 4);
         for v in &r.scales {
             buf.extend_from_slice(&v.to_le_bytes());
@@ -83,6 +90,15 @@ pub fn read(path: impl AsRef<std::path::Path>) -> io::Result<Vec<Record>> {
         let rows = u64::from_le_bytes(b[0..8].try_into().expect("8 bytes")) as usize;
         let cols = u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")) as usize;
         let group = u64::from_le_bytes(b[16..24].try_into().expect("8 bytes")) as usize;
+        let mut b = [0u8; 8];
+        f.read_exact(&mut b)?;
+        let perm_len = u64::from_le_bytes(b.try_into().expect("8 bytes")) as usize;
+        let mut perm = vec![0u16; perm_len];
+        for p in perm.iter_mut() {
+            let mut pb = [0u8; 2];
+            f.read_exact(&mut pb)?;
+            *p = u16::from_le_bytes(pb);
+        }
         let ng = cols.div_ceil(group);
         let mut sb = vec![0u8; rows * ng * 4];
         f.read_exact(&mut sb)?;
@@ -98,6 +114,7 @@ pub fn read(path: impl AsRef<std::path::Path>) -> io::Result<Vec<Record>> {
             rows,
             cols,
             group,
+            perm,
             scales,
             nibbles,
         });

@@ -290,6 +290,13 @@ pub struct Q4Weight {
     pub rows: usize,
     pub cols: usize,
     pub group: usize,
+    /// The order the columns are in, if the solver permuted them.
+    ///
+    /// Empty is the natural order. Otherwise the payload's columns are in
+    /// GPTQ's act-order, and whoever multiplies it has to put the input in the
+    /// same order -- the dot product is the same dot product with the columns
+    /// relabelled.
+    pub perm: Vec<u16>,
     /// `(nibbles, scales)` device addresses, once uploaded.
     dev: std::sync::Mutex<Option<(u64, u64)>>,
 }
@@ -304,6 +311,7 @@ impl Clone for Q4Weight {
             rows: self.rows,
             cols: self.cols,
             group: self.group,
+            perm: self.perm.clone(),
             dev: std::sync::Mutex::new(None),
         }
     }
@@ -322,9 +330,22 @@ impl Drop for Q4Weight {
 
 impl Q4Weight {
     pub fn new(q: Vec<u8>, s: Vec<f32>, rows: usize, cols: usize, group: usize) -> Self {
+        Self::with_perm(q, s, rows, cols, group, Vec::new())
+    }
+
+    /// A payload whose columns are in a permuted order.
+    pub fn with_perm(
+        q: Vec<u8>,
+        s: Vec<f32>,
+        rows: usize,
+        cols: usize,
+        group: usize,
+        perm: Vec<u16>,
+    ) -> Self {
         assert_eq!(q.len(), rows * cols / 2, "q4 payload: nibble count");
         assert!(group > 0 && group.is_power_of_two(), "q4 group must be a power of two");
-        Q4Weight { q, s, rows, cols, group, dev: std::sync::Mutex::new(None) }
+        assert!(perm.is_empty() || perm.len() == cols, "q4 permutation width");
+        Q4Weight { q, s, rows, cols, group, perm, dev: std::sync::Mutex::new(None) }
     }
 
     /// The device copy of this payload, uploaded on first use.
@@ -355,13 +376,33 @@ impl Q4Weight {
         Some((dq, ds))
     }
 
-    /// Expand one row back to f32.
+    /// Expand one row back to f32, in the natural column order.
     pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
         let cols = self.cols;
         let ng = cols.div_ceil(self.group);
         let q = &self.q[r * cols / 2..(r + 1) * cols / 2];
         let s = &self.s[r * ng..(r + 1) * ng];
-        weaver_pager::q4::dequant_row(q, s, cols, self.group, out);
+        if self.perm.is_empty() {
+            weaver_pager::q4::dequant_row(q, s, cols, self.group, out);
+            return;
+        }
+        let mut tmp = vec![0.0f32; cols];
+        weaver_pager::q4::dequant_row(q, s, cols, self.group, &mut tmp);
+        for (k, &c) in self.perm.iter().enumerate() {
+            out[c as usize] = tmp[k];
+        }
+    }
+
+    /// The input, in the order the payload's columns are in.
+    pub fn permuted_input(&self, x: &[f32]) -> Option<Vec<f32>> {
+        if self.perm.is_empty() {
+            return None;
+        }
+        let mut out = vec![0.0f32; self.cols];
+        for (k, &c) in self.perm.iter().enumerate() {
+            out[k] = x[c as usize];
+        }
+        Some(out)
     }
 }
 
@@ -499,15 +540,19 @@ pub fn matvec_w(w: &W, rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>
         W::Q4(q) => {
             assert_eq!(x.len(), cols, "matvec input shape");
             assert!(out.len() >= rows, "matvec output too small");
+            // A permuted payload wants the input in the same order: the dot
+            // product is the same dot product with the columns relabelled.
+            let permuted = q.permuted_input(x);
+            let xv = permuted.as_deref().unwrap_or(x);
             if let Some((dq, ds)) = q.device() {
-                if crate::gpu::q4_gemv(dq, ds, rows, cols, q.group, x, out) {
+                if crate::gpu::q4_gemv(dq, ds, rows, cols, q.group, xv, out) {
                     add_bias(out, rows, bias);
                     return;
                 }
             }
             // No card, or the card refused: the same nibbles, expanded inside the
             // dot product on the host.
-            weaver_pager::q4::gemv(&q.q, &q.s, rows, cols, q.group, x, out, threads());
+            weaver_pager::q4::gemv(&q.q, &q.s, rows, cols, q.group, xv, out, threads());
             add_bias(out, rows, bias);
         }
     }
@@ -630,6 +675,56 @@ mod tests {
         set_threads(0);
         for (i, (p, q)) in a.iter().zip(&b).enumerate() {
             assert_eq!(p.to_bits(), q.to_bits(), "row {i} differs when threaded");
+        }
+    }
+
+    /// A permuted payload multiplies the same way.
+    ///
+    /// The payload's columns are in the solver's order, so the engine has to
+    /// put the input in the same order. If it does not, the product is a
+    /// different one -- and it is the kind of difference that produces finite,
+    /// plausible-looking logits.
+    #[test]
+    fn a_permuted_payload_multiplies_the_same_way() {
+        let (rows, cols, group) = (4usize, 64usize, 16usize);
+        let w: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.37).sin()).collect();
+        let perm: Vec<u16> = (0..cols as u16).rev().collect();
+        let ng = cols / group;
+        // The payload, built the way the solver builds it: the columns in the
+        // permuted order, the groups over that order.
+        let mut q = vec![0u8; rows * cols / 2];
+        let mut s = vec![0.0f32; rows * ng];
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for (k, &c) in perm.iter().enumerate() {
+                row[k] = w[r * cols + c as usize];
+            }
+            weaver_pager::q4::quantize_row(
+                &row,
+                group,
+                &mut q[r * cols / 2..(r + 1) * cols / 2],
+                &mut s[r * ng..(r + 1) * ng],
+            );
+        }
+        let qw = Q4Weight::with_perm(q, s, rows, cols, group, perm);
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.11).cos()).collect();
+        let mut got = vec![0.0f32; rows];
+        matvec_w(&W::Q4(qw.clone()), rows, cols, &x, None, &mut got);
+        // The same product, computed from the payload's values in the natural
+        // order.
+        let mut want = vec![0.0f32; rows];
+        for r in 0..rows {
+            let mut back = vec![0.0f32; cols];
+            qw.dequant_row(r, &mut back);
+            want[r] = dot(&back, &x);
+        }
+        for r in 0..rows {
+            assert!(
+                (got[r] - want[r]).abs() <= 1e-4 * want[r].abs().max(1.0),
+                "row {r}: {} vs {}",
+                got[r],
+                want[r]
+            );
         }
     }
 

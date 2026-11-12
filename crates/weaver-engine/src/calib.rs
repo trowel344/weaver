@@ -235,6 +235,27 @@ pub fn sequences(ids: &[u32], seqlen: usize, samples: usize) -> Vec<Vec<u32>> {
     out
 }
 
+/// Random windows of a token stream, the way GPTQ calibrates.
+///
+/// The reference takes random 2048-token windows of the corpus rather than
+/// the first ones: the first window of a corpus is one article, and a Hessian
+/// estimated from one article describes that article. The windows are taken
+/// with a fixed seed, so a run is reproducible.
+pub fn random_sequences(ids: &[u32], seqlen: usize, samples: usize, seed: u64) -> Vec<Vec<u32>> {
+    let mut out = Vec::new();
+    if seqlen == 0 || ids.is_empty() || ids.len() < seqlen {
+        return out;
+    }
+    let span = ids.len() - seqlen;
+    let mut s = seed | 1;
+    for _ in 0..samples {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let start = (s >> 33) as usize % (span + 1);
+        out.push(ids[start..start + seqlen].to_vec());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +280,24 @@ mod tests {
         assert!((m.h[0] - 2.0).abs() < 1e-5);
         // And it is taken, not copied.
         assert!(c.take(Role::AttnIn, 0).is_none());
+    }
+
+    #[test]
+    fn random_sequences_are_windows_of_the_stream() {
+        let ids: Vec<u32> = (0..100).collect();
+        let s = random_sequences(&ids, 10, 5, 0x1234_5678);
+        assert_eq!(s.len(), 5);
+        for w in &s {
+            assert_eq!(w.len(), 10);
+            // A window, not a copy: it must be contiguous in the stream.
+            let start = ids.windows(10).position(|x| x == w.as_slice()).expect("a window");
+            assert!(start + 10 <= ids.len());
+        }
+        // The same seed, the same windows.
+        let again = random_sequences(&ids, 10, 5, 0x1234_5678);
+        assert_eq!(s, again);
+        // A stream shorter than a window has none.
+        assert!(random_sequences(&ids[..5], 10, 5, 1).is_empty());
     }
 
     #[test]

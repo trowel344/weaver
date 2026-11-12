@@ -374,7 +374,12 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(128);
-    model_dir.join(format!("dense_q4-{samples}x{seqlen}g{group}.wvq4"))
+    let act = if std::env::var("WEAVER_ACT_ORDER").map(|v| v == "0").unwrap_or(false) {
+        "noact"
+    } else {
+        "act"
+    };
+    model_dir.join(format!("dense_q4-{samples}x{seqlen}g{group}{act}.wvq4"))
 }
 
 /// Collect the calibration statistics and solve the dense half against them.
@@ -420,7 +425,14 @@ fn calibrate_dense(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
-    let seqs = calib::sequences(&ids, seqlen, samples);
+    // Random windows, the way GPTQ calibrates: the first window of a corpus
+    // is one article, and a Hessian estimated from one article describes that
+    // article.
+    let seqs = if std::env::var("WEAVER_CALIB_CONTIGUOUS").is_ok() {
+        calib::sequences(&ids, seqlen, samples)
+    } else {
+        calib::random_sequences(&ids, seqlen, samples, 0x5eed_1234)
+    };
     if seqs.is_empty() {
         eprintln!(
             "calibration: {} has {} tokens, not enough for one {seqlen}-token sequence",

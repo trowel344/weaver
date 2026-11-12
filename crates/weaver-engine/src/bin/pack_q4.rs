@@ -215,6 +215,7 @@ fn dense_payload(sh: &Shards, name: &str) -> Option<weaver_engine::q4file::Recor
         rows,
         cols,
         group,
+        perm: Vec::new(),
         scales: s,
         nibbles,
     })
