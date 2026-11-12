@@ -20,7 +20,7 @@
 //! # What is implemented here
 //!
 //! * [`Hessian`] — `X X^T`, accumulated over calibration batches.
-//! * [`Hessian::inverse_cholesky`] — the damped Cholesky factor and its
+//! * [`Hessian::inverse_hessian`] — the damped Cholesky factor and its
 //!   inverse, which is the matrix the sequential solve needs.
 //! * [`quantize`] — the sequential solve, per row, in the pager's `q4` layout.
 //!
@@ -490,7 +490,7 @@ impl Payload {
 }
 
 /// Quantize `w` (`rows x cols`) the way GPTQ does, given the inverse Cholesky
-/// factor of the input's Hessian (see [`Hessian::inverse_cholesky`]).
+/// factor of the input's Hessian (see [`Hessian::inverse_hessian`]).
 ///
 /// The sweep is per row and sequential in the column: quantize one column,
 /// then push the error that column made into every column that is not
