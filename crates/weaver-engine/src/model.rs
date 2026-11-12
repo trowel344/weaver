@@ -186,6 +186,22 @@ impl Model {
             }
         }
 
+        // A packed directory may carry the dense half's payload: the
+        // checkpoint's own 4-bit rounding, copied bit for bit. It replaces the
+        // dequantized weights as soon as it is read.
+        let payload_file = dir.join("dense_payload.wvq4");
+        if payload_file.exists() {
+            let records = crate::q4file::read(&payload_file)?;
+            let mut n = 0;
+            for r in records {
+                let w = W::Q4(Q4Weight::new(r.nibbles, r.scales, r.rows, r.cols, r.group));
+                if set_projection(&mut layers, &prefix, &r.name, &w) {
+                    n += 1;
+                }
+            }
+            eprintln!("dense: {} payloads from {}", n, payload_file.display());
+        }
+
         let experts = if any_moe {
             Some(ResidentExperts::new(cfg.hidden, cfg.moe_intermediate, cfg.n_experts, expert_layers))
         } else {
@@ -559,80 +575,16 @@ impl Model {
                 continue;
             }
             let w = W::Q4(Q4Weight::new(r.nibbles, r.scales, r.rows, r.cols, r.group));
-            let name = r.name.clone();
-            if self.set_dense_projection(&name, &w) || self.set_dense_mlp_projection(&name, &w) {
+            if set_projection(&mut self.layers, &self.prefix, &r.name, &w) {
+                n += 1;
+            } else if r.name == "lm_head" {
+                self.lm_head = w;
                 n += 1;
             }
         }
         Ok(n)
     }
 
-    /// Replace one projection by name.
-    fn set_dense_projection(&mut self, name: &str, w: &W) -> bool {
-        let hidden = self.cfg.hidden;
-        if name == "lm_head" {
-            self.lm_head = w.clone();
-            return true;
-        }
-        // `model.layers.3.self_attn.q_proj`
-        let Some(rest) = name.strip_prefix(&format!("{}layers.", self.prefix)) else {
-            return false;
-        };
-        let Some((l, rest)) = rest.split_once('.') else { return false };
-        let Ok(layer) = l.parse::<usize>() else { return false };
-        if layer >= self.layers.len() {
-            return false;
-        }
-        let layer = &mut self.layers[layer];
-        match &mut layer.attn {
-            Attn::Gqa(g) => match rest {
-                "self_attn.q_proj" => g.q = w.clone(),
-                "self_attn.k_proj" => g.k = w.clone(),
-                "self_attn.v_proj" => g.v = w.clone(),
-                "self_attn.o_proj" => g.o = w.clone(),
-                _ => return false,
-            },
-            Attn::Gdn(d) => match rest {
-                "linear_attn.in_proj_qkv" => d.in_qkv = w.clone(),
-                "linear_attn.out_proj" => d.out_proj = w.clone(),
-                _ => return false,
-            },
-            Attn::Mla(_) => return false,
-        }
-        let _ = hidden;
-        true
-    }
-
-    /// Replace one projection by name, in the MLP.
-    fn set_dense_mlp_projection(&mut self, name: &str, w: &W) -> bool {
-        let Some(rest) = name.strip_prefix(&format!("{}layers.", self.prefix)) else {
-            return false;
-        };
-        let Some((l, rest)) = rest.split_once('.') else { return false };
-        let Ok(layer) = l.parse::<usize>() else { return false };
-        if layer >= self.layers.len() {
-            return false;
-        }
-        let layer = &mut self.layers[layer];
-        match &mut layer.mlp {
-            Mlp::Dense(d) => match rest {
-                "mlp.gate_proj" => d.gate = w.clone(),
-                "mlp.up_proj" => d.up = w.clone(),
-                "mlp.down_proj" => d.down = w.clone(),
-                _ => return false,
-            },
-            Mlp::Moe(p) => {
-                let Some(s) = &mut p.shared else { return false };
-                match rest {
-                    "mlp.shared_expert.gate_proj" => s.gate = w.clone(),
-                    "mlp.shared_expert.up_proj" => s.up = w.clone(),
-                    "mlp.shared_expert.down_proj" => s.down = w.clone(),
-                    _ => return false,
-                }
-            }
-        }
-        true
-    }
 
     /// The weights of the logits projection.
     ///
@@ -911,6 +863,54 @@ impl Model {
             + self.norm.len() as u64
             + self.layers.iter().map(|l| l.n_params()).sum::<u64>()
     }
+}
+
+/// Put a payload into the projection its name names.
+///
+/// The names are the ones a checkpoint uses: `model.layers.3.self_attn.q_proj`.
+fn set_projection(layers: &mut [Layer], prefix: &str, name: &str, w: &W) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("{prefix}layers.")) else {
+        return false;
+    };
+    let Some((l, rest)) = rest.split_once('.') else { return false };
+    let Ok(layer) = l.parse::<usize>() else { return false };
+    if layer >= layers.len() {
+        return false;
+    }
+    let layer = &mut layers[layer];
+    match &mut layer.attn {
+        Attn::Gqa(g) => match rest {
+            "self_attn.q_proj" => g.q = w.clone(),
+            "self_attn.k_proj" => g.k = w.clone(),
+            "self_attn.v_proj" => g.v = w.clone(),
+            "self_attn.o_proj" => g.o = w.clone(),
+            _ => return false,
+        },
+        Attn::Gdn(d) => match rest {
+            "linear_attn.in_proj_qkv" => d.in_qkv = w.clone(),
+            "linear_attn.out_proj" => d.out_proj = w.clone(),
+            _ => return false,
+        },
+        Attn::Mla(_) => return false,
+    }
+    match &mut layer.mlp {
+        Mlp::Dense(d) => match rest {
+            "mlp.gate_proj" => d.gate = w.clone(),
+            "mlp.up_proj" => d.up = w.clone(),
+            "mlp.down_proj" => d.down = w.clone(),
+            _ => return false,
+        },
+        Mlp::Moe(p) => {
+            let Some(s) = &mut p.shared else { return false };
+            match rest {
+                "mlp.shared_expert.gate_proj" => s.gate = w.clone(),
+                "mlp.shared_expert.up_proj" => s.up = w.clone(),
+                "mlp.shared_expert.down_proj" => s.down = w.clone(),
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Solve one projection against its Hessian and replace it with the payload.

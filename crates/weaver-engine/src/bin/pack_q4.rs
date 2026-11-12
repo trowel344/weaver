@@ -110,6 +110,12 @@ fn run(src: &PathBuf, dense: &PathBuf, container: &PathBuf, group: usize) -> io:
 /// Split into one file per layer plus one per root tensor: a single file would
 /// need the embedding and the head (1.2 GB each as f32) live at the same time as
 /// every attention matrix, and `write_f32` takes them all in memory.
+///
+/// A GPTQ checkpoint's dense tensors are also written out as the *payload* they
+/// are — the nibbles and the scales, in the pager's layout — so the engine can
+/// use the checkpoint's own rounding instead of quantizing the dequantized
+/// values again. The f32 copy is still written, because the engine's loader
+/// wants the shapes; the payload replaces it in memory as soon as it is read.
 fn pack_dense(
     sh: &Shards,
     cfg: &ArchConfig,
@@ -132,6 +138,7 @@ fn pack_dense(
     }
 
     let t0 = Instant::now();
+    let mut payload: Vec<weaver_engine::q4file::Record> = Vec::new();
     for l in 0..cfg.n_layers {
         let pre = format!("{}layers.{l}.", sh.prefix());
         let mut tensors = Vec::new();
@@ -145,13 +152,72 @@ fn pack_dense(
         }
         let file = out.join(format!("layer{l:03}.safetensors"));
         SafeTensors::write_f32(&file, &tensors)?;
+        if quantized {
+            // The payload of the same tensors, in the checkpoint's own
+            // rounding: the nibbles are copied, never requantized.
+            for n in names.iter().filter(|n| n.starts_with(&pre)) {
+                if let Some(r) = dense_payload(sh, n) {
+                    payload.push(r);
+                }
+            }
+        }
         if l % 8 == 0 {
             print!("\r  dense: layer {l}/{}  {:.1}s", cfg.n_layers, t0.elapsed().as_secs_f32());
             let _ = io::stdout().flush();
         }
     }
     println!("\r  dense: {} layers written in {:.1}s", cfg.n_layers, t0.elapsed().as_secs_f32());
+    if !payload.is_empty() {
+        let file = out.join("dense_payload.wvq4");
+        weaver_engine::q4file::write(&file, &payload)?;
+        println!(
+            "  dense: {} payloads written to {} (the checkpoint's own rounding)",
+            payload.len(),
+            file.display()
+        );
+    }
     Ok(())
+}
+
+/// The 4-bit payload of one dense tensor, if the checkpoint has one.
+///
+/// The payload is copied bit for bit: `gptq::repack` transposes the checkpoint's
+/// words into the pager's layout, and the nibble encoding is the same in both
+/// (`value = (nibble - 8) * scale`). Re-quantizing here would add a second
+/// rounding on top of the one the checkpoint's author already paid for.
+fn dense_payload(sh: &Shards, name: &str) -> Option<weaver_engine::q4file::Record> {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    let qw = format!("{stem}.qweight");
+    if !sh.has(&qw) {
+        return None;
+    }
+    let info = sh.shape(&qw)?;
+    if info.len() != 2 {
+        return None;
+    }
+    let (words, rows) = (info[0], info[1]);
+    let cols = words * 8;
+    let q = sh.get_i32(&qw).ok()?;
+    let scales = sh.get(&format!("{stem}.scales")).ok()?;
+    let ng = scales.len() / rows.max(1);
+    if ng == 0 || rows == 0 {
+        return None;
+    }
+    let group = cols / ng;
+    if group * ng != cols {
+        return None;
+    }
+    let mut nibbles = vec![0u8; rows * cols / 2];
+    let mut s = vec![0.0f32; rows * ng];
+    weaver_engine::gptq::repack(&q, &scales, rows, cols, &mut nibbles, &mut s);
+    Some(weaver_engine::q4file::Record {
+        name: stem.to_string(),
+        rows,
+        cols,
+        group,
+        scales: s,
+        nibbles,
+    })
 }
 
 /// The dense tensors to emit, named the way the engine expects them.
@@ -337,4 +403,126 @@ fn pack_experts(
         c.path().display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weaver_engine::gptq;
+
+    /// Write a safetensors file with one i32 tensor and one f32 tensor.
+    ///
+    /// The i32 one is the GPTQ `qweight`; `weaver_model`'s writer is f32-only
+    /// (and that crate is not this one's to change), so the header is written
+    /// here.
+    fn write_gptq_safetensors(
+        path: &std::path::Path,
+        name: &str,
+        rows: usize,
+        words: usize,
+        q: &[i32],
+        scales: &[f32],
+    ) {
+        use std::io::Write;
+        let mut header = String::from("{");
+        let mut offset = 0u64;
+        header.push_str(&format!(
+            "\"{name}.qweight\":{{\"dtype\":\"I32\",\"shape\":[{},{}],\"data_offsets\":[{offset},{}]}}",
+            words,
+            rows,
+            offset + (q.len() * 4) as u64
+        ));
+        offset += (q.len() * 4) as u64;
+        header.push(',');
+        header.push_str(&format!(
+            "\"{name}.scales\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
+            scales.len(),
+            offset + (scales.len() * 4) as u64
+        ));
+        offset += (scales.len() * 4) as u64;
+        header.push('}');
+        let mut hb = header.into_bytes();
+        while hb.len() % 8 != 0 {
+            hb.push(b' ');
+        }
+        let mut f = std::fs::File::create(path).expect("create");
+        f.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hb).unwrap();
+        for w in q {
+            f.write_all(&w.to_le_bytes()).unwrap();
+        }
+        for s in scales {
+            f.write_all(&s.to_le_bytes()).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+
+    /// The dense payload must be the checkpoint's own rounding, bit for bit.
+    ///
+    /// The checkpoint's `qweight` is eight nibbles per word along the input
+    /// dimension, and the pager's payload is two nibbles per byte along the
+    /// same dimension: the same values, a different packing. If a bit moved,
+    /// the dense half would be quantized twice.
+    #[test]
+    fn dense_payload_is_the_checkpoints_own_rounding() {
+        let dir = std::env::temp_dir().join("weaver-pack-q4-payload-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (rows, cols, group) = (4usize, 64usize, 16usize);
+        let words = cols / 8;
+
+        // A deterministic "checkpoint": word `w` of row `r` holds nibbles
+        // `((r * 7 + w * 3 + k) % 16)` for k in 0..8.
+        let mut q = vec![0i32; words * rows];
+        for r in 0..rows {
+            for w in 0..words {
+                let mut word = 0i32;
+                for k in 0..8 {
+                    word |= (((r * 7 + w * 3 + k) % 16) as i32) << (4 * k);
+                }
+                q[w * rows + r] = word;
+            }
+        }
+        let scales: Vec<f32> = (0..rows * cols / group).map(|i| 0.01 * (i + 1) as f32).collect();
+        let file = dir.join("layer000.safetensors");
+        write_gptq_safetensors(
+            &file,
+            "model.layers.0.self_attn.q_proj",
+            rows,
+            words,
+            &q,
+            &scales,
+        );
+
+        let sh = Shards::open_dir(&dir).expect("open");
+        let rec = dense_payload(&sh, "model.layers.0.self_attn.q_proj.weight")
+            .expect("payload for a GPTQ tensor");
+        assert_eq!(rec.rows, rows);
+        assert_eq!(rec.cols, cols);
+        assert_eq!(rec.group, group);
+
+        // The values must be the checkpoint's, exactly.
+        let want = gptq::dequant(&q, &scales, rows, cols, group);
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            let ng = cols / group;
+            weaver_pager::q4::dequant_row(
+                &rec.nibbles[r * cols / 2..(r + 1) * cols / 2],
+                &rec.scales[r * ng..(r + 1) * ng],
+                cols,
+                group,
+                &mut row,
+            );
+            for j in 0..cols {
+                assert_eq!(
+                    row[j].to_bits(),
+                    want[r * cols + j].to_bits(),
+                    "row {r} col {j}: {} vs {}",
+                    row[j],
+                    want[r * cols + j]
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
