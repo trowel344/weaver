@@ -38,15 +38,20 @@ and the whole CUDA FFI are hand-written.
 
 | gate | result |
 |---|---|
-| A1 — beat torch bf16 on models that fit | **PASS** — 2.30× / 1.26× |
-| B — agree with HF on 8 families | **PASS** — 126 tests, ~3e-7 on fixtures |
-| C — quality within the perplexity bar | **FAIL** — the 4-bit dense path costs +33% against a +8% bar |
-| A2 — 30B MoE from disk | **PASS** — 14.53 tok/s at 93.5% disk-free |
-| V3-A — 35B hybrid | **PASS** — 15.35 tok/s at 94.1% disk-free |
+| A1 — beat torch bf16 on models that fit | **PASS** — 2.35× / 1.28× |
+| B — agree with HF on 8 families | **PASS** — 136 tests, ~3e-7 on fixtures |
+| C — quality within the perplexity bar | **FAIL** — +13.8% against a +8% bar (was +33%) |
+| A2 — 30B MoE from disk | **PASS** — 24.7 tok/s at 98.8% disk-free |
+| V3-A — 35B hybrid | **PASS** — 15.1 tok/s at 94.1% disk-free |
 
-Gate C failing is deliberate and loud. The 4-bit dense path is round-to-nearest; the bar
-is set by GPTQ-class 4-bit, which costs +5.3%. The fix is known (error compensation in
-the packer) and it is item P2-1 in `GOALS.md`. `bench/QUALITY.md` has the numbers.
+Gate C failing is deliberate and loud. The bar is set by GPTQ-class 4-bit (+5.3%); the
+dense half is at +13.8% because its quantizer is round-to-nearest rather than
+error-compensated. The solver that fixes it is in `crates/weaver-engine/src/gptq_solve.rs`,
+and `bench/QUALITY.md` has the numbers and what is left.
+
+For a checkpoint that is *already* GPTQ the question does not arise: the rounding its
+author chose is recovered rather than replaced, which took the 30B from 14.4 to
+25.8 tok/s and from 93.5% to 98.8% disk-free.
 
 ---
 
@@ -169,7 +174,7 @@ Most of these exist because a measurement forced one.
 cargo test --release --offline
 ```
 
-126 tests. The interesting ones are the oracles rather than the unit tests:
+136 tests. The interesting ones are the oracles rather than the unit tests:
 - **`tests/reference.rs`** compares the engine's logits against HuggingFace
   `transformers` at *every position*, on 8 families, at ≤1e-4 relative error. The
   reference data comes from `bench/ref_logits.py`. A missing dump is a **failure**,

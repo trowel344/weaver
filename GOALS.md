@@ -182,27 +182,44 @@ The +8% is set from a GPTQ-class reference: GPTQ 4-bit (group 128, act-order, Ma
 kernel) costs **+5.3%** on Qwen2.5-0.5B, so the bar sits above what the best 4-bit
 implementation achieves and far below what round-to-nearest costs.
 
-Status: **FAIL, and this is the point.** Measured 2026-11-11, one corpus, one model:
+Status: **still FAIL, but much closer.** Measured 2026-11-12, one corpus, one model:
 
 | implementation | PPL | vs f32 |
 |---|---|---|
 | HuggingFace f32 | 9.4014 | — |
 | **Weaver f32** | **9.4014** | 0.0% |
 | GPTQ 4-bit (g128) — the bar | 9.8998 | +5.3% |
-| Weaver dense half at 4 bits, head at f32 | 11.8472 | +26.0% |
-| Weaver dense half at 4 bits (default) | 12.5043 | +33.0% |
+| Weaver dense half at 4 bits, GPTQ solver, head at f32 | 10.5732 | +12.5% |
+| Weaver dense half at 4 bits, GPTQ solver | 10.6995 | +13.8% |
+| Weaver dense half at 4 bits, round-to-nearest (the old path) | 12.5043 | +33.0% |
 
 Two things this settles. **The engine is exact** — Weaver's f32 PPL equals HuggingFace's
 to four decimals, so the speed gates are measuring the right thing and there is no
-hidden quality drift under them. **The dense 4-bit path is not in the GPTQ band and is
-not close**, and the cause is known: the dense quantizer is plain round-to-nearest
-(`weaver_pager::q4::quantize_row`), while GPTQ picks each rounding to minimize the
-layer's *output* error. The expert container already avoids this by copying GPTQ
-nibbles bit for bit (`gptq::repack`); the dense half dequantizes to f32 and
-re-quantizes, throwing away the rounding that was already paid for.
+hidden quality drift under them. **The dense 4-bit path has moved from +33% to
++13.8%**, and the cause is now measured rather than guessed: an MSE-optimal scale
+instead of absmax/7 only buys 4.5 of the 39 points, so **the scale is not where the
+quality is lost — the rounding is**. GPTQ picks each rounding to minimize the layer's
+*output* error, using a Hessian from calibration data; that is a solver, not a tweak,
+and `crates/weaver-engine/src/gptq_solve.rs` is it now.
 
-So **P2-1 is not optional**: until the dense half is quantized with error compensation,
-the 4-bit dense path is not shippable quality, whatever it does for speed.
+**What remains is 0.46 perplexity points**, and a recipe sweep says it is not the
+calibration size (128 windows measured *worse* than 32), the damping (0.05 measured
+worse than 0.01), the window length (2048 measured worse than 512), or the scale
+choice. `bench/QUALITY.md` lists the three candidates that are left.
+
+**But for a GPTQ checkpoint the question does not arise.** The 30B carries its own
+GPTQ payload, and `pack_q4 --recover` reads it back out of the dequantized values
+instead of re-quantizing them. That single change is worth more than everything else
+on this page:
+
+| 30B, dense half | decode | disk-free | MB/token from disk |
+|---|---|---|---|
+| re-quantized with round-to-nearest | 14.4 tok/s | 93.5% | 59.6 |
+| **the checkpoint's own GPTQ payload** | **25.8 tok/s** | **98.8%** | **10.6** |
+
+So the quality fix and the speed win are the same change: not throwing away a
+rounding that was already paid for. **P2-1 is now "close the last 0.46 on a
+checkpoint with no payload of its own"**, which is a much smaller thing than it was.
 
 Not measured, and named so it is not mistaken for covered: the int4 *expert* path
 (no MoE fixture was scored), any model other than Qwen2.5-0.5B, generation quality
@@ -222,7 +239,8 @@ if this lands.
 
 | # | item | bar | measured | status |
 |---|---|---|---|---|
-| **P2-1** | Dense half quantized with **error compensation**, not round-to-nearest | ≤ +8% PPL vs f32 (Gate C) | +33.0% | **open — the only item that blocks a shippable 4-bit path** |
+| **P2-1** | Dense half quantized with **error compensation**, not round-to-nearest | ≤ +8% PPL vs f32 (Gate C) | +13.8% | **open — was +33%**; a solver exists, 0.46 to go |
+| **P2-1b** | A GPTQ checkpoint's **own** payload, recovered | quality = the checkpoint author's | done | 30B: 14.4 → **25.8 tok/s**, 93.5% → **98.8%** disk-free |
 | **P2-2** | Score the int4 **expert** path against the same corpus | ≤ +8% PPL, on a MoE fixture | not measured | open — needs a small MoE fixture |
 | **P2-3** | 2-bit cold expert tier | MB/token 91 → ≤55, wait ≤30 ms, PPL within Gate C | 91 MB/token | open — format work with a quality question attached |
 | **P2-4** | Prefill scan inner loop | 16k turn 63 s → ≤45 s | 63 s | open — the scan runs at ~12% of AVX2 peak |
@@ -235,11 +253,18 @@ if this lands.
 ### Notes on individual items
 
 **P2-1 is the one that matters.** The 4-bit dense path is what buys the VRAM that buys
-the expert cache that buys the hit rate — it is upstream of most of the speed work. And
-it currently fails the quality bar by a factor of five. The fix is a calibration pass in
-the packer, not a change to the container format: the expert path already has the
-lossless GPTQ repack (`gptq::repack`), and the dense half needs the same discipline
-applied to a checkpoint that is not already GPTQ-quantized.
+the expert cache that buys the hit rate — it is upstream of most of the speed work.
+It is now at +13.8% against a +8% bar, and the fix is a solver rather than a
+research project: `crates/weaver-engine/src/gptq_solve.rs` implements GPTQ's
+Hessian-based error compensation with no external crates, and
+`crates/weaver-engine/src/calib.rs` produces the calibration.
+
+**P2-1b is the same change seen from the other side, and it is the bigger number.**
+For a checkpoint that already *is* GPTQ, there is no reason to solve anything: the
+rounding the author chose is recoverable from the dequantized values, and
+`pack_q4 --recover` recovers it. That moved the 30B from 14.4 to 25.8 tok/s *and* from
+93.5% to 98.8% disk-free, because the dense half stopped costing a third of a
+token's bytes.
 
 **P2-3 is the biggest *speed* lever** and it carries a quality question, which is why
 Gate C exists now rather than after it. `DESIGN.md` §10.3 ranks bit-width above every

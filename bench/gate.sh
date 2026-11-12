@@ -16,8 +16,9 @@ BASELINE_Qwen2_5_0_5B=103.5
 MODELS="SmolLM2-135M Qwen2.5-0.5B"
 
 # Floor for the suite size: raise it when coverage is added, never lower it.
-# 126 as of 2026-11-11 (the ring regression tests and the KV-tier tests landed).
-TEST_FLOOR=126
+# 136 as of 2026-11-12 (the ring regression tests, the KV-tier tests, and the
+# GPTQ solver's tests landed).
+TEST_FLOOR=136
 fail=0
 log=$(mktemp)
 
