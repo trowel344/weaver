@@ -57,6 +57,25 @@ pub const SYM_MAX: f32 = 7.5;
 /// one where the error compensation matters most.
 pub const DAMP: f64 = 0.01;
 
+/// The damping to use, overridable so the recipe can be swept against the
+/// reference implementation's (`gptqmodel` uses 5%).
+///
+/// The value is a fraction of the mean diagonal, added to the Hessian before
+/// the Cholesky. Too small and the factorisation is fragile on a
+/// nearly-singular projection; too large and the error compensation is
+/// solving for the wrong problem. The reference's 1% and 5% bracket the
+/// useful range, so both are worth measuring rather than assuming.
+pub fn damp() -> f64 {
+    static DAMP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *DAMP.get_or_init(|| {
+        std::env::var("WEAVER_DAMP")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(0.01)
+    })
+}
+
 /// The second-order statistics of a projection's input: `H = X X^T`.
 ///
 /// Stored as f32, because it is big: one 4864-wide projection is 94 MB, and a

@@ -42,6 +42,8 @@ fn main() {
     let mut container = None;
     let mut group = q4::DEFAULT_GROUP;
     let mut recover = false;
+    let mut dense_only = false;
+    let mut payload_only = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -50,21 +52,40 @@ fn main() {
             "--container" => container = args.get(i + 1).cloned().map(PathBuf::from),
             "--group" => group = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(group),
             "--recover" => recover = true,
+            "--dense-only" => dense_only = true,
+            "--payload-only" => payload_only = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
             }
         }
-        i += 2;
+        // Only the options that take a value advance by two. A flag advances by
+        // one, and stepping by two unconditionally meant `--recover` swallowed
+        // the argument after it -- so `--recover --dense-only` silently lost
+        // the flag, and the recovery never ran.
+        i += 1;
+        if matches!(
+            args[i - 1].as_str(),
+            "--src" | "--dense" | "--container" | "--group"
+        ) {
+            i += 1;
+        }
     }
-    let (Some(src), Some(dense), Some(container)) = (src, dense, container) else {
+    let (Some(src), Some(dense)) = (src, dense) else {
+        eprintln!(
+            "usage: weaver pack-q4 --src DIR --dense DIR [--container FILE] [--group 128] [--recover] [--dense-only] [--payload-only]"
+        );
+        std::process::exit(2);
+    };
+    if container.is_none() && !dense_only {
         eprintln!(
             "usage: weaver pack-q4 --src DIR --dense DIR --container FILE [--group 128] [--recover]"
         );
         std::process::exit(2);
-    };
+    }
+    let container = container.unwrap_or_else(|| PathBuf::from("/dev/null"));
 
-    if let Err(e) = run(&src, &dense, &container, group, recover) {
+    if let Err(e) = run(&src, &dense, &container, group, recover, dense_only, payload_only) {
         eprintln!("pack-q4: {e}");
         std::process::exit(1);
     }
@@ -76,6 +97,8 @@ fn run(
     container: &PathBuf,
     group: usize,
     recover: bool,
+    dense_only: bool,
+    payload_only: bool,
 ) -> io::Result<()> {
     let cfg = ArchConfig::from_dir(src)?;
     cfg.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -107,8 +130,15 @@ fn run(
         (layout.blob_bytes() * n_exp * cfg.n_layers) as f64 / (1u64 << 30) as f64
     );
 
-    pack_dense(&sh, &cfg, src, dense, quantized, recover, group)?;
-    pack_experts(&sh, &cfg, &layout, container, quantized)?;
+    pack_dense(&sh, &cfg, src, dense, quantized, recover, group, payload_only)?;
+    // `--dense-only` is for recovering the dense payload out of a directory
+    // whose expert container is already packed and does not need rewriting.
+    // Without it, a recovery run would want a second full copy of the expert
+    // container -- 14 GiB for the 30B -- which is a lot of disk to ask for a
+    // file that is about the attention projections.
+    if !dense_only {
+        pack_experts(&sh, &cfg, &layout, container, quantized)?;
+    }
 
     let unused = sh.unused();
     println!("  {} checkpoint tensors consumed", sh.all_names().len() - unused.len());
@@ -134,10 +164,52 @@ fn pack_dense(
     quantized: bool,
     recover: bool,
     group: usize,
+    payload_only: bool,
 ) -> io::Result<()> {
     std::fs::create_dir_all(out)?;
     std::fs::copy(src.join("config.json"), out.join("config.json"))?;
     let names = dense_names(sh, quantized);
+
+    // `--payload-only` writes just the payload, next to a directory the f32
+    // tensors are already in. The alternative is a second copy of the whole
+    // dense half -- 5.8 GB for the 30B -- and on a disk that is already full
+    // that is not a small thing to ask for a file that is about 460 MB.
+    if payload_only {
+        let t0 = Instant::now();
+        let mut payload: Vec<weaver_engine::q4file::Record> = Vec::new();
+        for l in 0..cfg.n_layers {
+            let pre = format!("{}layers.{l}.", sh.prefix());
+            for n in names.iter().filter(|n| n.starts_with(&pre)) {
+                let stem = n.strip_suffix(".weight").unwrap_or(n);
+                let shape = dense_shape(sh, n, sh.get(n).map(|v| v.len()).unwrap_or(0));
+                if shape.len() != 2 {
+                    continue;
+                }
+                let (rows, cols) = (shape[0], shape[1]);
+                let Ok(t) = sh.get(n) else { continue };
+                if let Some((nibbles, scales)) = recover_payload(&t, rows, cols, group) {
+                    payload.push(weaver_engine::q4file::Record {
+                        name: stem.to_string(),
+                        rows,
+                        cols,
+                        group,
+                        perm: Vec::new(),
+                        scales,
+                        nibbles,
+                    });
+                }
+            }
+        }
+        let file = out.join("dense_payload.wvq4");
+        weaver_engine::q4file::write(&file, &payload)?;
+        println!(
+            "  dense: {} payloads written to {} (the checkpoint's own rounding) in {:.1}s",
+            payload.len(),
+            file.display(),
+            t0.elapsed().as_secs_f32()
+        );
+        return Ok(());
+    }
 
     // Root tensors, individually.
     for n in &names {
@@ -176,14 +248,32 @@ fn pack_dense(
             // The source is not a GPTQ checkpoint, but its dense tensors may
             // still *be* a dequantized GPTQ payload -- a directory an older
             // packer wrote. The payload is recovered from the values.
+            let dbg = std::env::var("WEAVER_RECOVER_DEBUG").is_ok();
+            if dbg {
+                eprintln!(
+                    "  recover: layer {l}: {} candidate tensors",
+                    names.iter().filter(|n| n.starts_with(&pre)).count()
+                );
+            }
             for n in names.iter().filter(|n| n.starts_with(&pre)) {
                 let stem = n.strip_suffix(".weight").unwrap_or(n);
                 let shape = dense_shape(sh, n, sh.get(n).map(|v| v.len()).unwrap_or(0));
                 if shape.len() != 2 {
+                    if dbg {
+                        eprintln!("  recover: {n}: shape is {shape:?}, not 2-D");
+                    }
                     continue;
                 }
                 let (rows, cols) = (shape[0], shape[1]);
-                let Ok(t) = sh.get(n) else { continue };
+                let Ok(t) = sh.get(n) else {
+                    if dbg {
+                        eprintln!("  recover: {n}: not readable");
+                    }
+                    continue;
+                };
+                if dbg {
+                    eprintln!("  recover: {n} {rows}x{cols}");
+                }
                 if let Some((nibbles, scales)) = recover_payload(&t, rows, cols, group) {
                     payload.push(weaver_engine::q4file::Record {
                         name: stem.to_string(),
@@ -235,6 +325,19 @@ fn recover_payload(w: &[f32], rows: usize, cols: usize, group: usize) -> Option<
     let ng = cols.div_ceil(group);
     let mut q = vec![0u8; rows * cols / 2];
     let mut scales = vec![0.0f32; rows * ng];
+    // A group that is not on a payload's grid means this tensor is not a
+    // dequantized payload -- so far. But that is a statement about the
+    // *tensor*, and a tensor has many groups: one group off the grid (a single
+    // column whose value was written at a different width, say) does not make
+    // the other groups unreadable.
+    //
+    // The first version bailed out of the whole tensor on the first bad group
+    // and returned `None`, which silently dropped the *entire* projection --
+    // so a directory with one odd group in one tensor lost every tensor. The
+    // groups that do recover are kept, and the ones that do not are left at
+    // their current width.
+    let mut recovered = 0usize;
+    let mut total = 0usize;
     for r in 0..rows {
         for g in 0..ng {
             let lo = g * group;
@@ -244,7 +347,11 @@ fn recover_payload(w: &[f32], rows: usize, cols: usize, group: usize) -> Option<
             if m == 0.0 {
                 continue;
             }
-            let (scale, levels) = recover_group(seg, m)?;
+            total += 1;
+            let Some((scale, levels)) = recover_group(seg, m) else {
+                continue;
+            };
+            recovered += 1;
             scales[r * ng + g] = scale;
             for (j, &l) in levels.iter().enumerate() {
                 let nib = (l + 8) as u8;
@@ -256,6 +363,16 @@ fn recover_payload(w: &[f32], rows: usize, cols: usize, group: usize) -> Option<
                 }
             }
         }
+    }
+    // Nothing recovered means the tensor is not a payload at all -- the router
+    // is not quantized in a GPTQ checkpoint, for instance.
+    if recovered == 0 || recovered * 2 < total {
+        if std::env::var("WEAVER_RECOVER_DEBUG").is_ok() {
+            eprintln!(
+                "  recover: {rows}x{cols} group {group}: {recovered}/{total} groups on the grid"
+            );
+        }
+        return None;
     }
     Some((q, scales))
 }

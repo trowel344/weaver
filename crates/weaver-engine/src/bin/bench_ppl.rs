@@ -379,7 +379,25 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
     } else {
         "act"
     };
-    model_dir.join(format!("dense_q4-{samples}x{seqlen}g{group}{act}.wvq4"))
+    // The cache key has to carry everything that changes the *result*, or a
+    // sweep over the recipe would silently reuse the wrong payload and report
+    // the same number for every setting. The damping and the scale search are
+    // both part of the solve, so both are in the key.
+    let damp = std::env::var("WEAVER_DAMP")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(weaver_engine::gptq_solve::DAMP);
+    let search = if std::env::var("WEAVER_SCALE_SEARCH")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+    {
+        "s"
+    } else {
+        "n"
+    };
+    model_dir.join(format!(
+        "dense_q4-{samples}x{seqlen}g{group}{act}d{damp:.4}{search}.wvq4"
+    ))
 }
 
 /// Collect the calibration statistics and solve the dense half against them.

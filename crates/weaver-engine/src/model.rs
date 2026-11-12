@@ -1032,7 +1032,7 @@ fn solve_payload(
     // weaker compensation is better than no compensation.
     let mut m = None;
     for k in 0..4 {
-        let damp = gptq_solve::DAMP * 10f64.powi(k);
+        let damp = gptq_solve::damp() * 10f64.powi(k);
         match href.inverse_hessian(damp) {
             Some(m_) => {
                 m = Some(m_);
