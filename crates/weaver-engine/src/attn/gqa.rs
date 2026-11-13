@@ -11,14 +11,22 @@
 //! sweep is bit-identical to the per-head one, and the test that says so is
 //! the one that keeps it that way.
 //!
+//! The same structure is what makes a *narrow* cache cheap to read. A narrow
+//! cache is widened one row at a time into a scratch buffer, and a row is
+//! shared by the `group` query heads of its KV head, so the conversion is paid
+//! once per row and amortized over the group — eight times over on the 30B.
+//!
 //! The scan has two implementations: the host loop below, and the device kernel
 //! in [`crate::gpu`]. The host loop is the reference; the device path is
-//! checked against it.
+//! checked against it. The device path copies K and V to the card as `f32`, so
+//! it is only available to a wide cache.
 
 use crate::cfg::ArchConfig;
 use crate::math::{self, W};
 
-use super::cache::LayerCache;
+#[cfg(test)]
+use super::cache::F32Rows;
+use super::cache::{KvRows, LayerCache};
 
 pub struct Gqa {
     /// `[q_dim x hidden]` row-major, the HF `nn.Linear` layout.
@@ -55,12 +63,20 @@ fn apply_head_norm(x: &mut [f32], w: &[f32], n_heads: usize, hd: usize, eps: f32
 /// buffer across all of its rows and two threads never touch the same memory. The
 /// summation order is fixed by this function, which is what keeps a threaded scan
 /// bit-identical to a sequential one.
+///
+/// The keys and the values come in through [`KvRows`], so the same arithmetic
+/// reads a wide cache and a narrow one. A narrow cache is widened one *row* at
+/// a time into `k_scratch` / `v_scratch`, and a row is shared by the `group`
+/// query heads of its KV head: the conversion is paid once per row and
+/// amortized over the group. At `f32` the reader hands the row over as it is
+/// and the arithmetic is untouched — the same dots, in the same order, over the
+/// same values.
 #[allow(clippy::too_many_arguments)]
-fn scan_row(
+fn scan_rows<KR: KvRows, VR: KvRows>(
     q_row: &[f32],
     out_row: &mut [f32],
-    k: &[f32],
-    v: &[f32],
+    k: &KR,
+    v: &VR,
     len: usize,
     nkv: usize,
     group: usize,
@@ -70,12 +86,14 @@ fn scan_row(
     inv: f32,
     scores: &mut [f32],
     acc: &mut [f32],
+    k_scratch: &mut [f32],
+    v_scratch: &mut [f32],
 ) {
     for kvh in 0..nkv {
         let h0 = kvh * group;
         for t in 0..len {
             let off = (t * nkv + kvh) * hd;
-            let kt = &k[off..off + hd];
+            let kt = k.row(off, hd, k_scratch);
             for i in 0..group {
                 let h = h0 + i;
                 let qh = &q_row[h * stride..h * stride + hd];
@@ -88,7 +106,7 @@ fn scan_row(
         acc[..group * hd].fill(0.0);
         for t in 0..len {
             let off = (t * nkv + kvh) * hd;
-            let vt = &v[off..off + hd];
+            let vt = v.row(off, hd, v_scratch);
             for i in 0..group {
                 let w = scores[i * len + t];
                 let a = &mut acc[i * hd..(i + 1) * hd];
@@ -109,6 +127,38 @@ fn scan_row(
             }
         }
     }
+}
+
+/// The `f32` scan, for the device-parity test and for the paths that hand the
+/// scan plain slices.
+///
+/// It is [`scan_rows`] with two wide readers and no scratch: the same dots, in
+/// the same order, over the same values.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn scan_row(
+    q_row: &[f32],
+    out_row: &mut [f32],
+    k: &[f32],
+    v: &[f32],
+    len: usize,
+    nkv: usize,
+    group: usize,
+    hd: usize,
+    stride: usize,
+    gated: bool,
+    inv: f32,
+    scores: &mut [f32],
+    acc: &mut [f32],
+) {
+    let kr = F32Rows::new(k);
+    let vr = F32Rows::new(v);
+    let mut ks: [f32; 0] = [];
+    let mut vs: [f32; 0] = [];
+    scan_rows(
+        q_row, out_row, &kr, &vr, len, nkv, group, hd, stride, gated, inv, scores, acc,
+        &mut ks, &mut vs,
+    );
 }
 
 impl Gqa {
@@ -166,8 +216,8 @@ impl Gqa {
                 kr, nkv, hd, rd, pos, cfg.rope_theta, cfg.rope_scaling.as_ref(),
             );
 
-            cache.k.extend_from_slice(kr);
-            cache.v.extend_from_slice(&v[r * kd..(r + 1) * kd]);
+            cache.k.extend_f32(kr);
+            cache.v.extend_f32(&v[r * kd..(r + 1) * kd]);
         }
         cache.len = base + n;
 
@@ -200,14 +250,20 @@ impl Gqa {
         // `gpu::attn_decode` appends to its per-layer mirror and returns false if
         // anything does not line up, so this falls back to the scan rather than
         // failing.
+        //
+        // The device path copies K and V to the card as `f32`, so it is only
+        // available to a wide cache: a narrow one stays on the host, where the
+        // scan widens a row at a time.
+        let wide = cache.k.as_f32().zip(cache.v.as_f32());
         let on_device = n == 1
             && cache.len >= super::cache::ATTN_GPU_MIN
+            && wide.is_some()
             && crate::gpu::attn_decode(
                 self as *const Gqa as usize,
                 cache.epoch,
                 &q[..qw],
-                &cache.k,
-                &cache.v,
+                wide.as_ref().unwrap().0,
+                wide.as_ref().unwrap().1,
                 cache.len,
                 nkv,
                 group,
@@ -227,14 +283,21 @@ impl Gqa {
         };
         if !on_device {
             let mut rows: Vec<&mut [f32]> = out.chunks_mut(qd).collect();
-            let (k, v, qs): (&[f32], &[f32], &[f32]) = (&cache.k, &cache.v, &q);
+            let k = cache.k.reader();
+            let v = cache.v.reader();
+            let qs: &[f32] = &q;
+            // A wide cache hands its rows over as they are and needs no scratch;
+            // a narrow one widens a row at a time, and the scratch is that row.
+            let scratch_len = if k.is_narrow() { hd } else { 0 };
             if ranges.len() <= 1 {
                 let mut scores = vec![0.0f32; group * max_len];
                 let mut acc = vec![0.0f32; group * hd];
+                let mut ks = vec![0.0f32; scratch_len];
+                let mut vs = vec![0.0f32; scratch_len];
                 for (r, row) in rows.iter_mut().enumerate() {
-                    scan_row(
-                        &qs[r * qw..(r + 1) * qw], row, k, v, base + r + 1, nkv, group, hd,
-                        stride, gated, inv, &mut scores, &mut acc,
+                    scan_rows(
+                        &qs[r * qw..(r + 1) * qw], row, &k, &v, base + r + 1, nkv, group, hd,
+                        stride, gated, inv, &mut scores, &mut acc, &mut ks, &mut vs,
                     );
                 }
             } else {
@@ -246,11 +309,14 @@ impl Gqa {
                         s.spawn(move || {
                             let mut scores = vec![0.0f32; group * max_len];
                             let mut acc = vec![0.0f32; group * hd];
+                            let mut ks = vec![0.0f32; scratch_len];
+                            let mut vs = vec![0.0f32; scratch_len];
                             for (i, row) in mine.iter_mut().enumerate() {
                                 let r = start + i;
-                                scan_row(
-                                    &qs[r * qw..(r + 1) * qw], row, k, v, base + r + 1, nkv,
+                                scan_rows(
+                                    &qs[r * qw..(r + 1) * qw], row, &k, &v, base + r + 1, nkv,
                                     group, hd, stride, gated, inv, &mut scores, &mut acc,
+                                    &mut ks, &mut vs,
                                 );
                             }
                         });
@@ -274,8 +340,9 @@ impl Gqa {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attn::cache::KvReader;
     use crate::attn::fixtures::{basis, cfg, wb};
-    use crate::attn::{Attn, LayerCache};
+    use crate::attn::{Attn, KvBuf, KvWidth, LayerCache};
 
     #[test]
     fn gqa_causal_mask_keeps_earlier_logits_identical() {
@@ -418,6 +485,187 @@ mod tests {
         assert_eq!(a.k, b.k, "the cache itself must not depend on threading");
         for (i, (p, q)) in serial.iter().zip(&threaded).enumerate() {
             assert_eq!(p.to_bits(), q.to_bits(), "element {i} differs when threaded");
+        }
+    }
+
+    /// A narrow cache has to give the same answer as a wide one, to within
+    /// the precision it kept.
+    ///
+    /// The keys and the values are rounded when they are stored, so the answer
+    /// moves; what it must not do is move *much*. `f16` keeps ten mantissa
+    /// bits and `bf16` seven, so the two errors are an order of magnitude
+    /// apart, and the test says so rather than accepting one loose bound for
+    /// both.
+    #[test]
+    fn a_narrow_cache_agrees_with_a_wide_one() {
+        let mut c = cfg();
+        c.n_heads = 4;
+        c.n_kv_heads = 2; // a group of 2: two query heads share one K read
+        let g = Attn::Gqa(Gqa {
+            q: wb(4 * 4 * 8, 1),
+            q_b: None,
+            k: wb(2 * 4 * 8, 2),
+            k_b: None,
+            v: wb(2 * 4 * 8, 3),
+            v_b: None,
+            o: wb(8 * 16, 4),
+            q_norm: None,
+            k_norm: None,
+        });
+        let x = basis(8 * 6, 5);
+        let mut wide = LayerCache::new(KvWidth::F32);
+        let want = g.forward(&c, &mut wide, &x, 6);
+
+        let mut f16 = LayerCache::new(KvWidth::F16);
+        let got16 = g.forward(&c, &mut f16, &x, 6);
+        let mut bf16 = LayerCache::new(KvWidth::BF16);
+        let gotbf = g.forward(&c, &mut bf16, &x, 6);
+
+        assert_eq!(f16.k.width(), KvWidth::F16);
+        assert_eq!(bf16.k.width(), KvWidth::BF16);
+        let worst = |got: &[f32]| {
+            got.iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let w16 = worst(&got16);
+        let wbf = worst(&gotbf);
+        assert!(w16 < 2e-2, "f16 vs f32: max |delta| {w16:.3e}");
+        assert!(wbf < 2e-1, "bf16 vs f32: max |delta| {wbf:.3e}");
+        // Seven mantissa bits against ten: the bf16 error is the bigger one.
+        assert!(wbf > w16, "bf16 {wbf:.3e} should be worse than f16 {w16:.3e}");
+    }
+
+    /// The narrow scan is the same arithmetic on the same rows: the only
+    /// difference is where the row came from. A narrow cache's row is widened
+    /// into a scratch first, and the row is shared by the whole query group,
+    /// so the conversion is paid once per row and not once per query head.
+    #[test]
+    fn a_narrow_scan_reads_the_same_rows_as_a_wide_one() {
+        let (nkv, group, hd, len) = (2usize, 4usize, 8usize, 64usize);
+        let nh = nkv * group;
+        let mut s = 7u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / 4.3e9 - 0.25
+        };
+        let k: Vec<f32> = (0..len * nkv * hd).map(|_| rnd()).collect();
+        let v: Vec<f32> = (0..len * nkv * hd).map(|_| rnd()).collect();
+        let q: Vec<f32> = (0..nh * hd).map(|_| rnd()).collect();
+        let inv = 1.0 / (hd as f32).sqrt();
+
+        let mut wide = vec![0.0f32; nh * hd];
+        let mut scores = vec![0.0f32; group * len];
+        let mut acc = vec![0.0f32; group * hd];
+        let kr = F32Rows::new(&k);
+        let vr = F32Rows::new(&v);
+        scan_rows(
+            &q, &mut wide, &kr, &vr, len, nkv, group, hd, hd, false, inv, &mut scores, &mut acc,
+            &mut [], &mut [],
+        );
+
+        // The same rows, narrowed on the way in and widened on the way out.
+        let kb = KvBuf::F16(k.iter().map(|&x| math::f32_to_f16(x)).collect());
+        let vb = KvBuf::F16(v.iter().map(|&x| math::f32_to_f16(x)).collect());
+        let kr = kb.reader();
+        let vr = vb.reader();
+        let mut narrow = vec![0.0f32; nh * hd];
+        let mut ks = vec![0.0f32; hd];
+        let mut vs = vec![0.0f32; hd];
+        scan_rows(
+            &q, &mut narrow, &kr, &vr, len, nkv, group, hd, hd, false, inv, &mut scores, &mut acc,
+            &mut ks, &mut vs,
+        );
+
+        // The narrowed cache gives the widened values, so the answer is the
+        // answer the wide cache would have given had it held those values.
+        let mut want = vec![0.0f32; nh * hd];
+        let mut ks2 = vec![0.0f32; hd];
+        let mut vs2 = vec![0.0f32; hd];
+        scan_rows(
+            &q, &mut want, &kr, &vr, len, nkv, group, hd, hd, false, inv, &mut scores, &mut acc,
+            &mut ks2, &mut vs2,
+        );
+        for i in 0..narrow.len() {
+            assert_eq!(narrow[i].to_bits(), want[i].to_bits(), "element {i}");
+        }
+        // And it is close to the wide answer: the difference is the rounding.
+        let worst = narrow
+            .iter()
+            .zip(&wide)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "narrow vs wide: max |delta| {worst:.3e}");
+    }
+
+    /// Timing probe, not an assertion: the scan at the 30B's shape — four KV
+    /// heads of 128, a group of eight — at each width, over several context
+    /// lengths.
+    ///
+    /// This is the number the design asks for: what a narrow cache costs in
+    /// speed, measured rather than assumed. One row of the scan, one thread:
+    /// the scan is split across threads by row, so a row's cost is a row's
+    /// cost whichever width it is read at.
+    #[test]
+    fn narrow_scan_probe() {
+        if std::env::var("WEAVER_ATTN_BENCH").is_err() {
+            return;
+        }
+        let (nkv, group, hd) = (4usize, 8usize, 128usize);
+        let nh = nkv * group;
+        let mut s = 424242u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / 4.3e9 - 0.25
+        };
+        let inv = 1.0 / (hd as f32).sqrt();
+        let q: Vec<f32> = (0..nh * hd).map(|_| rnd()).collect();
+
+        for len in [512usize, 2048, 8192, 18442, 32768] {
+            let k: Vec<f32> = (0..len * nkv * hd).map(|_| rnd()).collect();
+            let v: Vec<f32> = (0..len * nkv * hd).map(|_| rnd()).collect();
+            let mut scores = vec![0.0f32; group * len];
+            let mut acc = vec![0.0f32; group * hd];
+            let mut out = vec![0.0f32; nh * hd];
+
+            let mut run = |kr: KvReader, vr: KvReader, narrow: bool| {
+                let mut ks = vec![0.0f32; if narrow { hd } else { 0 }];
+                let mut vs = vec![0.0f32; if narrow { hd } else { 0 }];
+                let t = std::time::Instant::now();
+                scan_rows(
+                    &q, &mut out, &kr, &vr, len, nkv, group, hd, hd, false, inv, &mut scores,
+                    &mut acc, &mut ks, &mut vs,
+                );
+                t.elapsed().as_secs_f64() * 1e3
+            };
+
+            let kb = KvBuf::F32(k.clone());
+            let vb = KvBuf::F32(v.clone());
+            let mut best_f32 = f64::MAX;
+            for _ in 0..5 {
+                best_f32 = best_f32.min(run(kb.reader(), vb.reader(), false));
+            }
+
+            let k16 = KvBuf::F16(k.iter().map(|&x| math::f32_to_f16(x)).collect());
+            let v16 = KvBuf::F16(v.iter().map(|&x| math::f32_to_f16(x)).collect());
+            let mut best_f16 = f64::MAX;
+            for _ in 0..5 {
+                best_f16 = best_f16.min(run(k16.reader(), v16.reader(), true));
+            }
+
+            let kbf = KvBuf::BF16(k.iter().map(|&x| math::f32_to_bf16(x)).collect());
+            let vbf = KvBuf::BF16(v.iter().map(|&x| math::f32_to_bf16(x)).collect());
+            let mut best_bf = f64::MAX;
+            for _ in 0..5 {
+                best_bf = best_bf.min(run(kbf.reader(), vbf.reader(), true));
+            }
+
+            eprintln!(
+                "PROBE len {len:>6}: f32 {best_f32:7.2} ms | f16 {best_f16:7.2} ms ({:.2}x) | bf16 {best_bf:7.2} ms ({:.2}x)",
+                best_f16 / best_f32,
+                best_bf / best_f32
+            );
         }
     }
 

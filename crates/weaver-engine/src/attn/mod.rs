@@ -1,15 +1,17 @@
 //! Attention: GQA (most families), MLA (DeepSeek) and GatedDeltaNet.
 //!
-//! The KV cache is flat f32 per layer. Layouts differ by kind — GQA stores
-//! `[pos][kv_head][head_dim]`, MLA stores expanded `[pos][head][qk_nope]`,
-//! `[pos][head][v_head]` plus the shared `[pos][qk_rope]` key — and each
-//! implementation indexes its own. That is deliberate: one cache type, two
-//! indexings, no trait dispatch in the inner loop.
+//! The KV cache is flat per layer, at a width the cache chooses: `f32`, `f16`
+//! or `bf16`. Layouts differ by kind — GQA stores `[pos][kv_head][head_dim]`,
+//! MLA stores expanded `[pos][head][qk_nope]`, `[pos][head][v_head]` plus the
+//! shared `[pos][qk_rope]` key — and each implementation indexes its own. That
+//! is deliberate: one cache type, two indexings, no trait dispatch in the inner
+//! loop.
 //!
 //! # The submodules
 //!
-//! * `cache` — the per-layer cache and the conversation epoch that keeps the
-//!   device mirror from serving one conversation's keys to another.
+//! * `cache` — the per-layer cache, the width it is stored at, and the
+//!   conversation epoch that keeps the device mirror from serving one
+//!   conversation's keys to another.
 //! * `gqa` — grouped-query attention: the common case, and the one with the
 //!   host scan that the device kernel is checked against.
 //! * `mla` — multi-head latent attention: the DeepSeek layout, where the KV
@@ -27,7 +29,7 @@ mod gdn;
 mod gqa;
 mod mla;
 
-pub use cache::{KvCache, LayerCache, ATTN_GPU_MIN};
+pub use cache::{KvBuf, KvCache, KvReader, KvRows, KvWidth, LayerCache, ATTN_GPU_MIN};
 pub use gdn::Gdn;
 pub use gqa::Gqa;
 pub use mla::Mla;

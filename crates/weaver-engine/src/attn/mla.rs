@@ -9,11 +9,17 @@
 //! That expansion is why this mixer keeps its own indexing of the flat cache
 //! even though it shares the cache type with GQA: one cache type, two
 //! indexings, no trait dispatch in the inner loop.
+//!
+//! The cache is read through the same reader as GQA's, so a narrow cache
+//! works here too: the key row, the rope key and the value row are widened one
+//! at a time. MLA has no group to amortize the conversion over — every head
+//! has its own row — so the widening is paid per row, and a narrow MLA cache
+//! is a little more expensive to read than a narrow GQA cache.
 
 use crate::cfg::ArchConfig;
 use crate::math::{self, W};
 
-use super::cache::LayerCache;
+use super::cache::{KvRows, LayerCache};
 
 pub struct Mla {
     /// `[q_lora x hidden]`
@@ -76,10 +82,20 @@ impl Mla {
 
             for h in 0..nh {
                 let b = h * (nope + vd);
-                cache.k.extend_from_slice(&kvb[b..b + nope]);
-                cache.v.extend_from_slice(&kvb[b + nope..b + nope + vd]);
+                cache.k.extend_f32(&kvb[b..b + nope]);
+                cache.v.extend_f32(&kvb[b + nope..b + nope + vd]);
             }
-            cache.pe.extend_from_slice(&kpe);
+            cache.pe.extend_f32(&kpe);
+
+            // The cache is read back through a reader, so a narrow cache is
+            // widened a row at a time: the key row of a position, the rope key
+            // it shares with every other head, and the value row.
+            let kr = cache.k.reader();
+            let pr = cache.pe.reader();
+            let vr = cache.v.reader();
+            let mut ks = vec![0.0f32; if kr.is_narrow() { nope } else { 0 }];
+            let mut ps = vec![0.0f32; if pr.is_narrow() { rope } else { 0 }];
+            let mut vs = vec![0.0f32; if vr.is_narrow() { vd } else { 0 }];
 
             let inv = cfg.rope_attn_factor() / ((nope + rope) as f32).sqrt();
             for h in 0..nh {
@@ -87,15 +103,15 @@ impl Mla {
                 let qp = &q[h * (nope + rope) + nope..(h + 1) * (nope + rope)];
                 for t in 0..=pos {
                     let off = (t * nh + h) * nope;
-                    let kn = &cache.k[off..off + nope];
-                    let pe = &cache.pe[t * rope..(t + 1) * rope];
+                    let kn = kr.row(off, nope, &mut ks);
+                    let pe = pr.row(t * rope, rope, &mut ps);
                     scores[t] = (math::dot(qn, kn) + math::dot(qp, pe)) * inv;
                 }
                 math::softmax_inplace(&mut scores[..=pos]);
                 let acc = &mut ao[r * vdim + h * vd..r * vdim + (h + 1) * vd];
                 for t in 0..=pos {
                     let off = (t * nh + h) * vd;
-                    let vt = &cache.v[off..off + vd];
+                    let vt = vr.row(off, vd, &mut vs);
                     let w = scores[t];
                     for i in 0..vd {
                         acc[i] += w * vt[i];
@@ -117,7 +133,7 @@ impl Mla {
 mod tests {
     use super::*;
     use crate::attn::fixtures::{basis, cfg, wb};
-    use crate::attn::{Attn, LayerCache};
+    use crate::attn::{Attn, KvWidth, LayerCache};
     use crate::cfg::AttnKind;
 
     #[test]
@@ -154,5 +170,43 @@ mod tests {
         for i in 0..16 {
             assert!((full[i] - prefix[i]).abs() < 1e-6, "dim {i}");
         }
+    }
+
+    /// MLA reads the cache the same way GQA does — a row at a time, widened on
+    /// the way out — so a narrow cache has to give the same answer, to within
+    /// the precision it kept.
+    #[test]
+    fn a_narrow_cache_agrees_with_a_wide_one() {
+        let mut c = cfg();
+        c.kind = AttnKind::Mla;
+        c.n_heads = 2;
+        c.q_lora = 6;
+        c.kv_lora = 4;
+        c.qk_nope = 3;
+        c.qk_rope = 2;
+        c.v_head = 3;
+        let m = Attn::Mla(Mla {
+            q_a: wb(6 * 8, 11),
+            q_a_norm: vec![1.0; 6],
+            q_b: wb(2 * 5 * 6, 12),
+            kv_a: wb(6 * 8, 13),
+            kv_a_norm: vec![1.0; 4],
+            kv_b: wb(2 * 6 * 4, 14),
+            o: wb(8 * 6, 15),
+        });
+        let x = basis(8 * 4, 16);
+        let mut wide = LayerCache::new(KvWidth::F32);
+        let want = m.forward(&c, &mut wide, &x, 4);
+        let mut f16 = LayerCache::new(KvWidth::F16);
+        let got = m.forward(&c, &mut f16, &x, 4);
+        assert_eq!(f16.k.width(), KvWidth::F16);
+        assert_eq!(f16.pe.width(), KvWidth::F16);
+        assert_eq!(f16.v.width(), KvWidth::F16);
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-2, "f16 vs f32: max |delta| {worst:.3e}");
     }
 }
