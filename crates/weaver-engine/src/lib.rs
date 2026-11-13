@@ -12,6 +12,7 @@
 //!
 //! And the pieces they lean on:
 //!
+//! * [`budget`] — what the KV cache will cost, and a refusal that says so.
 //! * [`expert`] — where an expert's weights come from: resident, paged, or 4-bit.
 //! * [`gpu`] — VRAM-resident weights and the device GEMV, when there is a card.
 //! * [`kvtier`] — the KV cache's own tiering between host memory and the device.
@@ -24,6 +25,7 @@
 //! tensor names are resolved by trying every known spelling.
 
 pub mod attn;
+pub mod budget;
 pub mod calib;
 pub mod cfg;
 pub mod expert;

@@ -1,0 +1,820 @@
+//! What the KV cache will cost, before it is allocated.
+//!
+//! The KV cache is the only thing in this engine that scales with context, so
+//! it is the only thing that can be the thing that does not fit. Its size is
+//! fixed by the model's geometry — not by the context that was asked for — so
+//! the engine can know the number before it allocates anything, and refuse a
+//! configuration that cannot be satisfied.
+//!
+//! The refusal is the point. The OOM killer takes the *process*, not the
+//! allocation, so a 32k prefill on the 30B dies half-way through with the
+//! cache half-built and no message. A refusal is a sentence with numbers in
+//! it:
+//!
+//! ```text
+//! KV cache does not fit: 6.00 GiB needed, 5.85 GiB available.
+//! ...
+//! ```
+//!
+//! **Config-driven, always.** The cost is computed from [`ArchConfig`] alone:
+//! the layer schedule, the head geometry, the attention kind. There is no
+//! `if model_name == ...` anywhere in this module, so a model nobody has seen
+//! gets a correct number for free. The three attention kinds are three
+//! different *shapes*, not three different models:
+//!
+//! * **GQA** — per full-attention layer, K and V are each
+//!   `n_kv_heads * head_dim` elements per token.
+//! * **MLA** — the cache holds the *expanded* latent, because that is what
+//!   `attn::mla` stores: `n_heads * qk_nope` of key, `n_heads * v_head` of
+//!   value, and one `qk_rope` key shared by every head.
+//! * **GatedDeltaNet** — a fixed-size recurrent state and a fixed conv
+//!   history. It does not grow with the context, so it is not in the per-token
+//!   figure; it is reported separately, as the fixed cost it is.
+//!
+//! The two directions matter equally, and both are exact:
+//!
+//! * forward — [`check`] answers "does this configuration fit?", and returns
+//!   the numbers if it does not;
+//! * inverse — [`KvGeometry::max_ctx`] answers "what context fits in this
+//!   many bytes?", which is the question a user actually has.
+//!
+//! This module computes and checks. It does not allocate, and it does not
+//! change how the cache is allocated.
+
+use std::fmt;
+
+use crate::cfg::{ArchConfig, AttnKind, LayerKind};
+
+/// Bytes per element of the KV cache.
+///
+/// The engine's own type ([`crate::attn::KvWidth`]) is the one that matters:
+/// `f32` is 4 bytes, `f16` has 10 mantissa bits and `bf16` has 7 plus the
+/// exponent range of `f32` -- and `f16` is what every KV-cache implementation
+/// uses (llama.cpp, vLLM, exllamav2), because the range of `f32` is not the
+/// problem for a cache of normalised activations.
+///
+/// This is a re-export rather than a second enum on purpose: the width is one
+/// fact about the cache, and two types for it would be two things to keep in
+/// step.
+pub use crate::attn::KvWidth as CacheWidth;
+
+/// The cache's shape, in elements, computed from the model's geometry.
+///
+/// Everything here is a pure function of [`ArchConfig`]. The unit is *f32
+/// elements*; multiply by [`CacheWidth::bytes`] for bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvGeometry {
+    /// Elements stored per token, summed over the full-attention layers.
+    /// This is the figure that scales with context.
+    pub elements_per_token: u64,
+    /// Elements that do *not* scale with context: the GatedDeltaNet recurrent
+    /// state and its conv history.
+    pub fixed_elements: u64,
+    /// Layers with a growing KV cache.
+    pub full_layers: usize,
+    /// Layers with a fixed-size recurrent state instead.
+    pub linear_layers: usize,
+}
+
+impl KvGeometry {
+    /// The geometry of a checkpoint's cache, from its config alone.
+    ///
+    /// The per-layer counts are the ones the cache actually stores, so this
+    /// agrees with `kvtier::KvShape::of` by construction — the test
+    /// `geometry_agrees_with_the_tier_shape` says so rather than assuming it.
+    pub fn of(cfg: &ArchConfig) -> Self {
+        let mut elements_per_token: u64 = 0;
+        let mut fixed_elements: u64 = 0;
+        let mut full_layers = 0usize;
+        let mut linear_layers = 0usize;
+
+        for i in 0..cfg.n_layers {
+            match cfg.layer_kind(i) {
+                LayerKind::Linear => {
+                    linear_layers += 1;
+                    // GatedDeltaNet: a state of `[n_v_heads][k_dim][v_dim]`
+                    // and a conv history of `taps-1` frames of
+                    // `[2*k_dim + v_dim]`. Neither grows with the context.
+                    let state = (cfg.lin_v_heads as u64) * (cfg.lin_k_dim as u64)
+                        * (cfg.lin_v_dim as u64);
+                    let kd = (cfg.lin_k_heads as u64) * (cfg.lin_k_dim as u64);
+                    let vd = (cfg.lin_v_heads as u64) * (cfg.lin_v_dim as u64);
+                    let conv = (cfg.lin_conv.saturating_sub(1) as u64) * (2 * kd + vd);
+                    fixed_elements += state + conv;
+                }
+                LayerKind::Full => {
+                    full_layers += 1;
+                    elements_per_token += match cfg.kind {
+                        // The expanded latent: per head the `qk_nope` part of
+                        // the key and the whole value, plus one rope key
+                        // shared by every head.
+                        AttnKind::Mla => {
+                            (cfg.n_heads as u64) * (cfg.qk_nope as u64)
+                                + (cfg.n_heads as u64) * (cfg.v_head as u64)
+                                + (cfg.qk_rope as u64)
+                        }
+                        // K and V, each `n_kv_heads * head_dim`.
+                        AttnKind::Gqa => 2 * (cfg.n_kv_heads as u64) * (cfg.head_dim as u64),
+                    };
+                }
+            }
+        }
+
+        Self {
+            elements_per_token,
+            fixed_elements,
+            full_layers,
+            linear_layers,
+        }
+    }
+
+    /// Bytes one token of the whole stack costs.
+    pub fn bytes_per_token(&self, width: CacheWidth) -> u64 {
+        self.elements_per_token * width.bytes() as u64
+    }
+
+    /// Bytes that do not scale with the context.
+    ///
+    /// Always `f32`: the recurrent state is not part of the KV cache that can
+    /// be narrowed, so it does not shrink with the width.
+    pub fn fixed_bytes(&self) -> u64 {
+        self.fixed_elements * 4
+    }
+
+    /// Bytes the growing part of the cache costs at `ctx` tokens.
+    pub fn kv_bytes(&self, ctx: usize, width: CacheWidth) -> u64 {
+        self.bytes_per_token(width) * (ctx as u64)
+    }
+
+    /// Bytes the whole cache costs at `ctx` tokens, fixed part included.
+    pub fn total_bytes(&self, ctx: usize, width: CacheWidth) -> u64 {
+        self.kv_bytes(ctx, width) + self.fixed_bytes()
+    }
+
+    /// The largest context whose whole cache fits in `budget` bytes.
+    ///
+    /// Exact at the boundary: the returned context fits, and one more token
+    /// does not. A cache that does not grow at all (no full-attention layer)
+    /// fits any context.
+    pub fn max_ctx(&self, budget: u64, width: CacheWidth) -> usize {
+        let per_token = self.bytes_per_token(width);
+        if per_token == 0 {
+            return usize::MAX;
+        }
+        let room = budget.saturating_sub(self.fixed_bytes());
+        usize::try_from(room / per_token).unwrap_or(usize::MAX)
+    }
+}
+
+/// The headroom kept by default: an eighth of what the box says it has free,
+/// and never less than 512 MiB.
+///
+/// "Fits on paper" is not a plan. The expert container's page cache, the
+/// reader pool's staging buffers, the desktop's browser and compositor, and
+/// the allocator's own fragmentation all land on top of the cache, and none of
+/// them is in the number the cache needs. An eighth is a modest allowance for
+/// all of it.
+pub const DEFAULT_SAFETY_FRACTION: u64 = 8;
+
+/// The floor on the headroom, in bytes: 512 MiB.
+pub const MIN_SAFETY_BYTES: u64 = 512 << 20;
+
+/// What the box can give, and what is already spoken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    /// Bytes the kernel says it can hand out now: `/proc/meminfo`'s
+    /// `MemAvailable`. Already net of this process's resident pages.
+    pub available_bytes: u64,
+    /// Bytes this process will still need at peak and has *not* allocated
+    /// yet — the dense half, mostly. These are not in `available_bytes`.
+    pub pending_bytes: u64,
+    /// Headroom left for the allocator's fragmentation and the rest of the box.
+    pub safety_bytes: u64,
+}
+
+impl Memory {
+    /// What the box says it has, with no pending allocation and the default
+    /// headroom.
+    pub fn from_host() -> Option<Self> {
+        let available_bytes = mem_available_bytes()?;
+        Some(Self {
+            available_bytes,
+            pending_bytes: 0,
+            safety_bytes: default_safety_bytes(available_bytes),
+        })
+    }
+
+    /// The bytes left for the KV cache.
+    pub fn free_for_kv(&self) -> u64 {
+        self.available_bytes
+            .saturating_sub(self.pending_bytes)
+            .saturating_sub(self.safety_bytes)
+    }
+}
+
+/// The headroom [`Memory::from_host`] keeps: an eighth of what is free, and
+/// never less than [`MIN_SAFETY_BYTES`].
+pub fn default_safety_bytes(available_bytes: u64) -> u64 {
+    (available_bytes / DEFAULT_SAFETY_FRACTION).max(MIN_SAFETY_BYTES)
+}
+
+/// `/proc/meminfo`'s `MemAvailable`, in bytes.
+///
+/// Hand-written, because this repo takes no crates. `MemAvailable` is the
+/// kernel's estimate of what a new allocation can get: it counts the page
+/// cache as reclaimable, which is right — the expert container's 15 GiB of
+/// file cache is not a reason to refuse a 6 GiB KV cache.
+pub fn mem_available_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// A configuration that fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvPlan {
+    /// The context that was asked for.
+    pub ctx: usize,
+    /// The width that was asked for.
+    pub width: CacheWidth,
+    /// Bytes per token, over the whole stack.
+    pub bytes_per_token: u64,
+    /// Bytes of the growing part of the cache.
+    pub kv_bytes: u64,
+    /// Bytes of the fixed part (GatedDeltaNet state).
+    pub fixed_bytes: u64,
+    /// Bytes of the whole cache.
+    pub total_bytes: u64,
+    /// Bytes that were available for it.
+    pub free_bytes: u64,
+    /// The largest context that would fit at this width, which is at least
+    /// `ctx`.
+    pub max_ctx: usize,
+}
+
+/// What one width would do with the same budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidthFit {
+    pub width: CacheWidth,
+    pub bytes_per_token: u64,
+    /// The largest context that fits at this width.
+    pub max_ctx: usize,
+    /// Whether the requested context fits at this width.
+    pub fits: bool,
+}
+
+/// A configuration that does not fit, with the numbers that say why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetError {
+    /// The context that was asked for.
+    pub ctx: usize,
+    /// The width that was asked for.
+    pub width: CacheWidth,
+    /// The geometry the numbers came from.
+    pub geometry: KvGeometry,
+    /// The memory the numbers were compared against.
+    pub memory: Memory,
+    /// Bytes the cache needs.
+    pub needed_bytes: u64,
+    /// Bytes that were available for it.
+    pub available_bytes: u64,
+    /// What every width would have done.
+    pub fits: Vec<WidthFit>,
+}
+
+impl BudgetError {
+    /// The largest context that fits at the width that was asked for.
+    pub fn max_ctx(&self) -> usize {
+        self.geometry.max_ctx(self.available_bytes, self.width)
+    }
+
+    /// The widest width at which the requested context fits, if any.
+    pub fn width_that_fits(&self) -> Option<CacheWidth> {
+        self.fits
+            .iter()
+            .find(|f| f.fits)
+            .map(|f| f.width)
+    }
+}
+
+impl fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "KV cache does not fit: {} needed, {} available.",
+            human_bytes(self.needed_bytes),
+            human_bytes(self.available_bytes)
+        )?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "  per token:   {} ({} B) over {} full-attention layers",
+            human_bytes(self.geometry.bytes_per_token(self.width)),
+            self.geometry.bytes_per_token(self.width),
+            self.geometry.full_layers
+        )?;
+        writeln!(
+            f,
+            "  needed:      {} for {} tokens at {}",
+            human_bytes(self.needed_bytes),
+            self.ctx,
+            self.width.name()
+        )?;
+        write!(
+            f,
+            "  available:   {} for the KV cache ({} free",
+            human_bytes(self.available_bytes),
+            human_bytes(self.memory.available_bytes)
+        )?;
+        if self.memory.pending_bytes > 0 {
+            write!(f, " - {} pending", human_bytes(self.memory.pending_bytes))?;
+        }
+        if self.memory.safety_bytes > 0 {
+            write!(f, " - {} headroom", human_bytes(self.memory.safety_bytes))?;
+        }
+        writeln!(f, ")")?;
+        writeln!(
+            f,
+            "  fixed:       {} of GatedDeltaNet state and conv history",
+            human_bytes(self.geometry.fixed_bytes())
+        )?;
+        writeln!(f)?;
+
+        for fit in &self.fits {
+            let mark = if fit.fits { " - fits" } else { "" };
+            writeln!(
+                f,
+                "  at {:<4}: {} per token, {} context{}",
+                fit.width.name(),
+                human_bytes(fit.bytes_per_token),
+                fit.max_ctx,
+                mark
+            )?;
+        }
+
+        let mut fixes: Vec<String> = Vec::new();
+        if let Some(w) = self.width_that_fits() {
+            fixes.push(format!("use a {} KV cache", w.name()));
+        }
+        let max = self.max_ctx();
+        if max < self.ctx {
+            fixes.push(format!("reduce the context to {} tokens", max));
+        }
+        if fixes.is_empty() {
+            writeln!(
+                f,
+                "  fix: nothing at this width fits; the smallest cache is {}.",
+                human_bytes(self.available_bytes)
+            )?;
+        } else {
+            writeln!(f, "  fix: {}.", fixes.join("; "))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BudgetError {}
+
+/// Check a configuration against the memory available.
+///
+/// Returns the plan when it fits, and the numbers when it does not. The check
+/// is pure: it reads no file and allocates nothing, so an engine can call it
+/// before it touches the cache.
+pub fn check(
+    cfg: &ArchConfig,
+    ctx: usize,
+    width: CacheWidth,
+    mem: &Memory,
+) -> Result<KvPlan, BudgetError> {
+    check_geometry(KvGeometry::of(cfg), ctx, width, mem)
+}
+
+/// [`check`], on a geometry that has already been computed.
+pub fn check_geometry(
+    geometry: KvGeometry,
+    ctx: usize,
+    width: CacheWidth,
+    mem: &Memory,
+) -> Result<KvPlan, BudgetError> {
+    let free = mem.free_for_kv();
+    let needed = geometry.total_bytes(ctx, width);
+    let fits = CacheWidth::WIDEST_FIRST
+        .iter()
+        .map(|w| {
+            let max_ctx = geometry.max_ctx(free, *w);
+            WidthFit {
+                width: *w,
+                bytes_per_token: geometry.bytes_per_token(*w),
+                max_ctx,
+                fits: max_ctx >= ctx,
+            }
+        })
+        .collect();
+
+    if needed <= free {
+        return Ok(KvPlan {
+            ctx,
+            width,
+            bytes_per_token: geometry.bytes_per_token(width),
+            kv_bytes: geometry.kv_bytes(ctx, width),
+            fixed_bytes: geometry.fixed_bytes(),
+            total_bytes: needed,
+            free_bytes: free,
+            max_ctx: geometry.max_ctx(free, width),
+        });
+    }
+
+    Err(BudgetError {
+        ctx,
+        width,
+        geometry,
+        memory: *mem,
+        needed_bytes: needed,
+        available_bytes: free,
+        fits,
+    })
+}
+
+/// The largest context whose cache fits in `budget` bytes, at `width`.
+///
+/// This is the inverse of the cost, and the direction a user asks about:
+/// "how much context can I have?" The answer is exact at the boundary — the
+/// returned context fits in `budget`, and one more token does not.
+pub fn ctx_that_fits(cfg: &ArchConfig, budget_bytes: u64, width: CacheWidth) -> usize {
+    KvGeometry::of(cfg).max_ctx(budget_bytes, width)
+}
+
+/// The widest cache width at which `ctx` fits in `mem`, if any.
+///
+/// `f32` first, then `f16`, then `bf16`: the widest that fits is the most
+/// accurate one, and `f16` is preferred over `bf16` because it has three more
+/// mantissa bits for the same size.
+pub fn width_that_fits(cfg: &ArchConfig, ctx: usize, mem: &Memory) -> Option<CacheWidth> {
+    let geometry = KvGeometry::of(cfg);
+    let free = mem.free_for_kv();
+    CacheWidth::WIDEST_FIRST
+        .iter()
+        .copied()
+        .find(|w| geometry.total_bytes(ctx, *w) <= free)
+}
+
+/// A size in bytes, in the unit a human reads.
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [(u64, &str); 4] = [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB"), (1, "B")];
+    for (scale, name) in UNITS {
+        if bytes >= scale {
+            return format!("{:.2} {}", bytes as f64 / scale as f64, name);
+        }
+    }
+    format!("{bytes} B")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::cfg::ArchConfig;
+    use weaver_model::json::Json;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const KIB: u64 = 1 << 10;
+
+    fn p(s: &str) -> ArchConfig {
+        ArchConfig::from_json(&Json::parse(s).unwrap()).unwrap()
+    }
+
+    /// GQA: 4 layers, 2 KV heads of 64. Per layer and per token: 2*64 = 128
+    /// elements of K and the same of V, so 256 elements, 1024 bytes of f32.
+    fn gqa_cfg() -> ArchConfig {
+        p(r#"{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":4,
+            "num_attention_heads":8,"num_key_value_heads":2,"head_dim":64,"vocab_size":100}"#)
+    }
+
+    /// MLA: 3 layers, 2 heads, `qk_nope` 8, `qk_rope` 4, `v_head` 6.
+    /// Per layer and per token: 2*8 = 16 of K, 2*6 = 12 of V, 4 of rope.
+    fn mla_cfg() -> ArchConfig {
+        p(r#"{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":3,
+            "num_attention_heads":2,"num_key_value_heads":2,"head_dim":16,"vocab_size":100,
+            "q_lora_rank":32,"kv_lora_rank":16,"qk_nope_head_dim":8,
+            "qk_rope_head_dim":4,"v_head_dim":6}"#)
+    }
+
+    /// A hybrid: 4 layers, the 1st and 3rd linear, the 2nd and 4th full.
+    fn hybrid_cfg() -> ArchConfig {
+        p(r#"{"hidden_size":256,"intermediate_size":512,"num_hidden_layers":4,
+            "num_attention_heads":8,"num_key_value_heads":2,"head_dim":64,"vocab_size":100,
+            "layer_types":["linear_attention","full_attention","linear_attention","full_attention"],
+            "linear_num_key_heads":2,"linear_key_head_dim":16,
+            "linear_num_value_heads":4,"linear_value_head_dim":8,
+            "linear_conv_kernel_dim":4}"#)
+    }
+
+    #[test]
+    fn gqa_cost_is_two_kv_heads_of_key_and_value() {
+        let g = KvGeometry::of(&gqa_cfg());
+        assert_eq!(g.full_layers, 4);
+        assert_eq!(g.linear_layers, 0);
+        // 4 layers x (2*64 K + 2*64 V) = 4 x 256 = 1024 elements per token.
+        assert_eq!(g.elements_per_token, 1024);
+        assert_eq!(g.bytes_per_token(CacheWidth::F32), 4096);
+        assert_eq!(g.bytes_per_token(CacheWidth::F16), 2048);
+        assert_eq!(g.bytes_per_token(CacheWidth::BF16), 2048);
+        assert_eq!(g.fixed_bytes(), 0, "a GQA model has no fixed state");
+        assert_eq!(g.total_bytes(1000, CacheWidth::F32), 4_096_000);
+    }
+
+    #[test]
+    fn mla_cost_is_the_expanded_latent_that_is_actually_stored() {
+        let g = KvGeometry::of(&mla_cfg());
+        assert_eq!(g.full_layers, 3);
+        // Per layer: n_heads*qk_nope + n_heads*v_head + qk_rope = 16 + 12 + 4 = 32.
+        assert_eq!(g.elements_per_token, 3 * 32);
+        assert_eq!(g.bytes_per_token(CacheWidth::F32), 3 * 32 * 4);
+    }
+
+    #[test]
+    fn gdn_state_is_fixed_and_does_not_grow_with_the_context() {
+        let g = KvGeometry::of(&hybrid_cfg());
+        assert_eq!(g.full_layers, 2);
+        assert_eq!(g.linear_layers, 2);
+        // Only the two full-attention layers count per token: 2 x 256 elements.
+        assert_eq!(g.elements_per_token, 512);
+        // Per linear layer: state [4][16][8] = 512 elements, conv (4-1) x
+        // (2*2*16 + 4*8) = 3 x 96 = 288 elements. 800 elements per layer.
+        assert_eq!(g.fixed_elements, 2 * (512 + 288));
+        assert_eq!(g.fixed_bytes(), 2 * 800 * 4);
+        // The fixed part is the same at 1 token and at 100k tokens.
+        assert_eq!(
+            g.total_bytes(100_000, CacheWidth::F32) - g.total_bytes(1, CacheWidth::F32),
+            99_999 * g.bytes_per_token(CacheWidth::F32)
+        );
+    }
+
+    #[test]
+    fn the_geometry_agrees_with_the_tier_shape() {
+        // The tier knows the per-layer layout of a real cache. If the budget
+        // and the tier disagree about what is stored, one of them is wrong and
+        // a 32k run pays for it.
+        for cfg in [gqa_cfg(), mla_cfg(), hybrid_cfg()] {
+            let shape = crate::kvtier::KvShape::of(&cfg);
+            let g = KvGeometry::of(&cfg);
+            let mut per_token = 0u64;
+            let mut fixed = 0u64;
+            for (i, l) in shape.layers.iter().enumerate() {
+                match cfg.layer_kind(i) {
+                    LayerKind::Linear => fixed += (l.conv + l.state) as u64,
+                    LayerKind::Full => per_token += (l.k + l.v + l.pe) as u64,
+                }
+            }
+            assert_eq!(g.elements_per_token, per_token, "per-token elements");
+            assert_eq!(g.fixed_elements, fixed, "fixed elements");
+        }
+    }
+
+    #[test]
+    fn max_ctx_is_exact_at_the_boundary() {
+        let g = KvGeometry::of(&gqa_cfg());
+        let per_token = g.bytes_per_token(CacheWidth::F32); // 4096
+        // A budget that is not a multiple of the per-token cost.
+        let budget = per_token * 100 + per_token / 2;
+        let ctx = g.max_ctx(budget, CacheWidth::F32);
+        assert_eq!(ctx, 100);
+        assert!(g.total_bytes(ctx, CacheWidth::F32) <= budget);
+        assert!(g.total_bytes(ctx + 1, CacheWidth::F32) > budget);
+        // And exactly on the boundary.
+        let exact = per_token * 100;
+        assert_eq!(g.max_ctx(exact, CacheWidth::F32), 100);
+        assert!(g.total_bytes(101, CacheWidth::F32) > exact);
+    }
+
+    #[test]
+    fn max_ctx_subtracts_the_fixed_state_before_the_growing_part() {
+        let g = KvGeometry::of(&hybrid_cfg());
+        let per_token = g.bytes_per_token(CacheWidth::F32);
+        let budget = g.fixed_bytes() + per_token * 10;
+        assert_eq!(g.max_ctx(budget, CacheWidth::F32), 10);
+        // One byte less and the fixed state does not fit at all.
+        assert_eq!(g.max_ctx(budget - 1, CacheWidth::F32), 9);
+    }
+
+    #[test]
+    fn a_fitting_configuration_returns_the_plan() {
+        let mem = Memory {
+            available_bytes: 10 * GIB,
+            pending_bytes: 0,
+            safety_bytes: 0,
+        };
+        let plan = check(&gqa_cfg(), 1000, CacheWidth::F32, &mem).expect("fits");
+        assert_eq!(plan.bytes_per_token, 4096);
+        assert_eq!(plan.kv_bytes, 4_096_000);
+        assert_eq!(plan.total_bytes, 4_096_000);
+        assert_eq!(plan.fixed_bytes, 0);
+        assert_eq!(plan.max_ctx, (10 * GIB / 4096) as usize);
+    }
+
+    #[test]
+    fn the_refusal_carries_the_numbers() {
+        let mem = Memory {
+            available_bytes: 4 * MIB,
+            pending_bytes: 0,
+            safety_bytes: 0,
+        };
+        // 4 MiB / 4096 B per token = 1024 tokens; ask for 2000.
+        let err = check(&gqa_cfg(), 2000, CacheWidth::F32, &mem).unwrap_err();
+        assert_eq!(err.needed_bytes, 8_192_000);
+        assert_eq!(err.available_bytes, 4 * MIB);
+        let msg = err.to_string();
+        assert!(msg.contains("7.81 MiB"), "needed: {msg}");
+        assert!(msg.contains("4.00 MiB"), "available: {msg}");
+        assert!(msg.contains("4096 B"), "per token: {msg}");
+        assert!(msg.contains("1024"), "largest context that fits: {msg}");
+        assert!(msg.contains("reduce the context to 1024 tokens"), "fix: {msg}");
+    }
+
+    #[test]
+    fn a_narrower_cache_is_the_answer_when_f32_does_not_fit() {
+        let mem = Memory {
+            available_bytes: 4 * MIB,
+            pending_bytes: 0,
+            safety_bytes: 0,
+        };
+        let err = check(&gqa_cfg(), 2000, CacheWidth::F32, &mem).unwrap_err();
+        assert_eq!(err.width_that_fits(), Some(CacheWidth::F16));
+        assert_eq!(width_that_fits(&gqa_cfg(), 2000, &mem), Some(CacheWidth::F16));
+        let msg = err.to_string();
+        assert!(msg.contains("use a f16 KV cache"), "the fix names the width: {msg}");
+        // And f16 really does fit: 4 MiB buys 2048 tokens at 2048 B each.
+        let plan = check(&gqa_cfg(), 2000, CacheWidth::F16, &mem).expect("f16 fits");
+        assert_eq!(plan.total_bytes, 4_096_000);
+        assert_eq!(plan.max_ctx, 2048);
+    }
+
+    #[test]
+    fn the_inverse_answers_what_context_fits() {
+        // The more useful direction: given a byte budget, how much context?
+        let cfg = gqa_cfg();
+        let ctx = ctx_that_fits(&cfg, 4_096_000, CacheWidth::F32);
+        assert_eq!(ctx, 1000);
+        assert_eq!(KvGeometry::of(&cfg).total_bytes(ctx, CacheWidth::F32), 4_096_000);
+        // At f16 the same budget buys twice the context.
+        assert_eq!(ctx_that_fits(&cfg, 4_096_000, CacheWidth::F16), 2000);
+    }
+
+    #[test]
+    fn mem_available_is_read_from_proc_meminfo() {
+        // The box this runs on is Linux; the read has to work, because the
+        // refusal is measured against it.
+        let avail = mem_available_bytes().expect("/proc/meminfo");
+        assert!(avail > 0);
+        assert!(avail < 1 << 50, "not plausible: {avail}");
+        let text = std::fs::read_to_string("/proc/meminfo").unwrap();
+        let line = text.lines().find(|l| l.starts_with("MemAvailable:")).unwrap();
+        let kb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(avail, kb * 1024);
+    }
+
+    // --- the two checkpoints on this box -----------------------------------
+
+    /// The 30B: Qwen3-30B-A3B. 48 full-attention layers, 4 KV heads of 128.
+    /// 48 x (4*128 K + 4*128 V) x 4 B = 196608 B = 192 KiB per token, and
+    /// 192 KiB x 32768 = 6.00 GiB.
+    fn qwen30b_cfg() -> ArchConfig {
+        p(r#"{"hidden_size":2048,"intermediate_size":6144,"moe_intermediate_size":768,
+            "num_hidden_layers":48,"num_attention_heads":32,"num_key_value_heads":4,
+            "head_dim":128,"vocab_size":151936,"num_experts":128,"num_experts_per_tok":8}"#)
+    }
+
+    /// The 35B: Ornith-1.5-35B-A3B. 40 layers, 10 of them full attention
+    /// (every 4th), 2 KV heads of 256. 10 x (2*256 K + 2*256 V) x 4 B =
+    /// 40960 B = 40 KiB per token, and 40 KiB x 32768 = 1.25 GiB.
+    fn ornith35b_cfg() -> ArchConfig {
+        let mut layer_types = Vec::new();
+        for i in 0..40 {
+            layer_types.push(if i % 4 == 3 {
+                "\"full_attention\"".to_string()
+            } else {
+                "\"linear_attention\"".to_string()
+            });
+        }
+        p(&format!(
+            r#"{{"hidden_size":2048,"intermediate_size":512,"moe_intermediate_size":512,
+            "num_hidden_layers":40,"num_attention_heads":16,"num_key_value_heads":2,
+            "head_dim":256,"vocab_size":248320,"num_experts":256,"num_experts_per_tok":8,
+            "layer_types":[{}],
+            "linear_conv_kernel_dim":4,"linear_num_key_heads":16,"linear_key_head_dim":128,
+            "linear_num_value_heads":32,"linear_value_head_dim":128}}"#,
+            layer_types.join(",")
+        ))
+    }
+
+    #[test]
+    fn the_30b_costs_192_kib_per_token_and_6_gib_at_32k() {
+        let g = KvGeometry::of(&qwen30b_cfg());
+        assert_eq!(g.full_layers, 48);
+        assert_eq!(g.bytes_per_token(CacheWidth::F32), 196_608);
+        assert_eq!(g.bytes_per_token(CacheWidth::F32), 192 * KIB);
+        assert_eq!(g.total_bytes(32_768, CacheWidth::F32), 6 * GIB);
+        assert_eq!(human_bytes(g.bytes_per_token(CacheWidth::F32)), "192.00 KiB");
+        assert_eq!(human_bytes(g.total_bytes(32_768, CacheWidth::F32)), "6.00 GiB");
+        // And at 16k it is half.
+        assert_eq!(g.total_bytes(16_384, CacheWidth::F32), 3 * GIB);
+        // f16 halves it.
+        assert_eq!(g.total_bytes(32_768, CacheWidth::F16), 3 * GIB);
+    }
+
+    #[test]
+    fn the_35b_costs_40_kib_per_token_and_1_25_gib_at_32k() {
+        let g = KvGeometry::of(&ornith35b_cfg());
+        assert_eq!(g.full_layers, 10);
+        assert_eq!(g.linear_layers, 30);
+        assert_eq!(g.bytes_per_token(CacheWidth::F32), 40_960);
+        assert_eq!(g.bytes_per_token(CacheWidth::F32), 40 * KIB);
+        // The part that grows with the context: 40 KiB x 32768 = 1.25 GiB.
+        assert_eq!(g.kv_bytes(32_768, CacheWidth::F32), 1_280 * MIB);
+        assert_eq!(human_bytes(g.kv_bytes(32_768, CacheWidth::F32)), "1.25 GiB");
+        // The GatedDeltaNet state is a fixed cost: 30 layers x
+        // (32*128*128 state + 3 * (2*16*128 + 32*128) conv) x 4 B = 62.81 MiB.
+        assert_eq!(g.fixed_bytes(), 65_863_680);
+        assert_eq!(human_bytes(g.fixed_bytes()), "62.81 MiB");
+        // Which the tier already calls 63 MiB.
+        assert_eq!(g.total_bytes(32_768, CacheWidth::F32), 1_280 * MIB + 65_863_680);
+    }
+
+    #[test]
+    fn the_real_checkpoints_agree_with_the_synthetic_ones() {
+        // The synthetic configs above carry the published geometry. When the
+        // checkpoints are on this box, read the real config.json and check
+        // the same numbers come out of it.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let real30 = root.join("qwen30b/dense");
+        let real35 = root.join("ornith35b/dense");
+        if real30.join("config.json").exists() {
+            let cfg = ArchConfig::from_dir(&real30).expect("30B config");
+            let g = KvGeometry::of(&cfg);
+            assert_eq!(g.full_layers, 48);
+            assert_eq!(g.bytes_per_token(CacheWidth::F32), 192 * KIB);
+            assert_eq!(g.total_bytes(32_768, CacheWidth::F32), 6 * GIB);
+        } else {
+            eprintln!("SKIP 30B: no checkpoint at {}", real30.display());
+        }
+        if real35.join("config.json").exists() {
+            let cfg = ArchConfig::from_dir(&real35).expect("35B config");
+            let g = KvGeometry::of(&cfg);
+            assert_eq!(g.full_layers, 10);
+            assert_eq!(g.linear_layers, 30);
+            assert_eq!(g.bytes_per_token(CacheWidth::F32), 40 * KIB);
+            assert_eq!(g.kv_bytes(32_768, CacheWidth::F32), 1_280 * MIB);
+            assert_eq!(g.fixed_bytes(), 65_863_680);
+        } else {
+            eprintln!("SKIP 35B: no checkpoint at {}", real35.display());
+        }
+    }
+
+    #[test]
+    fn the_30b_at_32k_is_refused_in_f32_and_told_about_f16() {
+        // The case the design exists for: 10 GiB free, the 2.9 GiB dense half
+        // still to be allocated, 6.00 GiB of f32 KV.
+        let mem = Memory {
+            available_bytes: 10 * GIB,
+            pending_bytes: 2_900 * MIB,
+            safety_bytes: default_safety_bytes(10 * GIB),
+        };
+        let cfg = qwen30b_cfg();
+        let err = check(&cfg, 32_768, CacheWidth::F32, &mem).unwrap_err();
+        assert_eq!(err.needed_bytes, 6 * GIB);
+        assert_eq!(
+            err.available_bytes,
+            10 * GIB - 2_900 * MIB - (10 * GIB / 8)
+        );
+        assert_eq!(err.width_that_fits(), Some(CacheWidth::F16));
+        let msg = err.to_string();
+        assert!(msg.contains("6.00 GiB needed"), "{msg}");
+        assert!(msg.contains("192.00 KiB"), "{msg}");
+        assert!(msg.contains("48 full-attention layers"), "{msg}");
+        assert!(msg.contains("use a f16 KV cache"), "{msg}");
+        // The largest f32 context that does fit, and one more token does not.
+        let max = err.max_ctx();
+        assert!(max < 32_768);
+        assert!(KvGeometry::of(&cfg).total_bytes(max, CacheWidth::F32) <= err.available_bytes);
+        assert!(KvGeometry::of(&cfg).total_bytes(max + 1, CacheWidth::F32) > err.available_bytes);
+        // At f16 the whole 32k fits.
+        let plan = check(&cfg, 32_768, CacheWidth::F16, &mem).expect("f16 fits at 32k");
+        assert_eq!(plan.total_bytes, 3 * GIB);
+        assert!(plan.total_bytes <= mem.free_for_kv());
+    }
+
+    #[test]
+    fn the_35b_at_32k_fits_in_f32_on_the_same_box() {
+        let mem = Memory {
+            available_bytes: 10 * GIB,
+            pending_bytes: 2_400 * MIB,
+            safety_bytes: default_safety_bytes(10 * GIB),
+        };
+        let cfg = ornith35b_cfg();
+        let plan = check(&cfg, 32_768, CacheWidth::F32, &mem).expect("the 35B fits");
+        assert_eq!(plan.kv_bytes, 1_280 * MIB);
+        assert_eq!(plan.fixed_bytes, 65_863_680);
+    }
+}

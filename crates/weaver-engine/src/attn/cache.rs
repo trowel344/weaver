@@ -58,6 +58,10 @@ pub enum KvWidth {
 }
 
 impl KvWidth {
+    /// Every width, widest first: the order a caller should try them in,
+    /// because the widest one that fits is the most accurate one.
+    pub const WIDEST_FIRST: [KvWidth; 3] = [KvWidth::F32, KvWidth::F16, KvWidth::BF16];
+
     /// Bytes one element occupies.
     pub fn bytes(self) -> usize {
         match self {
