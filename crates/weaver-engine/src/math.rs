@@ -437,6 +437,157 @@ pub fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
+/// IEEE-754 binary16 → binary32.
+///
+/// Hand-rolled, because the crate has no dependencies and `f16` is not in
+/// std. Subnormals are the only interesting case: normalize the mantissa and
+/// adjust the exponent (a binary16 subnormal has value `mant * 2^-24`).
+///
+/// These are the bits `weaver_model::safetensors::f16_to_f32` produces, for
+/// every one of the 65536 inputs — the test in this file says so rather than
+/// leaving it to be believed.
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let x = h as u32;
+    let sign = (x & 0x8000) << 16;
+    let exp = (x >> 10) & 0x1f;
+    let mant = x & 0x3ff;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal: `mant * 2^-24`, normalized into an f32.
+        let k = 31 - mant.leading_zeros();
+        let e = 127 - 24 + k;
+        let f = (mant << (10 - k)) & 0x3ff;
+        return f32::from_bits(sign | (e << 23) | (f << 13));
+    }
+    if exp == 0x1f {
+        // Infinity or NaN. The mantissa moves up unchanged.
+        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+    }
+    // Normal: rebias the exponent (15 → 127), widen the mantissa (10 → 23).
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Widen a run of binary16 values into `dst`.
+///
+/// Straight-line code — a shift, an add and two masks — which the compiler
+/// can vectorize. The special values (subnormals, infinities, NaNs) are rare
+/// enough in a KV cache to be worth a second pass, and that pass only runs if
+/// one of them is actually there.
+pub fn f16_row_to_f32(src: &[u16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut special = 0u32;
+    for (d, h) in dst.iter_mut().zip(src) {
+        let x = *h as u32;
+        let exp = (x >> 10) & 0x1f;
+        // exp == 0 is zero or subnormal, exp == 31 is infinity or NaN.
+        special |= (exp.wrapping_sub(1) >= 30) as u32;
+        *d = f32::from_bits(((x & 0x8000) << 16) | ((exp + 112) << 23) | ((x & 0x3ff) << 13));
+    }
+    if special != 0 {
+        // One of the values was special: redo the row exactly.
+        for (d, h) in dst.iter_mut().zip(src) {
+            *d = f16_to_f32(*h);
+        }
+    }
+}
+
+/// Widen a run of bfloat16 values into `dst`.
+pub fn bf16_row_to_f32(src: &[u16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    for (d, h) in dst.iter_mut().zip(src) {
+        *d = bf16_to_f32(*h);
+    }
+}
+
+/// `v / 2^shift`, rounded to nearest with ties to even.
+#[inline]
+fn round_shift(v: u64, shift: u32) -> u64 {
+    if shift == 0 {
+        return v;
+    }
+    let q = v >> shift;
+    let rem = v & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rem > half || (rem == half && (q & 1) == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// IEEE-754 binary32 → binary16, rounded to nearest with ties to even.
+///
+/// The narrowing the KV cache does when it is not `f32`. Values too large
+/// for binary16 become infinity; values too small become zero or the
+/// smallest subnormal.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        // Infinity stays infinity; NaN stays NaN, and quiet.
+        return if mant == 0 { sign | 0x7c00 } else { sign | 0x7e00 };
+    }
+    // The unbiased f32 exponent, and the 24-bit significand.
+    let (e32, sig) = if exp == 0 {
+        // An f32 subnormal: far below binary16's range.
+        (-126, mant)
+    } else {
+        (exp - 127, mant | 0x0080_0000)
+    };
+    let e16 = e32 + 15;
+    if e16 >= 0x1f {
+        // Too large for binary16.
+        return sign | 0x7c00;
+    }
+    if e16 <= 0 {
+        // A binary16 subnormal: the quantum is 2^-24.
+        let shift = 14 - e16;
+        if shift >= 25 {
+            // Below half a quantum: zero.
+            return sign;
+        }
+        let m = round_shift(sig as u64, shift as u32);
+        if m >= 0x400 {
+            // Rounded up into the smallest normal.
+            return sign | 0x0400;
+        }
+        return sign | m as u16;
+    }
+    // Normal: a 24-bit significand down to 11 bits (one implicit, ten stored).
+    let m = round_shift(sig as u64, 13);
+    if m >= 0x800 {
+        // The significand carried into the exponent.
+        let e = e16 + 1;
+        if e >= 0x1f {
+            return sign | 0x7c00;
+        }
+        return sign | ((e as u16) << 10);
+    }
+    sign | ((e16 as u16) << 10) | ((m & 0x3ff) as u16)
+}
+
+/// IEEE-754 binary32 → bfloat16, rounded to nearest with ties to even.
+///
+/// The top sixteen bits of the f32, with the rounding IEEE asks for. NaN
+/// stays NaN.
+///
+/// The engine's own conversion, not `crate::gpu::to_bf16`: the CUDA backend
+/// rounds and the CPU-only stub truncates, and a KV cache must not depend on
+/// which backend the box was built with.
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return (b >> 16) as u16 | 0x0040;
+    }
+    let rounded = b.wrapping_add(0x7fff + ((b >> 16) & 1));
+    (rounded >> 16) as u16
+}
+
 impl W {
     /// Host storage for a freshly read matrix.
     pub fn load(v: Vec<f32>) -> W {
@@ -735,5 +886,114 @@ mod tests {
         let s: f32 = v.iter().sum();
         assert!((s - 1.0).abs() < 1e-5, "sum={s}");
         assert!(v[1] > v[0] && v[0] > v[2]);
+    }
+
+    // --- the narrow formats the KV cache is stored in ----------------------
+
+    /// The engine's `f16` widening has to agree with the one the checkpoint
+    /// reader uses, for every one of the 65536 binary16 values.
+    ///
+    /// Not a spot check: the two implementations are written differently — one
+    /// branchy, one straight-line — and a KV cache that widened a subnormal
+    /// the wrong way would be wrong in a way nobody would notice until a
+    /// perplexity came out strange.
+    #[test]
+    fn f16_widening_matches_the_checkpoint_reader() {
+        for h in 0u16..=0xffff {
+            let mine = f16_to_f32(h);
+            let theirs = weaver_model::safetensors::f16_to_f32(h);
+            assert_eq!(
+                mine.to_bits(),
+                theirs.to_bits(),
+                "f16 {h:#06x}: {mine} vs {theirs}"
+            );
+        }
+    }
+
+    /// The straight-line row conversion has to agree with the exact one, on
+    /// every value — including the subnormals, the infinities and the NaNs
+    /// that the fast path sends to the slow one.
+    #[test]
+    fn f16_rows_widen_the_same_way_as_single_values() {
+        let all: Vec<u16> = (0..=0xffffu16).collect();
+        let mut dst = vec![0.0f32; all.len()];
+        f16_row_to_f32(&all, &mut dst);
+        for (h, d) in all.iter().zip(&dst) {
+            assert_eq!(d.to_bits(), f16_to_f32(*h).to_bits(), "f16 {h:#06x}");
+        }
+    }
+
+    /// Narrowing to `f16` and widening back is the identity on every value
+    /// that is representable — which is every value but the NaNs, whose
+    /// payloads are not preserved by a narrowing that quiets them.
+    #[test]
+    fn f16_narrowing_round_trips() {
+        for h in 0u16..=0xffff {
+            let f = f16_to_f32(h);
+            if f.is_nan() {
+                continue;
+            }
+            assert_eq!(f32_to_f16(f), h, "f16 {h:#06x} -> {f}");
+        }
+    }
+
+    /// The known values, so a broken conversion says which way it broke.
+    #[test]
+    fn f16_narrowing_known_values() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(65536.0), 0x7c00, "too large becomes infinity");
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+        // The smallest subnormal, 2^-24, and the largest, 1023 * 2^-24.
+        assert_eq!(f32_to_f16(2f32.powi(-24)), 0x0001);
+        assert_eq!(f32_to_f16(1023.0 * 2f32.powi(-24)), 0x03ff);
+        // Half of the smallest subnormal rounds to zero.
+        assert_eq!(f32_to_f16(2f32.powi(-25)), 0x0000);
+        // And just above it rounds up.
+        assert_eq!(f32_to_f16(2f32.powi(-25) + 2f32.powi(-26)), 0x0001);
+    }
+
+    /// `bf16` narrowing keeps the top sixteen bits and rounds the rest to
+    /// nearest, ties to even.
+    #[test]
+    fn bf16_narrowing_rounds_to_nearest_even() {
+        // Exactly representable: the low sixteen bits are zero.
+        for bits in [0x3f80_0000u32, 0xbf80_0000, 0x0000_0001, 0x7f7f_0000] {
+            let x = f32::from_bits(bits);
+            let b = f32_to_bf16(x);
+            assert_eq!(bf16_to_f32(b).to_bits(), bits & 0xffff_0000, "{x}");
+        }
+        // The largest finite `f32` is above the midpoint between the largest
+        // finite `bf16` and infinity, so it rounds to infinity — which is what
+        // IEEE asks for, and what a `f16` cache does at the same place.
+        assert_eq!(f32_to_bf16(f32::from_bits(0x7f7f_ffff)), 0x7f80);
+        // A tie: 1 + 2^-8 is halfway between 1 and 1 + 2^-7, and 1 has the
+        // even mantissa, so it stays.
+        assert_eq!(f32_to_bf16(1.0 + 2f32.powi(-8)), 0x3f80);
+        assert_eq!(bf16_to_f32(0x3f80), 1.0);
+        // The same tie one step up, where the even one is the larger.
+        assert_eq!(f32_to_bf16(1.0 + 2f32.powi(-7) + 2f32.powi(-8)), 0x3f82);
+        // A hair above the tie rounds up.
+        assert_eq!(f32_to_bf16(1.0 + 2f32.powi(-7) + 2f32.powi(-8) + 2f32.powi(-20)), 0x3f82);
+        assert_eq!(f32_to_bf16(1.0 + 2f32.powi(-8) + 2f32.powi(-20)), 0x3f81);
+        // Infinity and NaN survive.
+        assert_eq!(f32_to_bf16(f32::INFINITY), 0x7f80);
+        assert_eq!(f32_to_bf16(f32::NEG_INFINITY), 0xff80);
+        assert!(bf16_to_f32(f32_to_bf16(f32::NAN)).is_nan());
+    }
+
+    /// The `bf16` row conversion is the single-value one, on every value.
+    #[test]
+    fn bf16_rows_widen_the_same_way_as_single_values() {
+        let all: Vec<u16> = (0..=0xffffu16).collect();
+        let mut dst = vec![0.0f32; all.len()];
+        bf16_row_to_f32(&all, &mut dst);
+        for (h, d) in all.iter().zip(&dst) {
+            assert_eq!(d.to_bits(), bf16_to_f32(*h).to_bits(), "bf16 {h:#06x}");
+        }
     }
 }
