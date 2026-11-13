@@ -459,6 +459,85 @@ pub fn width_that_fits(cfg: &ArchConfig, ctx: usize, mem: &Memory) -> Option<Cac
         .find(|w| geometry.total_bytes(ctx, *w) <= free)
 }
 
+/// The width to use for a cache of `ctx` tokens, chosen from the memory the
+/// box actually has.
+///
+/// The widest width that fits is chosen: `f32` is the most accurate, and
+/// there is no reason to give up accuracy for a context the box could not
+/// hold anyway. When nothing fits, the error says what would fit — the
+/// largest context at each width — because "it does not fit" is not an
+/// answer a user can act on.
+pub fn choose_width(cfg: &ArchConfig, ctx: usize) -> Result<CacheWidth, BudgetError> {
+    let mem = Memory::from_host().unwrap_or_else(|| Memory {
+        available_bytes: 0,
+        pending_bytes: 0,
+        safety_bytes: 0,
+    });
+    choose_width_with(cfg, ctx, &mem)
+}
+
+/// The width named by `WEAVER_KV_WIDTH`, if it is set and valid.
+///
+/// An override, because the automatic choice is right *on this box, today* and
+/// a user with a different one — or who wants to see what the wider cache
+/// would cost — needs to be able to ask for it. An invalid name is ignored
+/// rather than fatal: a typo in a flag should not stop a run.
+pub fn width_from_env() -> Option<CacheWidth> {
+    let v = std::env::var("WEAVER_KV_WIDTH").ok()?;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "f32" | "float32" | "wide" => Some(CacheWidth::F32),
+        "f16" | "float16" | "half" => Some(CacheWidth::F16),
+        "bf16" | "bfloat16" => Some(CacheWidth::BF16),
+        _ => None,
+    }
+}
+
+/// The width to use, against a memory reading the caller supplies.
+///
+/// `mem.pending_bytes` is what this process has already taken and the cache
+/// does not own — the dense half, mostly. `MemAvailable` is the kernel's
+/// estimate of what a *new* allocation can get, and it does not know that the
+/// weights are already resident, so the arbiter has to be told.
+pub fn choose_width_with(
+    cfg: &ArchConfig,
+    ctx: usize,
+    mem: &Memory,
+) -> Result<CacheWidth, BudgetError> {
+    let geometry = KvGeometry::of(cfg);
+    for width in CacheWidth::WIDEST_FIRST {
+        let needed = geometry.total_bytes(ctx, width);
+        if needed <= mem.free_for_kv() {
+            return Ok(width);
+        }
+    }
+    // Nothing fits. Report against the narrowest width, because that is the
+    // one with the best chance, and its `max_ctx` is the number that answers
+    // "how much context can I have?"
+    let width = *CacheWidth::WIDEST_FIRST.last().unwrap();
+    let needed = geometry.total_bytes(ctx, width);
+    let fits = CacheWidth::WIDEST_FIRST
+        .iter()
+        .map(|w| {
+            let max_ctx = geometry.max_ctx(mem.free_for_kv(), *w);
+            WidthFit {
+                width: *w,
+                bytes_per_token: geometry.bytes_per_token(*w),
+                max_ctx,
+                fits: max_ctx >= ctx,
+            }
+        })
+        .collect();
+    Err(BudgetError {
+        ctx,
+        width,
+        geometry,
+        memory: *mem,
+        needed_bytes: needed,
+        available_bytes: mem.free_for_kv(),
+        fits,
+    })
+}
+
 /// A size in bytes, in the unit a human reads.
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [(u64, &str); 4] = [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB"), (1, "B")];

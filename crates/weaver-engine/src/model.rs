@@ -49,6 +49,24 @@ fn stage_add(i: usize, t: std::time::Instant) {
     STAGE_NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// This process's resident size, in bytes.
+///
+/// The budget arbiter needs it: `/proc/meminfo`'s `MemAvailable` is the
+/// kernel's estimate of what a *new* allocation can get, and it does not know
+/// that the weights are already resident. Without this the arbiter would plan
+/// a 6 GiB cache on a box that has 6 GiB free and the dense half already
+/// taken -- and then be OOM-killed, which is the outcome this whole feature
+/// exists to prevent.
+fn resident_bytes() -> u64 {
+    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let Some(pages) = statm.split_whitespace().nth(1) else {
+        return 0;
+    };
+    pages.parse::<u64>().unwrap_or(0) * 4096
+}
+
 pub struct Layer {
     pub input_norm: Vec<f32>,
     pub post_norm: Vec<f32>,
@@ -102,7 +120,22 @@ impl Model {
         Self::load_with(dir, false)
     }
 
+    /// The context length the cache is being sized for.
+    ///
+    /// The KV cache is the only thing in the engine that grows with context,
+    /// so the width it is stored at has to be chosen against a *number of
+    /// tokens* rather than against a guess. `WEAVER_CTX` is that number;
+    /// without it the engine assumes a context it can afford, which is the
+    /// conservative choice.
+    fn ctx_hint() -> usize {
+        std::env::var("WEAVER_CTX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(4096)
+    }
     fn load_with(dir: impl AsRef<Path>, load_experts: bool) -> io::Result<Loaded> {
+        let ctx_hint = Self::ctx_hint();
         let dir = dir.as_ref();
         let mut cfg = ArchConfig::from_dir(dir)?;
         cfg.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -224,9 +257,62 @@ impl Model {
             + experts.as_ref().map_or(0, |e| (e.n_layers() * e.n_experts() * 3 * cfg.moe_intermediate * cfg.hidden) as u64);
         let unused = sh.unused();
 
+        // The KV cache's width, chosen before a single token is cached.
+        //
+        // The cache is the only thing in the engine that grows with context,
+        // and at 32k on the 30B it is 6 GiB of f32 -- more than this box has
+        // free once the dense half is resident. The OOM killer takes the
+        // *process*, so a run that cannot fit dies mid-prefill rather than
+        // failing cleanly.
+        //
+        // So the width is decided here, from the model's geometry and the
+        // memory actually available, and the widest one that fits is the one
+        // used: f32 is the most accurate, and there is no reason to give up
+        // accuracy for a context the box cannot hold anyway.
+        //
+        // `pending_bytes` is this process's own resident size: `MemAvailable`
+        // is the kernel's estimate of what a *new* allocation can get, and it
+        // does not know that the weights are already resident.
+        let resident = resident_bytes();
+        let mem = crate::budget::Memory::from_host()
+            .map(|m| crate::budget::Memory {
+                pending_bytes: resident,
+                ..m
+            })
+            .unwrap_or(crate::budget::Memory {
+                available_bytes: 0,
+                pending_bytes: resident,
+                safety_bytes: 0,
+            });
+        let width = match crate::budget::width_from_env() {
+            Some(w) => {
+                eprintln!(
+                    "kv: {} context, {} wide (WEAVER_KV_WIDTH)",
+                    ctx_hint,
+                    w.name()
+                );
+                w
+            }
+            None => match crate::budget::choose_width_with(&cfg, ctx_hint, &mem) {
+                Ok(w) => {
+                    eprintln!(
+                        "kv: {} context, {} wide ({}, {} resident)",
+                        ctx_hint,
+                        w.name(),
+                        crate::budget::human_bytes(
+                            crate::budget::KvGeometry::of(&cfg).kv_bytes(ctx_hint, w)
+                        ),
+                        crate::budget::human_bytes(resident),
+                    );
+                    w
+                }
+                Err(e) => return Err(io::Error::new(io::ErrorKind::Other, e.to_string())),
+            },
+        };
+
         Ok(Loaded {
             model: Model {
-                cache: KvCache::new(cfg.n_layers, 0),
+                cache: KvCache::new_with_width(cfg.n_layers, 0, width),
                 cfg,
                 prefix: prefix.clone(),
                 embed,
