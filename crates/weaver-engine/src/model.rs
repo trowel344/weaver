@@ -270,20 +270,16 @@ impl Model {
         // used: f32 is the most accurate, and there is no reason to give up
         // accuracy for a context the box cannot hold anyway.
         //
-        // `pending_bytes` is this process's own resident size: `MemAvailable`
-        // is the kernel's estimate of what a *new* allocation can get, and it
-        // does not know that the weights are already resident.
+        // `MemAvailable` is already net of this process's resident pages, so
+        // the weights that were just loaded are not in it and must not be
+        // subtracted from it. What is not yet allocated is the expert
+        // cache's staging, and that is small.
         let resident = resident_bytes();
-        let mem = crate::budget::Memory::from_host()
-            .map(|m| crate::budget::Memory {
-                pending_bytes: resident,
-                ..m
-            })
-            .unwrap_or(crate::budget::Memory {
-                available_bytes: 0,
-                pending_bytes: resident,
-                safety_bytes: 0,
-            });
+        let mem = crate::budget::Memory::from_host().unwrap_or(crate::budget::Memory {
+            available_bytes: 0,
+            pending_bytes: 0,
+            safety_bytes: 0,
+        });
         let width = match crate::budget::width_from_env() {
             Some(w) => {
                 eprintln!(
@@ -296,13 +292,14 @@ impl Model {
             None => match crate::budget::choose_width_with(&cfg, ctx_hint, &mem) {
                 Ok(w) => {
                     eprintln!(
-                        "kv: {} context, {} wide ({}, {} resident)",
+                        "kv: {} context, {} wide ({}, {} resident, {} free)",
                         ctx_hint,
                         w.name(),
                         crate::budget::human_bytes(
                             crate::budget::KvGeometry::of(&cfg).kv_bytes(ctx_hint, w)
                         ),
                         crate::budget::human_bytes(resident),
+                        crate::budget::human_bytes(mem.available_bytes),
                     );
                     w
                 }

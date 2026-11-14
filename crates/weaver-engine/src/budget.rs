@@ -183,10 +183,20 @@ pub const MIN_SAFETY_BYTES: u64 = 512 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
     /// Bytes the kernel says it can hand out now: `/proc/meminfo`'s
-    /// `MemAvailable`. Already net of this process's resident pages.
+    /// `MemAvailable`. **Already net of this process's resident pages** --
+    /// the kernel subtracts what is in use, so the weights this process has
+    /// already loaded are not in here and must not be subtracted again.
     pub available_bytes: u64,
-    /// Bytes this process will still need at peak and has *not* allocated
-    /// yet — the dense half, mostly. These are not in `available_bytes`.
+    /// Bytes this process has *promised* to allocate at peak and has not
+    /// allocated yet, so they are not in `available_bytes` either. The expert
+    /// cache is the usual one: it is sized from VRAM, but its staging buffers
+    /// are host pages.
+    ///
+    /// **Not** this process's resident size. That is already subtracted from
+    /// `MemAvailable`, and subtracting it again is how the arbiter once
+    /// refused a 32k context on a 35B with 5.65 GiB free, reporting "276 MiB
+    /// available" for a cache that needed 702 MiB on a box with 5.65 GiB
+    /// genuinely free.
     pub pending_bytes: u64,
     /// Headroom left for the allocator's fragmentation and the rest of the box.
     pub safety_bytes: u64,
