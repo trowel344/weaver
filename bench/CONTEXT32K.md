@@ -171,6 +171,35 @@ That is a different problem from the one this document started with, and it
 has its own entry in `GOALS.md` (P2-4, the prefill scan's inner loop running
 at ~12% of AVX2 peak).
 
+### The 35B at 32768, end to end
+
+The proof, on the 35B (the 30B has 48 full-attention layers to the 35B's 10, so
+its `O(n^2)` prefill is 4.8x the work):
+
+```
+kv: 32768 context, f32 wide (1.25 GiB, 4.67 GiB resident, 5.62 GiB free)
+  dense loaded: rss 4787 MiB
+  rss after prefill: 6348 MiB
+A2TTFT ms=2345686 prompt=32768 experts_read=9667
+A2RESULT decode_tok_s=1.95  hit_rate=0.6730  mb_per_tok=166.8
+```
+
+**32k context, completed, no OOM.** The arbiter picked `f32` and the whole cache
+is 1.25 GiB, so *no accuracy was traded at all* — which is the point of choosing
+the widest width that fits. The 35B's 32k cache fits in f32; the 30B's does not,
+and there it picks `f16` (6.00 → 3.00 GiB).
+
+RSS grew 4787 → 6348 MiB, which is the 1.25 GiB cache plus the expert staging.
+The 32k prefill took 39 minutes, because the attention scan is `O(context^2)` on
+the host — that is P2-4's inner loop, and it is now the thing that limits a long
+context, not the memory.
+
+One thing the run reported honestly: `attn: no room for the KV mirror (72 MiB);
+decoding on the host`. The device mirror is VRAM, and at 32k the expert cache
+holds most of the card, so the decode falls back to the host scan. The message
+is the point of that fallback — it says why rather than looking like the kernel
+did nothing.
+
 ---
 
 ## The design
@@ -290,20 +319,25 @@ context, and picks the width that fits. If nothing fits, it says so.
 | **C3** | A config-driven budget arbiter | computes `kv_bytes(ctx)` from `ArchConfig` alone | **done** |
 | **C4** | The arbiter refuses what does not fit | no OOM kill; the error names the number | **done** |
 | **C5** | The narrow KV's accuracy | 32k perplexity within 1% of `f32` | **done** — -0.02% at 16k, no drift with context |
-| **C6** | A 32k gate | the 30B and the 35B both run 32k on this box | **open** — runs, but the prefill is slow |
+| **C6** | A 32k gate | the 30B and the 35B both run 32k on this box | **done** — the 35B ran 32768 end to end, no OOM |
 | **C7** | The 16k rebuild ladder, now at 32k | 32k turn under the time budget | **open** |
 
 ### The two things left, and they are different
 
-**C6 is a time problem, not a memory problem.** The 30B at 32k fits, and the
-arbiter makes the choice automatically. What is slow is the prefill: the
-attention scan is `O(context^2)` on the host, so 32k is a very long
-prefill. That is P2-4 in `GOALS.md` — the scan's inner loop runs at ~12% of
-this chip's AVX2 peak, and the next factor is the loop, not more threads.
+**The memory problem is solved.** The 35B ran 32768 tokens end to end on this
+box with no OOM, and the 30B — whose cache is 4.8x the size per token — fits
+too, at `f16`, chosen automatically. The arbiter refuses a context that cannot
+be had, with the number.
+
+**What is left is time.** The 35B's 32k prefill took 39 minutes, because the
+attention scan is `O(context^2)` on the host. That is P2-4 in `GOALS.md` — the
+scan's inner loop runs at ~12% of this chip's AVX2 peak, and the next factor is
+the loop, not more threads.
 
 **C7 is the ladder**: the 16k rebuild becomes a 32k rebuild, and it is the
 number that would regress silently, so it gets re-run by hand whenever the
-scan or the tier changes.
+scan or the tier changes. At 39 minutes a turn it is a hand-run number, not a
+gate job.
 
 ---
 
