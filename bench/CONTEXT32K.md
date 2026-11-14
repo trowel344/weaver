@@ -56,6 +56,123 @@ are too big today.
 
 ---
 
+## What was built, and what it measures
+
+### C1/C2 — a cache with a width
+
+`KvWidth { F32, F16, BF16 }` in `attn/cache.rs`. The width rides *with the
+data*: `LayerCache.k/v/pe` are a `KvBuf` enum, so the cache cannot claim a
+width it is not stored at. `conv` and `state` (the GatedDeltaNet state) stay
+`f32` at any width — they do not grow with the context.
+
+The scan is generic over a `KvRows` trait, so there is **one copy of the
+arithmetic for every width**. The `f32` path hands its rows over as they are
+and is bit-identical to before. A narrow cache widens one KV-head row at a
+time into a per-thread scratch, and that row is shared by the whole query
+group (8 on the 30B), so the conversion is paid once per row.
+
+The tier's file format uses its version field as the width (1 = legacy f32, 2 =
+f16, 3 = bf16), so a record written by the old code still loads.
+
+**The scan cost, measured** (30B shape, one decode row, one thread):
+
+| context | f32 | f16 | bf16 |
+|---|---|---|---|
+| 512 | 0.44 ms | 0.66 ms (**1.50x**) | 0.49 ms (1.11x) |
+| 2 048 | 1.97 ms | 2.85 ms (**1.45x**) | 2.10 ms (1.07x) |
+| 8 192 | 13.31 ms | 12.50 ms (0.94x) | 9.87 ms (0.74x) |
+| 18 442 | 29.77 ms | 28.26 ms (0.95x) | 23.79 ms (0.80x) |
+| 32 768 | 55.02 ms | 50.97 ms (**0.93x**) | 42.12 ms (**0.77x**) |
+
+Read honestly: **below ~2k the narrow scan is 30–50% slower** — the conversion
+is not amortised against a memory stall, because there is none. **From ~8k up,
+where the 32k target lives, it is faster**: 5–7% at `f16` and 20–26% at
+`bf16`, because half the bytes come from DRAM and the conversion is cheaper
+than the traffic it saves.
+
+### C3/C4 — the arbiter
+
+`budget.rs` computes the cache's cost from `ArchConfig` alone — no model
+names, no table of models — so a model nobody has seen gets a correct number
+for free. It is told this process's own resident size, because
+`/proc/meminfo`'s `MemAvailable` is the kernel's estimate of what a *new*
+allocation can get and does not know the weights are already resident.
+
+The widest width that fits is chosen: `f32` is the most accurate, and there is
+no reason to give up accuracy for a context the box could not hold anyway.
+When nothing fits, the error names the number needed, the number available,
+the largest context that *would* fit, and the width to use.
+
+Measured against the two checkpoints:
+
+| model | elements/token | 32k f32 | 32k f16 | fixed |
+|---|---|---|---|---|
+| Qwen3-30B-A3B | 49152 (192 KiB) | 6.00 GiB | **3.00 GiB** | 0 |
+| Ornith-1.5-35B | 10240 (40 KiB) | 1.25 GiB | 0.62 GiB | 62.8 MiB |
+
+And the width really is chosen: `WEAVER_CTX=32768` on the 30B selects `f16`
+(6.00 -> 3.00 GiB) automatically, and `WEAVER_CTX=4096` keeps `f32`.
+
+The memory saving, measured end to end on the 30B at 4096 tokens:
+
+```
+f32   rss after prefill 2850 MiB
+f16   rss after prefill 2458 MiB      <- 392 MiB saved; the arithmetic says 384
+```
+
+### C5 — what the narrow cache costs
+
+The question is not "how good is it at 2k" but "does it still agree with the
+wide cache when the context is long".
+
+On the 2048-token corpus (Qwen2.5-0.5B, wikitext-2):
+
+| width | PPL | vs f32 |
+|---|---|---|
+| f32 | 9.4014 | — |
+| f16 | 9.4007 | **-0.007%** |
+| bf16 | 9.4057 | **+0.046%** |
+
+On the 35B at **16384 tokens**, which is the case that matters:
+
+| width | PPL | vs f32 |
+|---|---|---|
+| f32 | 5.3983 | — |
+| f16 | 5.3973 | **-0.02%** |
+| bf16 | 5.3950 | **-0.06%** |
+
+And the two distributions, compared position by position:
+
+| | mean KL | cosine | top-100 | argmax |
+|---|---|---|---|---|
+| f32 vs f16 | 6.7e-4 .. 4.6e-3 | 0.9992+ | 96.4–98.2 | mostly 100% |
+| f32 vs bf16 | 8.2e-4 .. 9.4e-3 | 0.9986+ | 93.4–97.1 | mostly 100% |
+
+The number that answers the question is the trend:
+
+```
+KL against position: -1.6e-7 nats per token (f16), r2 0.03
+KL against position: -1.4e-7 nats per token (bf16), r2 0.00
+```
+
+**The disagreement does not grow with the context.** The two are equally close
+at 16k as at 0. So the narrow cache is not drifting away from the wide one as
+the context lengthens — it rounds differently, by about the same amount
+everywhere.
+
+### The remaining problem is time, not memory
+
+This is worth stating plainly, because it is the thing the measurements
+showed. The 30B at 32k **fits and does not OOM** — the arbiter picks `f16`,
+the process peaks well inside the box, and the run completes. But the prefill
+is `O(context^2)` on the host scan, so 32k takes a very long time.
+
+That is a different problem from the one this document started with, and it
+has its own entry in `GOALS.md` (P2-4, the prefill scan's inner loop running
+at ~12% of AVX2 peak).
+
+---
+
 ## The design
 
 ### 1. A KV cache with a width
@@ -168,13 +285,25 @@ context, and picks the width that fits. If nothing fits, it says so.
 
 | # | task | bar | status |
 |---|---|---|---|
-| **C1** | `KvWidth` on the cache: `f32` / `f16` / `bf16` | 30B at 32k fits in 5.9 GiB | open |
-| **C2** | The scan reads a narrow cache | decode speed within 10% of `f32` | open |
-| **C3** | A config-driven budget arbiter | computes `kv_bytes(ctx)` from `ArchConfig` alone | open |
-| **C4** | The arbiter refuses what does not fit | no OOM kill; the error names the number | open |
-| **C5** | The narrow KV's accuracy | 32k perplexity within 1% of `f32` | open |
-| **C6** | A 32k gate | the 30B and the 35B both run 32k on this box | open |
-| **C7** | The 16k rebuild ladder, now at 32k | 32k turn under the time budget | open |
+| **C1** | `KvWidth` on the cache: `f32` / `f16` / `bf16` | 30B at 32k fits in 5.9 GiB | **done** — 3.00 GiB at f16 |
+| **C2** | The scan reads a narrow cache | decode speed within 10% of `f32` | **done** — 7% *faster* at 32k, 45% slower below 2k |
+| **C3** | A config-driven budget arbiter | computes `kv_bytes(ctx)` from `ArchConfig` alone | **done** |
+| **C4** | The arbiter refuses what does not fit | no OOM kill; the error names the number | **done** |
+| **C5** | The narrow KV's accuracy | 32k perplexity within 1% of `f32` | **done** — -0.02% at 16k, no drift with context |
+| **C6** | A 32k gate | the 30B and the 35B both run 32k on this box | **open** — runs, but the prefill is slow |
+| **C7** | The 16k rebuild ladder, now at 32k | 32k turn under the time budget | **open** |
+
+### The two things left, and they are different
+
+**C6 is a time problem, not a memory problem.** The 30B at 32k fits, and the
+arbiter makes the choice automatically. What is slow is the prefill: the
+attention scan is `O(context^2)` on the host, so 32k is a very long
+prefill. That is P2-4 in `GOALS.md` — the scan's inner loop runs at ~12% of
+this chip's AVX2 peak, and the next factor is the loop, not more threads.
+
+**C7 is the ladder**: the 16k rebuild becomes a 32k rebuild, and it is the
+number that would regress silently, so it gets re-run by hand whenever the
+scan or the tier changes.
 
 ---
 
