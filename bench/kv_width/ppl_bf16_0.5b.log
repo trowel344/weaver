@@ -1,0 +1,15 @@
+tokenizer: target/hf/Qwen2.5-0.5B  [model dir]
+corpus: target/hf/Qwen2.5-0.5B/ppl_corpus.txt (1293436 bytes), engine tokenizer -> 298938 tokens
+tokenizer check vs target/hf/Qwen2.5-0.5B/ppl_tokens.bin: 2048/2048 ids equal
+scoring the first 2048 of 298938 tokens
+kv: 4096 context, bf16 wide (WEAVER_KV_WIDTH)
+model: target/hf/Qwen2.5-0.5B  (494032768 params)
+  decode 256/2047 (13.8 tok/s)
+  decode 512/2047 (13.7 tok/s)
+  decode 768/2047 (13.6 tok/s)
+  decode 1024/2047 (13.4 tok/s)
+  decode 1280/2047 (13.2 tok/s)
+  decode 1536/2047 (13.1 tok/s)
+  decode 1792/2047 (12.9 tok/s)
+decode: 2047 tokens scored in 160.0 s (12.79 tok/s)
+decode: ppl 9.4057  (mean nll 2.241313 over 2047 tokens, 160.0 s)
