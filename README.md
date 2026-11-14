@@ -38,11 +38,11 @@ and the whole CUDA FFI are hand-written.
 
 | gate | result |
 |---|---|
-| A1 — beat torch bf16 on models that fit | **PASS** — 2.35× / 1.28× |
+| A1 — beat torch bf16 on models that fit | **PASS** — 2.39× / 1.29× |
 | B — agree with HF on 8 families | **PASS** — 169 tests, ~3e-7 on fixtures |
 | C — quality within the perplexity bar | **FAIL** — +13.8% against a +8% bar (was +33%) |
-| D — context: 32k without OOM | **PASS** — the cache narrows itself to fit |
-| A2 — 30B MoE from disk | **PASS** — 24.7 tok/s at 98.8% disk-free |
+| D — context: 32k without OOM | **PASS** — 0.007% cost for a narrow cache |
+| A2 — 30B MoE from disk | **PASS** — 24.5 tok/s at 98.8% disk-free |
 | V3-A — 35B hybrid | **PASS** — 15.1 tok/s at 94.1% disk-free |
 
 Gate C failing is deliberate and loud. The bar is set by GPTQ-class 4-bit (+5.3%); the
@@ -65,7 +65,11 @@ That costs almost nothing: **-0.02% perplexity at 16384 tokens**, and the
 disagreement with the wide cache does not grow with the context (KL slope -1.6e-7
 nats/token, r² 0.03). Below ~2k the narrow cache is *slower* — the conversion is not
 amortised against a memory stall, because there is none at that length.
-`bench/CONTEXT32K.md` has the whole story.
+
+The 35B ran **32768 tokens end to end** on this box with no OOM, keeping `f32` — its
+whole cache is 1.25 GiB, so nothing was traded. What limits a long context now is
+prefill *time*: the 32k prefill took 39 minutes, because the attention scan is
+O(context²) on the host. `bench/CONTEXT32K.md` has the whole story.
 
 ---
 

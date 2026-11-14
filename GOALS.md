@@ -244,7 +244,7 @@ if this lands.
 | **P2-2** | Score the int4 **expert** path against the same corpus | ≤ +8% PPL, on a MoE fixture | not measured | open — needs a small MoE fixture |
 | **P2-3** | 2-bit cold expert tier | MB/token 91 → ≤55, wait ≤30 ms, PPL within Gate C | 91 MB/token | open — format work with a quality question attached |
 | **P2-4** | Prefill scan inner loop | 16k turn 63 s → ≤45 s | 63 s | open — the scan runs at ~12% of AVX2 peak |
-| **P2-4b** | **32k context** on this box, without OOM | 30B and 35B both run 32k | **runs** | **done** — `bench/CONTEXT32K.md`; the remaining problem is prefill *time*, not memory |
+| **P2-4b** | **32k context** on this box, without OOM | 30B and 35B both run 32k | **runs** | **done** — the 35B ran 32768 end to end, no OOM; the remaining problem is prefill *time*, not memory |
 | **P2-5** | Expert GEMV (V2-A) | ≤15 ms/token | 17.64 ms | partial — three theories killed by measurement |
 | **P2-6** | `rope_scaling`: `linear`, `dynamic`, `longrope` | parity vs HF on a fixture | `yarn` only | open — correctness, not speed |
 | **P2-7** | MLA caches the compressed latent (absorption) | KV bytes ↓, logits unchanged | expanded | open — equivalent math, more cache bytes |
@@ -289,10 +289,12 @@ That last row is the one that matters: the disagreement between the narrow and t
 wide cache does **not** grow with the context. The narrow cache rounds differently,
 by about the same amount everywhere, and that is inside the +8% bar by a wide margin.
 
-**What is left is time, not memory.** The 30B at 32k fits and does not OOM; the
-prefill is `O(context^2)` on the host scan, so 32k is a long prefill. That is P2-4's
-inner loop (12% of AVX2 peak), and it is a different problem from the one this
-started with. `bench/CONTEXT32K.md` has the whole story, including the scan's cost
+**What is left is time, not memory.** The 35B ran **32768 tokens end to end** on this
+box with no OOM -- the arbiter picked `f32` and its whole cache is 1.25 GiB, so no
+accuracy was traded at all. The 30B, whose cache is 4.8x the size per token, fits too at
+`f16` (6.00 -> 3.00 GiB). But the 32k prefill took **39 minutes**, because the attention
+scan is `O(context^2)` on the host. That is P2-4's inner loop (12% of AVX2 peak), and it is
+a different problem from the one this started with. `bench/CONTEXT32K.md` has the whole story, including the scan's cost
 below 2k, where a narrow cache is 30–50% *slower* because the conversion is not
 amortised against a memory stall — there is none at that length.
 
