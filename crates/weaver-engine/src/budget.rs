@@ -358,7 +358,17 @@ impl fmt::Display for BudgetError {
             fixes.push(format!("use a {} KV cache", w.name()));
         }
         let max = self.max_ctx();
-        if max < self.ctx {
+        // "reduce the context to 0 tokens" is not advice. When the largest
+        // context that fits is zero, the problem is not the context: the box
+        // has no room for the cache at all, and the fix is memory, not
+        // tokens.
+        if max == 0 {
+            fixes.push(
+                "the box has no room for the cache at any width -- free memory, \
+                 or a smaller dense half"
+                    .to_string(),
+            );
+        } else if max < self.ctx {
             fixes.push(format!("reduce the context to {} tokens", max));
         }
         if fixes.is_empty() {
