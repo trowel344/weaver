@@ -244,6 +244,7 @@ if this lands.
 | **P2-2** | Score the int4 **expert** path against the same corpus | ≤ +8% PPL, on a MoE fixture | not measured | open — needs a small MoE fixture |
 | **P2-3** | 2-bit cold expert tier | MB/token 91 → ≤55, wait ≤30 ms, PPL within Gate C | 91 MB/token | open — format work with a quality question attached |
 | **P2-4** | Prefill scan inner loop | 16k turn 63 s → ≤45 s | 63 s | open — the scan runs at ~12% of AVX2 peak |
+| **P2-4b** | **32k context** on this box, without OOM | 30B and 35B both run 32k | **runs** | **done** — `bench/CONTEXT32K.md`; the remaining problem is prefill *time*, not memory |
 | **P2-5** | Expert GEMV (V2-A) | ≤15 ms/token | 17.64 ms | partial — three theories killed by measurement |
 | **P2-6** | `rope_scaling`: `linear`, `dynamic`, `longrope` | parity vs HF on a fixture | `yarn` only | open — correctness, not speed |
 | **P2-7** | MLA caches the compressed latent (absorption) | KV bytes ↓, logits unchanged | expanded | open — equivalent math, more cache bytes |
@@ -266,11 +267,34 @@ rounding the author chose is recoverable from the dequantized values, and
 93.5% to 98.8% disk-free, because the dense half stopped costing a third of a
 token's bytes.
 
-**P2-3 is the biggest *speed* lever** and it carries a quality question, which is why
-Gate C exists now rather than after it. `DESIGN.md` §10.3 ranks bit-width above every
-I/O trick ("halving cold-expert precision is a 2× on the slowest tier"), but halving
-the bits halves the headroom too, so it cannot be attempted without a bar to measure
-against.
+**P2-4b is done, and it was a memory problem rather than a compute one.** The KV
+cache is the only thing in the engine that grows with context, and at 32k on the 30B it
+was 6.00 GiB of f32 on a box with ~10 GiB free and a 2.9 GiB dense half resident — so
+the process was OOM-killed mid-prefill, and the OOM killer takes the *process*, not the
+allocation.
+
+Now the cache has a width (`KvWidth`: f32 / f16 / bf16) and `budget.rs` picks it from
+the model's geometry and the memory actually available, so the widest width that fits
+is the one used. On the 30B at 32k that is `f16` automatically: 6.00 → 3.00 GiB.
+
+The quality of that trade, measured rather than assumed:
+
+| | 2048 tokens | 16384 tokens |
+|---|---|---|
+| f16 vs f32 perplexity | -0.007% | **-0.02%** |
+| bf16 vs f32 perplexity | +0.046% | **-0.06%** |
+| KL against position | — | -1.6e-7 nats/token, **r2 0.03** |
+
+That last row is the one that matters: the disagreement between the narrow and the
+wide cache does **not** grow with the context. The narrow cache rounds differently,
+by about the same amount everywhere, and that is inside the +8% bar by a wide margin.
+
+**What is left is time, not memory.** The 30B at 32k fits and does not OOM; the
+prefill is `O(context^2)` on the host scan, so 32k is a long prefill. That is P2-4's
+inner loop (12% of AVX2 peak), and it is a different problem from the one this
+started with. `bench/CONTEXT32K.md` has the whole story, including the scan's cost
+below 2k, where a narrow cache is 30–50% *slower* because the conversion is not
+amortised against a memory stall — there is none at that length.
 
 **P2-9 is a bug, not a feature.** Found by running the 16k measurement: `take` deleted
 the record's only on-disk copy, the write-back was not atomic, and a header-only

@@ -245,6 +245,59 @@ else
   echo "  NOT RUN: no quality fixture at $Q_FIXTURE"
 fi
 
+# Gate D -- context. The KV cache is the only thing in the engine that grows
+# with the context, and at 32k on the 30B it was 6.00 GiB of f32 on a box with
+# ~10 GiB free: the process was OOM-killed mid-prefill, and the OOM killer
+# takes the process rather than the allocation.
+#
+# So the engine now sizes the cache against the memory it actually has and
+# narrows it if it has to. This gate checks that the arithmetic is right and
+# that the narrow cache is still good enough:
+#
+#   * the cache's cost for a given context must be computed from the model's
+#     geometry alone -- no model names, so a model nobody has seen gets a
+#     correct number for free;
+#   * a narrow cache must not cost more than 1% of perplexity against the
+#     wide one.
+#
+# The geometry check is arithmetic and always runs. The quality check needs
+# the engine's own scorer and the 0.5B fixture, so it is a second leg; a
+# missing fixture prints NOT RUN and never counts as a pass.
+echo "=== Gate D: context (the KV cache's cost and the narrow cache's quality) ==="
+CTX=${WEAVER_CTX_GATE:-32768}
+CTX_MAX_PCT=${WEAVER_CTX_MAX_PCT:-1.0}
+if cargo test --release --offline -p weaver-engine --lib budget::tests \
+     >"$log" 2>&1; then
+  echo "  budget arithmetic: PASS (geometry-driven, no model names)"
+else
+  echo "  GATE D: FAIL (the budget arithmetic tests failed)"
+  tail -5 "$log" | sed 's/^/  /'
+  fail=1
+fi
+# The narrow cache's cost, on the fixture. f32 is the reference and f16 is
+# what the engine would pick at 32k.
+if [ -d "$Q_FIXTURE" ] && [ -x ./target/release/bench_ppl ]; then
+  for w in f32 f16; do
+    if WEAVER_KV_WIDTH=$w ./target/release/bench_ppl "$Q_FIXTURE" >"$log" 2>&1; then
+      p=$(sed -n 's/^decode: ppl \([0-9.]*\).*/\1/p' "$log")
+      printf '  %-18s %8s\n' "ppl kv=$w" "${p:-?}"
+      eval "kv_$w=\${p:-}"
+    else
+      echo "  bench_ppl failed at kv=$w:"; tail -3 "$log" | sed 's/^/  /'; fail=1
+    fi
+  done
+  if [ -n "${kv_f32:-}" ] && [ -n "${kv_f16:-}" ]; then
+    pct=$(awk -v a="$kv_f16" -v b="$kv_f32" 'BEGIN{d=(a-b)/b*100; if(d<0)d=-d; print d}')
+    printf '  %-18s %7s%%  (target <= %s%%)\n' "f16 vs f32" "$pct" "$CTX_MAX_PCT"
+    awk -v p="$pct" -v m="$CTX_MAX_PCT" 'BEGIN{exit !(p<=m)}' || {
+      echo "  GATE D: FAIL (a narrow KV cache costs ${pct}% perplexity, over ${CTX_MAX_PCT}%)"
+      fail=1
+    }
+  fi
+else
+  echo "  narrow-cache quality: NOT RUN (no fixture or no bench_ppl)"
+fi
+
 # The other half of V3-A: fused decode attention at 18k. Synthetic KV, so it runs
 # without the 35B — and it is where a regression would hide, because the host scan
 # it replaced was 5x slower and still works. The probe asserts parity against the
