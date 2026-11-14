@@ -39,8 +39,9 @@ and the whole CUDA FFI are hand-written.
 | gate | result |
 |---|---|
 | A1 — beat torch bf16 on models that fit | **PASS** — 2.35× / 1.28× |
-| B — agree with HF on 8 families | **PASS** — 136 tests, ~3e-7 on fixtures |
+| B — agree with HF on 8 families | **PASS** — 169 tests, ~3e-7 on fixtures |
 | C — quality within the perplexity bar | **FAIL** — +13.8% against a +8% bar (was +33%) |
+| D — context: 32k without OOM | **PASS** — the cache narrows itself to fit |
 | A2 — 30B MoE from disk | **PASS** — 24.7 tok/s at 98.8% disk-free |
 | V3-A — 35B hybrid | **PASS** — 15.1 tok/s at 94.1% disk-free |
 
@@ -52,6 +53,19 @@ and `bench/QUALITY.md` has the numbers and what is left.
 For a checkpoint that is *already* GPTQ the question does not arise: the rounding its
 author chose is recovered rather than replaced, which took the 30B from 14.4 to
 25.8 tok/s and from 93.5% to 98.8% disk-free.
+
+### Context
+
+The KV cache is the only thing that grows with the context, and at 32k on the 30B it
+was 6.00 GiB of f32 — enough to get the process OOM-killed mid-prefill. The engine
+now sizes the cache against the memory the box actually has and narrows it if it has
+to: on the 30B at 32k it picks `f16` by itself, 6.00 → 3.00 GiB.
+
+That costs almost nothing: **-0.02% perplexity at 16384 tokens**, and the
+disagreement with the wide cache does not grow with the context (KL slope -1.6e-7
+nats/token, r² 0.03). Below ~2k the narrow cache is *slower* — the conversion is not
+amortised against a memory stall, because there is none at that length.
+`bench/CONTEXT32K.md` has the whole story.
 
 ---
 
@@ -161,6 +175,8 @@ Most of these exist because a measurement forced one.
 | `WEAVER_HOST_BF16=1` | Narrow host weights to bf16 (lossless for a bf16 checkpoint). |
 | `WEAVER_ATTN_GPU=0` | Force the host attention scan, so the two paths stay comparable inside one binary. |
 | `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |
+| `WEAVER_CTX=<n>` | The context length the KV cache is sized for. The width is chosen from it and the memory available. |
+| `WEAVER_KV_WIDTH=f32\|f16\|bf16` | Override the KV cache's width. The automatic choice is right on this box; this is for one that is not. |
 | `WEAVER_RAM_GIB=auto\|N` | Host-RAM tier for experts. Off by default; at this size it measured a net loss. |
 | `WEAVER_PREFETCH=m` | Speculative expert prefetch. Off by default — it measured *slower* (see `GOALS.md` V2-B). |
 | `WEAVER_ODIRECT=0` | Bypass `O_DIRECT`. Measured slower; the page cache is a tax here. |
@@ -174,7 +190,7 @@ Most of these exist because a measurement forced one.
 cargo test --release --offline
 ```
 
-136 tests. The interesting ones are the oracles rather than the unit tests:
+169 tests. The interesting ones are the oracles rather than the unit tests:
 - **`tests/reference.rs`** compares the engine's logits against HuggingFace
   `transformers` at *every position*, on 8 families, at ≤1e-4 relative error. The
   reference data comes from `bench/ref_logits.py`. A missing dump is a **failure**,
