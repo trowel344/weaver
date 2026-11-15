@@ -27,6 +27,7 @@
 pub mod attn;
 pub mod budget;
 pub mod calib;
+pub mod calib_seq;
 pub mod cfg;
 pub mod expert;
 pub mod gen;

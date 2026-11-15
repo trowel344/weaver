@@ -387,6 +387,14 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(weaver_engine::gptq_solve::DAMP);
+    // The calibration mode is part of the key too: a sequential solve and a
+    // one-shot solve produce different payloads from the same statistics, and
+    // reusing one for the other would make a comparison meaningless.
+    let seq = if weaver_engine::calib_seq::sequential_requested() {
+        "seq"
+    } else {
+        "oneshot"
+    };
     let search = if std::env::var("WEAVER_SCALE_SEARCH")
         .map(|v| v != "0")
         .unwrap_or(true)
@@ -396,7 +404,7 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
         "n"
     };
     model_dir.join(format!(
-        "dense_q4-{samples}x{seqlen}g{group}{act}d{damp:.4}{search}.wvq4"
+        "dense_q4-{samples}x{seqlen}g{group}{act}d{damp:.4}{search}{seq}.wvq4"
     ))
 }
 
@@ -467,30 +475,69 @@ fn calibrate_dense(
         ids.len()
     );
     let t0 = Instant::now();
-    let collector = calib::Collector::new(model.layers.len());
-    calib::set_sink(Some(collector.sink()));
-    for (i, seq) in seqs.iter().enumerate() {
-        model.reset();
-        model.forward(seq, src);
-        if i % 4 == 3 || i + 1 == seqs.len() {
-            eprint!(
-                "\r  calibration: {}/{} sequences  {:.0}s",
-                i + 1,
-                seqs.len(),
-                t0.elapsed().as_secs_f32()
+    let n = if weaver_engine::calib_seq::sequential_requested() {
+        // Sequential: solve a layer, then re-run the calibration forward with
+        // that layer quantized, so the next layer is calibrated against the
+        // activations it will actually see. The forward is layer-by-layer
+        // already, so the passes chain rather than costing one per layer.
+        let group = model.dense_group();
+        let n_layers = model.layers.len();
+        let mut solved = 0usize;
+        for layer in 0..n_layers {
+            let collector = calib::Collector::new(n_layers);
+            calib::set_sink(Some(collector.sink()));
+            let t = Instant::now();
+            for seq in &seqs {
+                model.reset();
+                model.forward(seq, src);
+            }
+            calib::set_sink(None);
+            solved += model.quantize_layer_gptq(layer, &collector, group);
+            eprintln!(
+                "\r  sequential: layer {}/{} solved ({solved} projections, {:.0}s)   ",
+                layer + 1,
+                n_layers,
+                t.elapsed().as_secs_f32()
             );
             let _ = std::io::Write::flush(&mut std::io::stderr());
         }
-    }
-    calib::set_sink(None);
-    eprintln!(
-        "\r  calibration: {} sequences in {:.1}s",
-        seqs.len(),
-        t0.elapsed().as_secs_f32()
-    );
-    let t1 = Instant::now();
-    let n = model.quantize_dense_gptq(&collector);
-    eprintln!("  solved: {n} projections in {:.1}s", t1.elapsed().as_secs_f32());
+        // The head last: it sees the output of every quantized layer.
+        let collector = calib::Collector::new(n_layers);
+        calib::set_sink(Some(collector.sink()));
+        for seq in &seqs {
+            model.reset();
+            model.forward(seq, src);
+        }
+        calib::set_sink(None);
+        solved += model.quantize_head_gptq(&collector, group);
+        solved
+    } else {
+        let collector = calib::Collector::new(model.layers.len());
+        calib::set_sink(Some(collector.sink()));
+        for (i, seq) in seqs.iter().enumerate() {
+            model.reset();
+            model.forward(seq, src);
+            if i % 4 == 3 || i + 1 == seqs.len() {
+                eprint!(
+                    "\r  calibration: {}/{} sequences  {:.0}s",
+                    i + 1,
+                    seqs.len(),
+                    t0.elapsed().as_secs_f32()
+                );
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            }
+        }
+        calib::set_sink(None);
+        eprintln!(
+            "\r  calibration: {} sequences in {:.1}s",
+            seqs.len(),
+            t0.elapsed().as_secs_f32()
+        );
+        let t1 = Instant::now();
+        let n = model.quantize_dense_gptq(&collector);
+        eprintln!("  solved: {n} projections in {:.1}s", t1.elapsed().as_secs_f32());
+        n
+    };
     if let Some(r) = weaver_engine::gptq_solve::ratio_report() {
         eprintln!("  output error vs round-to-nearest: {r:.3} (lower is better)");
     }

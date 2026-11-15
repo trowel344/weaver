@@ -71,10 +71,9 @@
 
 use std::path::Path;
 
-use weaver_engine::calib::{self, Role};
-use weaver_engine::cfg::ArchConfig;
-use weaver_engine::expert::ExpertSource;
-use weaver_engine::model::Model;
+use crate::calib::{self, Role};
+use crate::expert::ExpertSource;
+use crate::model::Model;
 
 /// Solve the dense half one layer at a time, re-running the calibration
 /// forward after each layer so the next layer is calibrated against the
