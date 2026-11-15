@@ -715,20 +715,48 @@ impl Model {
     /// without usable statistics (an attention kind this path does not
     /// capture, say) is left alone, and keeps whatever width it had.
     pub fn quantize_dense_gptq(&mut self, calib: &calib::Collector) -> usize {
-        // The group size is the dense half's own choice: the experts keep the
-        // checkpoint's, but the dense weights are solved here, and a smaller
-        // group means a finer scale per weight (and more scales: one f32 per
-        // group, so a group of 32 costs a bit per weight instead of a bit per
-        // four).
-        let group = std::env::var("WEAVER_DENSE_GROUP")
+        let group = self.dense_group();
+        let mut n = 0;
+        for i in 0..self.layers.len() {
+            n += self.quantize_layer_gptq(i, calib, group);
+        }
+        n += self.quantize_head_gptq(calib, group);
+        n
+    }
+
+    /// The group size the dense half's own solve uses.
+    ///
+    /// The experts keep the checkpoint's group size, but the dense weights are
+    /// solved here, and a smaller group means a finer scale per weight (and
+    /// more scales: one f32 per group, so a group of 32 costs a bit per weight
+    /// instead of a bit per four).
+    pub fn dense_group(&self) -> usize {
+        std::env::var("WEAVER_DENSE_GROUP")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|g| *g > 0 && g.is_power_of_two())
-            .unwrap_or(weaver_pager::q4::DEFAULT_GROUP);
+            .unwrap_or(weaver_pager::q4::DEFAULT_GROUP)
+    }
+
+    /// Solve ONE layer's projections against the calibration statistics.
+    ///
+    /// Split out from [`Model::quantize_dense_gptq`] so the sequential path
+    /// can solve a layer and then re-run the forward with that layer
+    /// quantized, which is what makes the *next* layer's statistics the ones
+    /// it will actually see at run time. See `crates/weaver-engine/src/calib_seq.rs`.
+    ///
+    /// The statistics for layer `i` are taken from the collector; a
+    /// projection without usable statistics is left alone.
+    pub fn quantize_layer_gptq(
+        &mut self,
+        i: usize,
+        calib: &calib::Collector,
+        group: usize,
+    ) -> usize {
         let hidden = self.cfg.hidden;
         let mut n = 0;
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            match &mut layer.attn {
+        let layer = &mut self.layers[i];
+        match &mut layer.attn {
                 Attn::Gqa(g) => {
                     let h = calib.take(Role::AttnIn, i);
                     let qd = g.q.len() / hidden;
@@ -773,15 +801,21 @@ impl Model {
                     }
                 }
             }
-        }
-        // The head. A tied table is the lookup *and* the projection, so the
-        // payload goes to `lm_head` and the table stays at full width for the
-        // lookup: the two are different jobs and only one of them is a
-        // projection.
-        //
-        // `WEAVER_HEAD_BITS=0` leaves the head at full width, which is what
-        // the quality gate compares against: the head is the largest tensor
-        // in a small model, and the anchor (GPTQ) left it in f32.
+        n
+    }
+
+    /// Solve the head against the calibration statistics.
+    ///
+    /// A tied table is the lookup *and* the projection, so the payload goes to
+    /// `lm_head` and the table stays at full width for the lookup: the two are
+    /// different jobs and only one of them is a projection.
+    ///
+    /// `WEAVER_HEAD_BITS=0` leaves the head at full width, which is what the
+    /// quality gate compares against: the head is the largest tensor in a
+    /// small model, and the anchor (GPTQ) left it in f32.
+    pub fn quantize_head_gptq(&mut self, calib: &calib::Collector, group: usize) -> usize {
+        let hidden = self.cfg.hidden;
+        let mut n = 0;
         let head_bits = std::env::var("WEAVER_HEAD_BITS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
