@@ -709,7 +709,8 @@ pub fn experts_mlp_q4_acc(
     rc == 0
 }
 
-/// The layer's accumulated expert outputs, `[n][hidden]`, from [`moe_begin`]'s rows.
+/// The layer's accumulated expert outputs, `[n][hidden]`, from [`moe_begin`]'s
+/// rows, **added** into `out` (which already holds the host-computed experts).
 pub fn moe_end(out: &mut [f32]) -> bool {
     unsafe { wg_moe_end(out.as_mut_ptr()) == 0 }
 }

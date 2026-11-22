@@ -732,6 +732,7 @@ pub fn moe_block(
     // be issued now) but is not computed in this layer.
     let (late_ids, late_w) = if n == 1 { deferred_of(layer, &routes[0], experts) } else { (Vec::new(), Vec::new()) };
 
+    let tb = std::time::Instant::now();
     let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); p.n_experts];
     for (r, (sel, w)) in routes.iter().enumerate() {
         for (i, &e) in sel.iter().enumerate() {
@@ -745,6 +746,8 @@ pub fn moe_block(
         .filter(|e| !buckets[*e].is_empty())
         .map(|e| e as u32)
         .collect();
+    crate::pftrace::add(13, tb);
+    let tpg = std::time::Instant::now();
     experts.begin_layer(layer, &wanted);
     // The tail of a prefill chunk: what its last rows chose is what decode, which
     // continues from them, is most likely to choose next.
@@ -774,6 +777,7 @@ pub fn moe_block(
         let all: Vec<u32> = (0..p.n_experts as u32).collect();
         experts.prefetch_layer(layer + 1, &all);
     }
+    crate::pftrace::add(14, tpg);
 
     // Decode against a 4-bit pager: hand the whole layer over at once, so its
     // experts cost two launches (gate/up, down) instead of two each — 96 per token
@@ -810,7 +814,9 @@ pub fn moe_block(
     // grouped launch, then whatever landed meanwhile, until the layer is done.
     let grouped = n >= crate::gpu::prefill_min_rows();
     // The layer's rows go to the card once; groups gather from them there.
+    let tst = std::time::Instant::now();
     let staged = grouped && !batched && crate::gpu::moe_begin(&x[..n * hidden], n, hidden);
+    crate::pftrace::add(15, tst);
     while !batched && grouped {
         let tw = std::time::Instant::now();
         let Some(first) = experts.next_ready(layer, &mut remaining) else {
@@ -830,13 +836,12 @@ pub fn moe_block(
     let shared_done = staged && p.shared.as_ref().is_some_and(|sh| shared_on_device(p, sh, x, n, hidden));
     crate::pftrace::add(9, ts);
     if staged {
-        let mut acc = vec![0.0f32; n * hidden];
+        let tst = std::time::Instant::now();
         // Groups that ran on the card left their sums there; losing them would
         // silently drop experts from the output, so a failed copy is fatal.
-        assert!(crate::gpu::moe_end(&mut acc), "MoE accumulator copy failed: {}", crate::gpu::last_error());
-        for (o, a) in out.iter_mut().zip(&acc) {
-            *o += a;
-        }
+        // `moe_end` adds them into `out` itself.
+        assert!(crate::gpu::moe_end(&mut out), "MoE accumulator copy failed: {}", crate::gpu::last_error());
+        crate::pftrace::add(15, tst);
     }
     while !batched && !grouped {
         let tw = std::time::Instant::now();

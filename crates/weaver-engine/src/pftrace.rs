@@ -4,11 +4,12 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 
-pub const NAMES: [&str; 13] = [
+pub const NAMES: [&str; 16] = [
     "gdn_proj", "gdn_scan", "gdn_out", "gqa_proj", "gqa_attn", "gqa_out", "moe_route",
     "moe_wait", "moe_expert", "moe_shared", "ex_gather", "ex_device", "ex_scatter",
+    "moe_buckets", "moe_pager", "moe_stage",
 ];
-static NS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static NS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

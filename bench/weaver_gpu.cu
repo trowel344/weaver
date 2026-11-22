@@ -2836,6 +2836,69 @@ static int wg_pf_grow(void **p, size_t *cap, size_t bytes) {
 
 #define PF_GROW(buf, cap, bytes) wg_pf_grow((void **)&(buf), &(cap), (bytes))
 
+// A pinned bounce buffer for the prefill's big per-layer transfers (a layer's
+// rows up, its result down). From pageable memory those ran at ~1 GB/s on this
+// box (the MoE block's staging alone was 20 s of a 32k prefill); a memcpy into
+// pinned memory and a DMA out of it is several times that. The buffer is reused
+// across calls, so each helper finishes any copy still reading it first.
+static void *g_pin = NULL;
+static size_t g_pincap = 0;
+
+static int wg_pin_grow(size_t bytes) {
+    if (g_pincap >= bytes) return 0;
+    if (g_pin) cudaFreeHost(g_pin);
+    g_pin = NULL;
+    g_pincap = 0;
+    if (cudaHostAlloc(&g_pin, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        g_pin = NULL;
+        cudaGetLastError();
+        return -1;
+    }
+    g_pincap = bytes;
+    return 0;
+}
+
+static int wg_h2d_pin(void *dst, const void *src, size_t bytes) {
+    if (bytes == 0) return 0;
+    if (wg_pin_grow(bytes) != 0) {
+        // No pinned memory to spare: the pageable copy still works.
+        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_stream) == cudaSuccess
+                   ? 0
+                   : -1;
+    }
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -1;
+    memcpy(g_pin, src, bytes);
+    return cudaMemcpyAsync(dst, g_pin, bytes, cudaMemcpyHostToDevice, g_stream) == cudaSuccess ? 0
+                                                                                                : -1;
+}
+
+// Device -> host through the bounce, waited for. `add`: `dst += src` (f32)
+// instead of a copy, so a caller accumulating into its output needs no
+// temporary of its own.
+static int wg_d2h_pin(void *dst, const void *src, size_t bytes, int add) {
+    if (bytes == 0) return 0;
+    if (wg_pin_grow(bytes) != 0) {
+        if (add) return -1;
+        if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) {
+            return -1;
+        }
+        return cudaStreamSynchronize(g_stream) == cudaSuccess ? 0 : -1;
+    }
+    if (cudaMemcpyAsync(g_pin, src, bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess ||
+        cudaStreamSynchronize(g_stream) != cudaSuccess) {
+        return -1;
+    }
+    if (add) {
+        float *o = (float *)dst;
+        const float *a = (const float *)g_pin;
+        const size_t n = bytes / sizeof(float);
+        for (size_t i = 0; i < n; ++i) o[i] += a[i];
+    } else {
+        memcpy(dst, g_pin, bytes);
+    }
+    return 0;
+}
+
 // --- f32 SIMT GEMM (router) ---------------------------------------------------
 #define SG_BM 64
 #define SG_BN 64
@@ -3425,12 +3488,17 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
         lb = lb * cb + sb;
         mxa = na;
         mxb = nb;
+        // Once a row's running max settles (most tiles after the first few),
+        // its correction is exactly 1 and the HD/2 multiplies change nothing;
+        // skip them when the whole warp agrees. Bit-identical either way.
+        if (!__all_sync(0xffffffffu, ca == 1.0f && cb == 1.0f)) {
 #pragma unroll
-        for (int nt = 0; nt < HD / 8; ++nt) {
-            o[nt][0] *= ca;
-            o[nt][1] *= ca;
-            o[nt][2] *= cb;
-            o[nt][3] *= cb;
+            for (int nt = 0; nt < HD / 8; ++nt) {
+                o[nt][0] *= ca;
+                o[nt][1] *= ca;
+                o[nt][2] *= cb;
+                o[nt][3] *= cb;
+            }
         }
 #pragma unroll
         for (int k2 = 0; k2 < 2; ++k2) {
@@ -3762,6 +3830,9 @@ int wg_attn_prefill_mirror(const float *q, int n, int qpos0, const void *k, cons
 
 // Give the prefill scratch back.
 void wg_prefill_release(void) {
+    if (g_pin) cudaFreeHost(g_pin);
+    g_pin = NULL;
+    g_pincap = 0;
     void **bufs[] = {(void **)&g_pf_a, (void **)&g_pf_b, (void **)&g_pf_c, (void **)&g_pf_d};
     size_t *caps[] = {&g_pf_acap, &g_pf_bcap, &g_pf_ccap, &g_pf_dcap};
     for (int i = 0; i < 4; ++i) {
@@ -4129,8 +4200,7 @@ int wg_moe_begin(const float *x_host, int n, int hidden) {
     if (PF_GROW(g_mx, g_mxcap, xn * sizeof(float)) || PF_GROW(g_mo, g_mocap, xn * sizeof(float))) {
         return -1;
     }
-    if (cudaMemcpyAsync(g_mx, x_host, xn * sizeof(float), cudaMemcpyHostToDevice, g_stream) !=
-            cudaSuccess ||
+    if (wg_h2d_pin(g_mx, x_host, xn * sizeof(float)) != 0 ||
         cudaMemsetAsync(g_mo, 0, xn * sizeof(float), g_stream) != cudaSuccess) {
         return -1;
     }
@@ -4198,15 +4268,12 @@ int wg_experts_mlp_q4_acc(const unsigned long long *ptrs, const int *counts, int
 }
 
 // The layer's accumulated expert outputs, `[n][hidden]`.
+// The layer's accumulated expert outputs, added into `out_host` (`[n][hidden]`).
 int wg_moe_end(float *out_host) {
     if (g_moe_n <= 0) return -2;
     const size_t xn = (size_t)g_moe_n * g_moe_hidden;
     g_moe_n = 0;
-    if (cudaMemcpyAsync(out_host, g_mo, xn * sizeof(float), cudaMemcpyDeviceToHost, g_stream) !=
-        cudaSuccess) {
-        return -1;
-    }
-    return (int)cudaStreamSynchronize(g_stream);
+    return wg_d2h_pin(out_host, g_mo, xn * sizeof(float), 1);
 }
 
 void wg_moe_release(void) {
@@ -4578,10 +4645,11 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
         size_t n;
     };
     const Up ups[] = {
-        {g_gl_x, x_host, xn},           {d_hist, histb, sz_hist},     {d_conv, conv, sz_conv},
+        {d_hist, histb, sz_hist},       {d_conv, conv, sz_conv},
         {d_b, bb, sz_ba},               {d_a, aa, sz_ba},             {d_alog, a_log, (size_t)nvh},
         {d_dtb, dt_bias, (size_t)nvh},  {d_norm, norm, (size_t)dv},   {d_state, state, sz_state},
     };
+    if (wg_h2d_pin(g_gl_x, x_host, xn * sizeof(float)) != 0) return -1;
     for (const Up &u : ups) {
         if (u.n == 0) continue;
         if (cudaMemcpyAsync(u.d, u.h, u.n * sizeof(float), cudaMemcpyHostToDevice, g_stream) !=
@@ -4620,9 +4688,7 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     wg_gemm_tc<true><<<go, 128, 0, g_stream>>>(oq, os, g_gl_xh, g_gl_xs, g_gl_res, NULL, hidden,
                                                vd, n, ngr(vd, lg_o), lg_o);
     const int tail = n < hist ? n : hist;
-    if (cudaMemcpyAsync(res_host, g_gl_res, xn * sizeof(float), cudaMemcpyDeviceToHost,
-                        g_stream) != cudaSuccess ||
-        cudaMemcpyAsync(state, d_state, sz_state * sizeof(float), cudaMemcpyDeviceToHost,
+    if (cudaMemcpyAsync(state, d_state, sz_state * sizeof(float), cudaMemcpyDeviceToHost,
                         g_stream) != cudaSuccess ||
         (tail > 0 &&
          cudaMemcpyAsync(tail_host, d_mixed + (size_t)(n - tail) * cd,
@@ -4630,7 +4696,8 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
                          g_stream) != cudaSuccess)) {
         return -1;
     }
-    return (int)cudaStreamSynchronize(g_stream);
+    // The result last, through the pinned bounce (it waits for everything above).
+    return wg_d2h_pin(res_host, g_gl_res, xn * sizeof(float), 0);
 }
 
 void wg_gdn_layer_release(void) {
@@ -4763,8 +4830,7 @@ int wg_gqa_proj(const float *x_host, int n, int hidden, const void *wq, const fl
     const int qw = nh * stride, kd = nkv * hd;
     const size_t xn = (size_t)n * hidden;
     if (wg_gq_bind(n, hidden, qw, kd, nh * hd, half, hd) != 0) return -1;
-    if (cudaMemcpyAsync(g_gq_x, x_host, xn * sizeof(float), cudaMemcpyHostToDevice, g_stream) !=
-            cudaSuccess ||
+    if (wg_h2d_pin(g_gq_x, x_host, xn * sizeof(float)) != 0 ||
         (half > 0 && cudaMemcpyAsync(g_gq_cs, cs, (size_t)n * 2 * half * sizeof(float),
                                      cudaMemcpyHostToDevice, g_stream) != cudaSuccess) ||
         (qn && cudaMemcpyAsync(g_gq_nw, qn, hd * sizeof(float), cudaMemcpyHostToDevice,
@@ -4838,11 +4904,7 @@ int wg_gqa_attn_out(int n, int qpos0, const void *k, const void *v, const void *
                        128, 0, g_stream>>>(wo, so, g_gq_xh, g_gq_xs, g_gq_res, NULL, hidden, qd,
                                            n, ng, lgo);
     if (cudaGetLastError() != cudaSuccess) return -1;
-    if (cudaMemcpyAsync(res_host, g_gq_res, (size_t)n * hidden * sizeof(float),
-                        cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) {
-        return -1;
-    }
-    return (int)cudaStreamSynchronize(g_stream);
+    return wg_d2h_pin(res_host, g_gq_res, (size_t)n * hidden * sizeof(float), 0);
 }
 
 // The buffers are the shared prefill buffers (`wg_prefill_release` frees

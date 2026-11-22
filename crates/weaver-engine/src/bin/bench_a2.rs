@@ -427,6 +427,12 @@ fn main() {
     let mut prev = logits.clone();
     let mut tops: Vec<u32> = Vec::with_capacity(decode);
     let mut step_nlls: Vec<f64> = Vec::with_capacity(decode);
+    // `WEAVER_A2_WINDOW=N`: a line per N decode steps with that window's hit
+    // rate, read volume and speed, to see how many tokens the cache takes to
+    // warm after a long prefill rather than one average over the whole run.
+    let window: usize = std::env::var("WEAVER_A2_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut w_stats = experts.stats();
+    let mut w_t = Instant::now();
     for i in 0..decode {
         let tok = if greedy { next } else { stream[prompt + i] };
         fed.push(tok);
@@ -439,6 +445,22 @@ fn main() {
         next = argmax(&l);
         tops.push(next);
         prev = l;
+        if window > 0 && (i + 1) % window == 0 {
+            let s = experts.stats();
+            let (hits, misses) = (s.hits - w_stats.hits, s.misses - w_stats.misses);
+            let total = (hits + misses).max(1) as f64;
+            let secs = w_t.elapsed().as_secs_f64();
+            println!(
+                "A2WINDOW steps={}..{} hit_rate={:.4} mb_per_tok={:.1} tok_s={:.2}",
+                i + 1 - window,
+                i + 1,
+                hits as f64 / total,
+                (s.bytes_read - w_stats.bytes_read) as f64 / (1u64 << 20) as f64 / window as f64,
+                window as f64 / secs
+            );
+            w_stats = s;
+            w_t = Instant::now();
+        }
     }
     let dt = t.elapsed().as_secs_f64();
     {

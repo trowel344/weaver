@@ -205,6 +205,7 @@ impl Gqa {
         let inv_scale = cfg.rope_attn_factor() / (hd as f32).sqrt();
         let mut res = vec![0.0f32; n * hidden];
         let mut stable = cache.stable;
+        let tp = std::time::Instant::now();
         let ok = crate::gpu::gqa_layer_prefill(
             x,
             n,
@@ -232,6 +233,7 @@ impl Gqa {
         if !ok {
             return None;
         }
+        crate::pftrace::add(4, tp);
         cache.len = base + n;
         cache.stable = stable;
         Some(res)
