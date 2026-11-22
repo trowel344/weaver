@@ -2823,7 +2823,7 @@ fn push_dense(out: &mut Vec<ModelEntry>, seen: &mut HashSet<PathBuf>, path: Path
     }
     out.push(ModelEntry {
         name: model_name(&path),
-        info: inspect_dir(&path, 0),
+        info: runnable(&path, false).and_then(|()| inspect_dir(&path, 0)),
         path,
         packed: None,
         custom: false,
@@ -2849,11 +2849,36 @@ fn push_packed(
         .to_string();
     out.push(ModelEntry {
         name,
-        info: inspect_dir(&dense, extra),
+        info: runnable(&dense, true).and_then(|()| inspect_dir(&dense, extra)),
         path: dense.clone(),
         packed: Some((dense, experts)),
         custom: false,
     });
+}
+
+/// Whether a listed checkpoint can actually be loaded, checked when the list is
+/// built rather than after the user picks it. A `config.json` alone is not a
+/// checkpoint: the test fixtures under `target/hf` have no tokenizer, a GGUF
+/// download has a config beside weights this engine does not read, and a
+/// packed model needs its tokenizer next to `dense/`.
+fn runnable(dir: &Path, packed: bool) -> Result<(), String> {
+    let tok_dir = if packed { dir.parent().unwrap_or(dir) } else { dir };
+    if !dir.join("tokenizer.json").is_file() && !tok_dir.join("tokenizer.json").is_file() {
+        return Err(format!(
+            "no tokenizer.json in {} (a test fixture, or the tokenizer was not copied next to the weights)",
+            tok_dir.display()
+        ));
+    }
+    let files: Vec<String> = fs::read_dir(dir)
+        .map(|it| it.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    if !files.iter().any(|f| f.ends_with(".safetensors")) {
+        if files.iter().any(|f| f.ends_with(".gguf")) {
+            return Err("GGUF weights: Weaver reads safetensors (or its own packed format), not GGUF".into());
+        }
+        return Err(format!("no *.safetensors in {}", dir.display()));
+    }
+    Ok(())
 }
 
 fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
@@ -3741,6 +3766,40 @@ mod tests {
     fn checkpoint(dir: &Path) {
         fs::create_dir_all(dir).expect("checkpoint dir");
         fs::write(dir.join("config.json"), "{}").expect("config.json");
+    }
+
+    #[test]
+    fn a_listed_checkpoint_must_be_loadable() {
+        let root = std::env::temp_dir().join(format!("weaver-runnable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mk = |name: &str, files: &[&str]| {
+            let d = root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            for f in files {
+                fs::write(d.join(f), "").unwrap();
+            }
+            d
+        };
+        // A test fixture: config and weights, no tokenizer.
+        let fixture = mk("fixture", &["config.json", "model.safetensors"]);
+        let e = runnable(&fixture, false).unwrap_err();
+        assert!(e.contains("no tokenizer.json"), "{e}");
+        // A GGUF download: config and tokenizer, but GGUF weights.
+        let gguf = mk("gguf", &["config.json", "tokenizer.json", "m-Q4_K_M.gguf"]);
+        let e = runnable(&gguf, false).unwrap_err();
+        assert!(e.contains("GGUF"), "{e}");
+        // A dense HF checkpoint.
+        let hf = mk("hf", &["config.json", "tokenizer.json", "model.safetensors"]);
+        assert!(runnable(&hf, false).is_ok());
+        // A packed checkpoint: weights in dense/, tokenizer beside dense/.
+        mk("packed", &["tokenizer.json"]);
+        let dense = mk("packed/dense", &["config.json", "layer000.safetensors"]);
+        assert!(runnable(&dense, true).is_ok());
+        // ...and without the tokenizer, the reason names the packed directory.
+        let bare = mk("bare/dense", &["config.json", "layer000.safetensors"]);
+        let e = runnable(&bare, true).unwrap_err();
+        assert!(e.contains("bare") && e.contains("no tokenizer.json"), "{e}");
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

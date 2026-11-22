@@ -24,6 +24,7 @@ of where things came from.
 | `target/ornith35b/model-*.safetensors` | 67 G | 35B raw bf16 source | `ornith-ai/Ornith-1.5-35B-A3B` | **delete** — re-fetchable |
 | `target/qwen30b/dense/` | 5.8 G | 30B dense half, f32 per layer | packed from a GPTQ checkpoint that is **gone from this box** | **keep — irreplaceable** |
 | `target/qwen30b/experts.q4` | 15 G | 30B experts, 4-bit container | same | **keep — irreplaceable** |
+| `target/qwen30b/tokenizer.json`, `tokenizer_config.json` | 11 M | the 30B's tokenizer, which the packed dir lacked (chat could not load it) | `Qwen/Qwen3-30B-A3B` (fetched 2026-11-22; shared by every Qwen3-30B-A3B variant) | keep — re-fetchable |
 | `target/qwen30b/dense/dense_payload.wvq4` | 460 M | the 30B's own GPTQ rounding, recovered | recovered from `dense/` | **keep** — this is the 30B's quality |
 | `target/hf/` | 1.3 G | test fixtures | see below | **keep** — the test suite needs them |
 | `target/hf/Qwen2.5-0.5B/` | 954 M | the quality fixture | `Qwen/Qwen2.5-0.5B` | **keep** |

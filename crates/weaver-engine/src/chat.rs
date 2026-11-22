@@ -487,6 +487,17 @@ impl Session {
 
         let (model, experts, name, slots) =
             if let (Some(dense), Some(container)) = (&opts.dense, &opts.experts) {
+                // A packed checkpoint exists because the model does not fit, and
+                // its dense half alone is 9.3 GB at f32 on the 35B: loaded that
+                // way the CLI was OOM-killed on this box while every gate run,
+                // which sets these two, fit. So a packed load defaults to them —
+                // host copy at bf16, dense half at 4 bits on the card — and an
+                // explicit `=0` still wins. Set before the load: the bf16 switch
+                // is read once, on first use.
+                default_on("WEAVER_HOST_BF16");
+                if use_gpu {
+                    default_on("WEAVER_DENSE_Q4");
+                }
                 note!("loading {}…", dense.display());
                 let loaded = Model::load_dense(dense)
                     .map_err(|e| format!("load {}: {e}", dense.display()))?;
@@ -611,7 +622,15 @@ impl Session {
         // block here made the setting look broken on the hybrid model.
         let thinking = !opts.no_think && tk.supports_thinking();
         let eos = tk.eos.first().copied();
-        let params = model.n_params();
+        // A packed model's routed experts live in the container, not in the
+        // loaded weights, so `n_params` alone counted only the dense half (the
+        // 35B showed as "2.4B"). Add them back from the geometry: gate, up and
+        // down per expert per MoE layer.
+        let mut params = model.n_params();
+        if slots > 0 {
+            let moe_layers = (0..c.n_layers).filter(|&i| c.is_moe_layer(i)).count() as u64;
+            params += moe_layers * c.n_experts as u64 * 3 * c.hidden as u64 * c.moe_intermediate as u64;
+        }
         let kv_width = model.cache_width().name();
         let on_gpu = use_gpu && gpu::resident() > 0;
 
@@ -944,6 +963,14 @@ fn detect_model() -> Option<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .find(|p| p.join("config.json").exists())
+}
+
+/// Turn an opt-in switch on unless the user set it either way. Called while the
+/// process is still single-threaded (before any model or reader thread exists).
+fn default_on(name: &str) {
+    if std::env::var_os(name).is_none() {
+        std::env::set_var(name, "1");
+    }
 }
 
 fn env_flag(name: &str) -> bool {
