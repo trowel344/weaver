@@ -10,7 +10,8 @@ VRAM and streams the rest off the drive, then hides the streaming behind the com
 A 35B hybrid that needs 34.7 B parameters runs here at ~13 tok/s, and the 30B Qwen3
 MoE at ~10-12 tok/s, cold, from disk.
 
-It is not a chat app, not a server, and not portable. It emits tokens.
+It is not portable, and it is not a serving stack: one box, one conversation at a time.
+The engine emits tokens, and `weaver` is a small terminal chat front end for them.
 
 ---
 
@@ -167,6 +168,68 @@ WEAVER_GPU=1 ./target/release/bench_a2 target/qwen30b/dense target/qwen30b/exper
 ./target/release/weaver inspect <hf-dir>
 ```
 
+### Chat CLI
+
+`weaver` with no subcommand opens a short boot splash and then a setup screen. Selecting a
+checkpoint loads it in place and opens a full-screen chat view without leaving the terminal
+UI. The setup screen has three tabs:
+
+| tab | what it does |
+|---|---|
+| **Models** | local checkpoints found in `target/hf`, `models`, `target/*/dense`, `$WEAVER_MODEL`, `$WEAVER_MODELS`, `~/models`, the HuggingFace cache (`$HF_HOME`/`~/.cache/huggingface/hub`, current revision of each repo), LM Studio/Ollama model dirs, or passed with `--model`/`--dense`; shows architecture, context, size, and whether it is a base or instruct checkpoint |
+| **Settings** | temperature, top-p, max new tokens, context, and the system prompt |
+| **Advanced** | GPU auto/GPU/CPU, sampling seed, expert cache size, and thinking |
+
+`Tab` / `Shift-Tab` changes tabs, arrows move and adjust, `Enter` selects, edits, or starts, `p`
+opens a custom checkpoint path, `r` refreshes the scan, and `s` starts from any tab. The
+windows have no box borders or top bars: the left side is a two-cell edge, `▌█`, where the
+half block fades into the backdrop and the full block stays lit on the inside, and the right
+side is left open. They scale with the terminal: model rows stay compact
+on short terminals and gain a path line with height, and a second benchmark pane sits beside
+the active window when there is room. That pane is a static model profile, grouped into
+Runtime, Memory, and Architecture: context, estimated speed, parameters, checkpoint size,
+KV cache, total memory, layers, hidden size, vocabulary, attention, type, tuning, and device.
+Horizontal bars are scaled against the other local checkpoints, and taller terminals add
+explanatory notes under the rows.
+The selected model loads behind a loading screen; answers stream into the conversation as
+they are sampled, and the conversation's KV cache is kept for the next turn, so a follow-up
+prefills only the tokens added since the last reply. The chat view is a single borderless
+transcript, scrolling with the arrow keys, per-turn
+speed/context details under each reply, and `/clear`, `/help`, and `/quit` commands. When a
+checkpoint has a reasoning template (Qwen3-family), its thinking is shown in a dim block
+above the answer; `ctrl-t` collapses or expands it. `WEAVER_NO_BOOT=1` skips the splash and
+`WEAVER_NO_TUI=1` restores the plain line-oriented loop for scripts.
+
+```bash
+# Install the CLI once so `weaver` is on PATH
+cargo install --offline --path crates/weaver-engine --bin weaver
+
+# A small resident model (auto-detects target/hf/Qwen2.5-0.5B if --model is omitted)
+weaver
+
+# Or point it at a checkpoint, or use a packed 30B-class one streamed from disk
+weaver --model target/hf/Qwen2.5-0.5B-Instruct
+weaver --dense target/qwen30b/dense --experts target/qwen30b/experts.q4
+
+# One answer, no REPL (the answer is stdout; banner and stats are stderr)
+weaver --prompt "Why is the sky blue?" --max 128
+```
+
+In the line-oriented loop the prompt is `you>`, the reply is `weaver>`. `/clear` forgets the
+conversation and its cache, `/help` lists the commands, and `/quit` or Ctrl-D exits. After
+each turn, stderr reports tokens, tok/s, time to first token, context length, prompt tokens
+reused, and — for packed models — expert-cache hit rate and bytes read from disk. The
+full-screen chat view shows the same statistics under each reply.
+
+ChatML templating is built in (Qwen / SmolLM-style). Checkpoints with the Qwen3 reasoning
+delimiters open a thinking block when thinking is enabled; `--no-think` closes it empty, and
+`ctrl-t` toggles its display. The checkpoints used by the benchmarks here are base models, so
+they continue text rather than follow instructions; point `weaver` at an `-Instruct`
+checkpoint for a conversation. The limits are the engine's: one conversation,
+batch 1, and a context budget set by `--ctx` (default 4096, or `WEAVER_CTX`). `--no-gpu`
+forces the CPU path, `--slots N` sizes the expert cache, `--system TEXT` sets the system
+prompt, and `--temp`, `--top-p`, `--max` and `--seed` control sampling.
+
 ### Environment knobs
 
 Most of these exist because a measurement forced one.
@@ -174,6 +237,8 @@ Most of these exist because a measurement forced one.
 | Variable | Effect |
 |---|---|
 | `WEAVER_GPU=1` | Enable the CUDA path. |
+| `WEAVER_MODELS=<dirs>` | Colon-separated extra roots the model list scans (up to four levels deep). |
+| `WEAVER_MODEL=<dir>` | A checkpoint to list and use when no `--model` is given. |
 | `WEAVER_PROF=1` | Print the per-stage split of a token (where the milliseconds actually go). |
 | `WEAVER_DENSE_Q4=1` | Store the dense half at 4 bits instead of bf16. Frees ~2 GiB of VRAM, which buys ~900 expert slots: hit rate 81% -> 90%, decode 6.4 -> 10.0 tok/s. Opt-in because it reshuffles a quarter of the top-100 logits. |
 | `WEAVER_HOST_BF16=1` | Narrow host weights to bf16 (lossless for a bf16 checkpoint). |
@@ -185,6 +250,8 @@ Most of these exist because a measurement forced one.
 | `WEAVER_PREFETCH=m` | Speculative expert prefetch. Off by default — it measured *slower* (see `GOALS.md` V2-B). |
 | `WEAVER_ODIRECT=0` | Bypass `O_DIRECT`. Measured slower; the page cache is a tax here. |
 | `WEAVER_THREADS=N` | Host threads for the attention scan and matvecs. |
+| `WEAVER_NO_BOOT=1` | Skip the boot splash and go straight to the setup tabs. |
+| `WEAVER_NO_TUI=1` | Skip the setup and chat screens and use the plain line-oriented loop. |
 
 ---
 

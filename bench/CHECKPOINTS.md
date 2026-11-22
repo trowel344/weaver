@@ -20,6 +20,7 @@ of where things came from.
 |---|---|---|---|---|
 | `target/ornith35b/dense/` | 9.2 G | 35B dense half, f32 per layer | packed from the shards below | **keep** — the gate reads it |
 | `target/ornith35b/experts.q4` | 16 G | 35B experts, 4-bit container | packed from the shards below | **keep** — the gate reads it |
+| `target/ornith35b/mtp/` | 1.6 G | 35B MTP head (785 `mtp.*` tensors, bf16) + `header.json` | range-fetched from shard 16 of the repo below (one contiguous block, 2026-11-18) | **keep** — `mtp.rs` / `bench_mtp` read it; re-fetchable with two range requests |
 | `target/ornith35b/model-*.safetensors` | 67 G | 35B raw bf16 source | `ornith-ai/Ornith-1.5-35B-A3B` | **delete** — re-fetchable |
 | `target/qwen30b/dense/` | 5.8 G | 30B dense half, f32 per layer | packed from a GPTQ checkpoint that is **gone from this box** | **keep — irreplaceable** |
 | `target/qwen30b/experts.q4` | 15 G | 30B experts, 4-bit container | same | **keep — irreplaceable** |

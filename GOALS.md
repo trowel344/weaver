@@ -699,3 +699,87 @@ cache budget goes to experts, and experts are what a 3.2 GB/s NVMe punishes.
   wraps the prompt in ChatML and streams the answer: 5.3-5.8 tok/s for 19-47 token
   answers, TTFT 2.3-2.6 s. "Why is the sky blue" answered in two sentences; a
   haiku came out in 5-7-5. `--no-think` is needed, or the budget goes into ` thinking`.
+
+---
+
+## v2 — 120k context at 20 tok/s (opened 2026-11-17)
+
+The purpose line does not change. v2 makes it hold at **long context**: a 35B that does
+not fit, holding a 120k-token conversation, decoding at a speed worth using, with the
+prompt read in minutes rather than hours. "Towers over v1" means every v1 number below is
+met or beaten *and* the v2 rows are green — measured, A/B'd back to back, as always.
+
+Target model: **Ornith-1.5-35B-A3B** (30 GatedDeltaNet + 10 full-attention layers, 2 KV
+heads x 256, native 262144 positions). It is the only checkpoint on this box whose KV
+cache can hold 120k on this box: 40 KiB/token at f32, so 4.7 GiB f32, 2.3 GiB f16,
+1.17 GiB at 8 bits. The 30B needs 192 KiB/token (22.5 GiB at 120k f32) and is not the
+120k target; it must not regress at its own context.
+
+### v1 baseline (measured 2026-11-17, quiet GPU, one session)
+
+| | v1 |
+|---|---|
+| 35B decode, 64-token prompt | 15.44 tok/s (64.8 ms/token: device 22.9, read wait 22, host compute ~20) |
+| 35B prefill | 64 tokens in 4.06 s; 32k in ~39 min |
+| 35B longest context run | 32768 (f32 KV, 1.25 GiB, host) |
+| 30B decode (Gate A2) | 24.5 tok/s |
+
+### v2 gates
+
+| gate | bar | v1 |
+|---|---|---|
+| **V2-1** decode, short context (35B) | >= 20 tok/s | 15.44 |
+| **V2-2** decode with 120k tokens in context (35B) | >= 20 tok/s | not runnable |
+| **V2-3** context capacity (35B) | 131072 tokens, no OOM: peak RSS and VRAM inside the budget the arbiter computes, and a refusal (never a kill) past it | 32768 |
+| **V2-4** prefill, 120k-token prompt (35B) | <= 6 min (>= 333 tok/s) | ~hours (extrapolated) |
+| **V2-5** no lag | at 120k, p99 inter-token latency <= 2x median | — |
+| **V2-6** long-context quality | 8-bit KV: PPL within 0.5% of f32 KV, KL-vs-position slope ~0 | f16 KV: -0.02% |
+| **V2-7** no regression | Gate A1, A2, B, C, D and V3-A numbers >= v1 | — |
+
+Workstreams (2026-11-17): A device-resident decode (V2-1, V2-2), B 8-bit KV in VRAM and
+the VRAM split between KV and experts (V2-2, V2-3, V2-6), C chunked GPU prefill with
+flash attention and chunkwise GatedDeltaNet (V2-4), D a literature survey.
+
+### v2 status (measured 2026-11-18, uncommitted tree)
+
+| gate | measured | status |
+|---|---|---|
+| V2-1 | 21.1-21.8 tok/s (quiet box, 3 interleaved rounds vs v1 13.6-14.8); 21.1-21.2 at 4k ctx, 192 steps | **PASS** |
+| V2-2 | 15.4-16.4 tok/s at 131k with a synthetic (noise) context and a warm cache; 9.6 tok/s for the first 64 tokens after a *real* 131k prefill (hit rate 79%, read wait 73 ms/token) | **FAIL** |
+| V2-3 | real 131072-token prefill + decode: peak RSS 6.6 GB, VRAM 7.77 GiB, no OOM; decoding past the planned context degrades without a kill | **PASS** (refusal-vs-kill verified at the mechanism, see below) |
+| V2-4 | real 131072 tokens in 578 s (227 tok/s avg; 330 tok/s at 8k falling to 227); v1 32k took ~39 min | **FAIL** (578 s vs 360 s) |
+| V2-5 | not measured as p99/median; decode right after a long prefill is cold (see V2-2) | **FAIL / unmeasured** |
+| V2-6 | i8 KV with Hadamard-rotated K: +0.013% PPL (0.5B fixture), 16k KL slope -5e-11 (r2 0.00); not measured on the 35B. 4-bit V: +0.77% (fails), 4-bit K+V: catastrophic | **PASS** on the fixture |
+| V2-7 | Gate B 239+ tests green, CPU-only build green; A1, A2 (30B), C, D not re-run | **unmeasured** |
+
+Where the time goes now:
+
+- **131k prefill (578 s):** prefill attention 243 s (tensor-core flash attention at ~10.6
+  TFLOP/s on 8-bit KV, from 1.7), GatedDeltaNet scan 106 s, experts 41 s, router 30 s.
+- **131k decode:** read wait 35-73 ms/token dominates; GPU ~25 ms (attention ~12 ms).
+
+Opt-in levers, measured and left off: expert miss deferral `WEAVER_DEFER=4` (+28% tok/s
+short, +20% at 131k, but +4% PPL short and ~+7-10% at 131k); router prefetch
+`WEAVER_PREFETCH=router` (a slight loss on the device path; two-ahead worse). MTP
+self-speculation (`mtp.rs`, `bench_mtp`): 3.17 tokens per verify at k=3 on the model's own
+output and output identical to greedy. The device verify (1-4 rows, `devdec/imp/verify.rs`)
+was built and is exact, and it still loses: 131k plain 9.04 tok/s vs k=1 8.22, k=3 6.38.
+Measured reason (2026-11-22): decode here is drive-*bandwidth*-bound (~1.05 GB/s either
+way), not latency-bound, and consecutive tokens route to mostly different experts, so a
+k-row verify reads ~k times the experts (+17% MB/token at k=1, +49% at k=3). Speculation
+would only pay at a much higher hit rate or with fewer bytes per miss. Kept, opt-in.
+The lever left for V2-2 is bytes per token: a low-bit cold-expert tier (P2-3), in progress.
+
+Bugs found and fixed on the way: `KvCache::len()` read layer 0 (a GDN layer on the 35B, so
+always 0, which made `truncate_cache` a silent no-op); a handled `cudaMalloc` failure left
+"out of memory" pending and made the next successful sync report failure (now cleared at
+the allocation; regression test `a_failed_allocation_does_not_poison_the_next_sync`);
+unguarded lazy CUDA stream creation; the KV tier destroying a record on an interrupted
+`take` (P2-9); the device decode path silently falling back to the host under VRAM
+contention; the pager panicking when a layer wanted more experts than it had slots; the
+GPU weight mirror (keyed by host address + length) never forgetting a dropped model's
+tensors, so a later model whose tensor landed at a dead tensor's address was served the
+dead model's weights — nondeterministic, heap-layout dependent, and why
+`wide_hybrid_fast_paths_match_host` was flaky (fixed by `Drop for Model` -> `gpu::forget`;
+20/20 after, ablation: release-on-drop alone 20/20, fixed-order sum alone 10/20). Affects
+processes that load more than one model; one-model runs were not exposed.
