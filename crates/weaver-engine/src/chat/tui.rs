@@ -2669,11 +2669,28 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
             .cmp(&b.name.to_ascii_lowercase())
             .then_with(|| a.path.cmp(&b.path))
     });
+    // Entries that cannot load (test fixtures without a tokenizer, GGUF
+    // downloads) made most of the list read "Error" and hid the models that
+    // work. They are left out unless WEAVER_SHOW_ALL=1, and the custom entry
+    // says how many were.
+    let before = out.len();
+    if !std::env::var("WEAVER_SHOW_ALL").map(|v| v == "1").unwrap_or(false) {
+        out.retain(|e| e.info.is_ok());
+    }
+    let hidden = before - out.len();
+    let hint = if hidden == 0 {
+        "enter a checkpoint path".to_string()
+    } else {
+        format!(
+            "enter a checkpoint path ({hidden} unusable checkpoint{} hidden: test fixtures, GGUF; WEAVER_SHOW_ALL=1 lists them)",
+            if hidden == 1 { "" } else { "s" }
+        )
+    };
     out.push(ModelEntry {
         name: "Custom checkpoint…".into(),
         path: PathBuf::new(),
         packed: None,
-        info: Err("enter a checkpoint path".into()),
+        info: Err(hint),
         custom: true,
     });
     out
@@ -2853,12 +2870,23 @@ fn push_packed(
         return;
     }
     let extra = fs::metadata(&experts).map(|m| m.len()).unwrap_or(0);
-    let name = dense
+    // `<packed dir>/name.txt`, when present, is the model's real name: the
+    // directory is named for scripts (`target/ornith35b`), and next to a GGUF
+    // download called `ornith-1.5-35b` that short name read as a different,
+    // lesser entry than the broken one.
+    let label = dense
         .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or("packed model")
-        .to_string();
+        .and_then(|p| fs::read_to_string(p.join("name.txt")).ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && t.len() <= 80);
+    let name = label.unwrap_or_else(|| {
+        dense
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("packed model")
+            .to_string()
+    });
     out.push(ModelEntry {
         name,
         info: runnable(&dense, true).and_then(|()| inspect_dir(&dense, extra)),
@@ -3868,4 +3896,5 @@ mod tests {
     }
 
 }
+
 
