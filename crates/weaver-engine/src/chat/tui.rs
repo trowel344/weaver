@@ -2629,7 +2629,18 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
     // expert container. The generic scan above catches these wherever they
     // live; this keeps the historical `target/*/dense` layout working even
     // when `target` is not itself a discovery root.
-    if let Ok(entries) = fs::read_dir("target") {
+    // The packed models live in the source tree's `target/`, which is only
+    // "target" when weaver is started from the repository root. An installed
+    // binary (cargo install) remembers where it was built, so its own tree's
+    // packed models are offered from any directory.
+    let built_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let built_target = fs::canonicalize(&built_target).unwrap_or(built_target);
+    let mut targets = vec![PathBuf::from("target")];
+    if built_target.is_dir() {
+        targets.push(built_target);
+    }
+    for target in targets {
+    if let Ok(entries) = fs::read_dir(&target) {
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path().join("dense"))
@@ -2645,6 +2656,7 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
                 push_packed(&mut out, &mut seen, dense, experts);
             }
         }
+    }
     }
 
     // A checkpoint unpacked into the working directory, or one directory
@@ -2862,21 +2874,23 @@ fn push_packed(
 /// download has a config beside weights this engine does not read, and a
 /// packed model needs its tokenizer next to `dense/`.
 fn runnable(dir: &Path, packed: bool) -> Result<(), String> {
+    let files: Vec<String> = fs::read_dir(dir)
+        .map(|it| it.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    // The weights first: a GGUF download usually has no tokenizer.json either,
+    // and "no tokenizer" sent people looking for the wrong problem.
+    if !files.iter().any(|f| f.ends_with(".safetensors")) {
+        if files.iter().any(|f| f.ends_with(".gguf")) {
+            return Err("GGUF weights: Weaver reads safetensors (or its own packed format), not GGUF".into());
+        }
+        return Err(format!("no *.safetensors in {}", dir.display()));
+    }
     let tok_dir = if packed { dir.parent().unwrap_or(dir) } else { dir };
     if !dir.join("tokenizer.json").is_file() && !tok_dir.join("tokenizer.json").is_file() {
         return Err(format!(
             "no tokenizer.json in {} (a test fixture, or the tokenizer was not copied next to the weights)",
             tok_dir.display()
         ));
-    }
-    let files: Vec<String> = fs::read_dir(dir)
-        .map(|it| it.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-        .unwrap_or_default();
-    if !files.iter().any(|f| f.ends_with(".safetensors")) {
-        if files.iter().any(|f| f.ends_with(".gguf")) {
-            return Err("GGUF weights: Weaver reads safetensors (or its own packed format), not GGUF".into());
-        }
-        return Err(format!("no *.safetensors in {}", dir.display()));
     }
     Ok(())
 }
@@ -3854,3 +3868,4 @@ mod tests {
     }
 
 }
+
