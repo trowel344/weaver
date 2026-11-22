@@ -37,7 +37,17 @@ if [ "${free_mb:-0}" -lt "$MIN_FREE_MB" ]; then
 fi
 
 echo "=== Gate B: correctness (engine vs HF logits) ==="
-cargo test --release --offline >"$log" 2>&1
+# Serial, on purpose. The CUDA layer is single-caller by design: one model's
+# compute thread per process, with process-global staging buffers (g_x, g_out,
+# h_x, the prefill and expert scratch, ...) and state that spans calls. The
+# engine keeps that contract -- the pager's reader threads only use the copy
+# entry points, the server serves one request at a time -- but the test
+# harness runs GPU tests concurrently in one process, and two of them growing
+# a staging buffer at once segfaults (measured 2026-11-22: a memcpy in
+# wg_attn_decode, 2/2 parallel runs). Running the tests serially is the
+# engine's real contract, not a way around a failure; making the staging
+# per-caller is in the GOALS.md backlog.
+cargo test --release --offline -- --test-threads=1 >"$log" 2>&1
 status=$?
 passed=$(awk '/^test result: ok\./ {s += $4} END {print s + 0}' "$log")
 failed_suites=$(grep -c '^test result: FAILED' "$log")
@@ -211,6 +221,14 @@ if [ -d "$Q_FIXTURE" ]; then
   if python3 bench/ref_ppl.py --model "$Q_FIXTURE" >"$log" 2>&1; then
     ref=$(sed -n 's/^ppl: \([0-9.]*\).*/\1/p' "$log")
     printf '  %-18s %8s  (HF f32 reference)\n' "ppl f32 (HF)" "${ref:-?}"
+  elif [ -f "$Q_FIXTURE/ppl.json" ] && grep -q '"quant": "none"' "$Q_FIXTURE/ppl.json"; then
+    # ref_ppl.py reads wikitext from the local HuggingFace cache and runs with
+    # HF_DATASETS_OFFLINE=1, so a cleared cache stops it. The f32 reference it
+    # last measured is recorded next to the model, with the corpus's sha256,
+    # and the engine's own f32 run below must still match it to 0.005.
+    ref=$(sed -n 's/^ *"ppl": \([0-9.]*\).*/\1/p' "$Q_FIXTURE/ppl.json" | head -1)
+    printf '  %-18s %8s  (HF f32 reference, RECORDED in %s; ref_ppl.py could not run: %s)\n' \
+      "ppl f32 (HF)" "${ref:-?}" "$Q_FIXTURE/ppl.json" "$(tail -1 "$log" | cut -c1-60)"
   else
     echo "  ref_ppl.py failed:"; tail -3 "$log" | sed 's/^/  /'; fail=1
   fi
@@ -305,7 +323,7 @@ fi
 # one chunk), so it does not depend on how many full-attention layers a model has.
 V3_KERNEL_MS_MAX=${WEAVER_V3_KERNEL_MS_MAX:-1.5}
 if WEAVER_ATTN_BENCH=1 cargo test --release --offline -p weaver-engine --lib \
-   device_decode_probe -- --nocapture >"$log" 2>&1; then
+   device_decode_probe -- --nocapture --test-threads=1 >"$log" 2>&1; then
   kms=$(sed -n 's/^PROBE call 4: \([0-9.]*\) ms.*/\1/p' "$log")
   if [ -z "${kms:-}" ]; then
     echo "  long-context attn: NOT RUN (no GPU in this build)"

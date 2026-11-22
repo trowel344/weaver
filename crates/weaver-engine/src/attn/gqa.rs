@@ -1205,8 +1205,12 @@ mod tests {
         let (kb, vb) = (KvBuf::F32(k.clone()), KvBuf::F32(v.clone()));
         for i in 0..5 {
             let t = std::time::Instant::now();
+            // `stable = len`: the KV is the same buffer every call, so after call 0
+            // the mirror is reused. Passing 0 claimed every position could have
+            // been rewritten and re-uploaded ~75 MB per call, so the probe timed
+            // PCIe, not the kernel (7 ms/call instead of the kernel's <1 ms).
             let ok = crate::gpu::attn_decode(
-                0xcafe, 1, &q, &kb, &vb, len, 0, nkv, group, hd, stride, true, scale, &mut got,
+                0xcafe, 1, &q, &kb, &vb, len, len, nkv, group, hd, stride, true, scale, &mut got,
             );
             let ms = t.elapsed().as_secs_f64() * 1e3;
             eprintln!("PROBE call {i}: {ms:.2} ms ok={ok} attn_vram={:.0} MiB", crate::gpu::attn_bytes() as f64 / 1048576.0);

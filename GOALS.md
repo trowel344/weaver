@@ -250,6 +250,7 @@ if this lands.
 | **P2-7** | MLA caches the compressed latent (absorption) | KV bytes ↓, logits unchanged | expanded | open — equivalent math, more cache bytes |
 | **P2-8** | The real 16B target (V2-C, M4) | ≥70% of the resident baseline | never run | blocked — the checkpoint is not on this disk |
 | **P2-9** | The KV tier's record loss on an interrupted `take` | no record is ever destroyed | **data loss** | open — a real bug, fix staged |
+| **P2-10** | The CUDA layer is single-caller: process-global staging buffers (`g_x`, `h_x`, prefill and expert scratch) and state that spans calls | GPU tests pass with the harness's default parallelism | segfaults in parallel (2/2, a `memcpy` in `wg_attn_decode`); serial is green | open — `gate.sh` runs the suite serially, which is the engine's real contract (one compute thread per process); the fix is per-caller staging |
 
 ### Notes on individual items
 
@@ -744,13 +745,13 @@ flash attention and chunkwise GatedDeltaNet (V2-4), D a literature survey.
 
 | gate | measured | status |
 |---|---|---|
-| V2-1 | 21.1-21.8 tok/s (quiet box, 3 interleaved rounds vs v1 13.6-14.8); 21.1-21.2 at 4k ctx, 192 steps | **PASS** |
+| V2-1 | 21.1-21.8 tok/s (quiet box, 3 interleaved rounds vs v1 13.6-14.8); 21.1-21.2 at 4k ctx, 192 steps; gate.sh runs 29.0 and 18.8 (the 18.8 run had a build running) — ~21 is the representative figure, and >= 20 does not hold in every run | **PASS** (marginal) |
 | V2-2 | 15.4-16.4 tok/s at 131k with a synthetic (noise) context and a warm cache; 9.6 tok/s for the first 64 tokens after a *real* 131k prefill (hit rate 79%, read wait 73 ms/token) | **FAIL** |
 | V2-3 | real 131072-token prefill + decode: peak RSS 6.6 GB, VRAM 7.77 GiB, no OOM; decoding past the planned context degrades without a kill | **PASS** (refusal-vs-kill verified at the mechanism, see below) |
 | V2-4 | real 131072 tokens in 578 s (227 tok/s avg; 330 tok/s at 8k falling to 227); v1 32k took ~39 min | **FAIL** (578 s vs 360 s) |
 | V2-5 | not measured as p99/median; decode right after a long prefill is cold (see V2-2) | **FAIL / unmeasured** |
 | V2-6 | i8 KV with Hadamard-rotated K: +0.013% PPL (0.5B fixture), 16k KL slope -5e-11 (r2 0.00); not measured on the 35B. 4-bit V: +0.77% (fails), 4-bit K+V: catastrophic | **PASS** on the fixture |
-| V2-7 | Gate B 239+ tests green, CPU-only build green; A1, A2 (30B), C, D not re-run | **unmeasured** |
+| V2-7 | `bench/gate.sh` 2026-11-22: B 247/0; A1 3.69x / 1.73x (v1 2.54x / 1.29x); A2 30B 46.3-49.4 tok/s at 98.75% disk-free (v1 24.5); V3-A 35B 18.8-29.0 tok/s (v1 15.1), 2k prefill 9.7 s; D: f16 KV -0.009%, attn 0.40 ms/layer at 18k (v1 0.76); C: 4-bit dense half 10.7292 vs v1 10.6995 (+0.28%, cause not found; both fail the +8% bar) | **PASS except a small Gate C regression** |
 
 Where the time goes now:
 
@@ -767,8 +768,19 @@ was built and is exact, and it still loses: 131k plain 9.04 tok/s vs k=1 8.22, k
 Measured reason (2026-11-22): decode here is drive-*bandwidth*-bound (~1.05 GB/s either
 way), not latency-bound, and consecutive tokens route to mostly different experts, so a
 k-row verify reads ~k times the experts (+17% MB/token at k=1, +49% at k=3). Speculation
-would only pay at a much higher hit rate or with fewer bytes per miss. Kept, opt-in.
-The lever left for V2-2 is bytes per token: a low-bit cold-expert tier (P2-3), in progress.
+would only pay at a much higher hit rate or with fewer bytes per miss.
+
+**MTP status: parked — good to have, not needed now (decided 2026-11-22).** The code stays
+in the tree, opt-in and tested (`tests/mtp_spec.rs`), and costs nothing when unused; no
+further work on it is planned. Revisit it only if decode stops being bandwidth-bound —
+e.g. after a hit-rate or bytes-per-miss change lands — since that is the one condition
+under which it would pay. The MTP weights in `target/ornith35b/mtp/` (1.6 GB) can be
+deleted if disk is needed; they are re-fetchable (`bench/CHECKPOINTS.md`).
+
+The lever left for V2-2 is bytes per token: a low-bit cold-expert tier (P2-3). Its quality
+measurement was started (the 35B's experts packed to 3/2-bit for a paired-NLL matrix) and
+stopped unfinished with the MTP workstream; projected best case for 3-bit alone is ~13 ->
+15 tok/s at 131k, so it does not reach 20 by itself. Not in progress.
 
 Bugs found and fixed on the way: `KvCache::len()` read layer 0 (a GDN layer on the 35B, so
 always 0, which made `truncate_cache` a silent no-op); a handled `cudaMalloc` failure left
