@@ -205,3 +205,33 @@ pub(super) fn release_mirrors() {
         }
     }
 }
+
+/// Forget the device copies keyed by the host tensor at `(ptr, len)`: its bf16
+/// and f32 mirrors and its 4-bit registration, each freed unless another key (an
+/// alias, like a tied `lm_head`) still points at the same allocation.
+///
+/// The maps are keyed by host address, so an entry that outlives its tensor is a
+/// trap: the allocator hands the address to the next tensor of the same length,
+/// and the dispatch then multiplies that tensor by the dead one's weights. A
+/// `Model` calls this for every tensor it owns when it is dropped.
+pub fn forget(ptr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let key = (ptr, len);
+    for m in [mirror(), mirror_b()] {
+        let gone = m.lock().expect("mirror lock").remove(&key);
+        if let Some(p) = gone {
+            let shared = mirror().lock().expect("mirror lock").values().any(|&v| v == p)
+                || mirror_b().lock().expect("mirror lock").values().any(|&v| v == p);
+            if !shared {
+                unsafe { wg_release(p as *mut u8) }
+            }
+        }
+    }
+    let q4 = super::kernels::q4_map().lock().expect("q4 lock").remove(&key);
+    if let Some(d) = q4 {
+        super::free_ptr(d.q);
+        super::free_ptr(d.s);
+    }
+}

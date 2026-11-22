@@ -14,18 +14,31 @@
 //! * `kv` — the device KV mirror, for long-context decode.
 //! * `prof` — where the time goes, by category.
 
+pub mod dev;
 mod ffi;
 mod kernels;
 mod kv;
 mod mirror;
+mod prefill;
 mod prof;
 
 pub use kernels::{
-    gemv, gemv_bf16, q4_gemv, q4_gemv_batch, q4_gemv_batch_x, q4_gemv_expert, q4_matvec,
+    gemm_min_rows, gemv, gemv_bf16, matmul, matmul_bf16, q4_gemm, q4_gemm_expert, q4_gemv,
+    q4_gemv_batch, q4_gemv_batch_x, q4_gemv_expert, q4_matvec,
     q4_matvec_bf16, q4_register, q4_register_bf16,
 };
-pub use kv::{attn_bytes, attn_decode};
-pub use mirror::{alias, resident, resident_bytes, to_bf16, upload, upload_bf16, upload_bf16_raw};
+pub use kv::{
+    attn_bytes, attn_decode, attn_kernel_ms, kv_append_device, kv_decode_append, kv_decode_append_next, kv_plan,
+    kv_plan_tokens, kv_reserve, kv_view, mirror_bytes, set_attn_kernel, DevKvView,
+};
+pub use prefill::{
+    attn_prefill, attn_prefill_mirror, attn_prefill_with, expert_mlp_q4_dev, experts_mlp_q4,
+    experts_mlp_q4_acc, gdn_layer_prefill, gdn_layer_runs, gqa_layer_prefill, gqa_layer_runs,
+    kv_append_rows, q4_device_of, Q4Dev,
+    gdn_prefill, gdn_prefill_with, grouped_launches, moe_begin, moe_end, prefill_min_rows,
+    prefill_release, router_gemm, HostPin,
+};
+pub use mirror::{alias, forget, resident, resident_bytes, to_bf16, upload, upload_bf16, upload_bf16_raw};
 pub use prof::{
     prof_names, prof_totals, PROF_BATCH, PROF_BATCH_X, PROF_BF16, PROF_CATS, PROF_COPY, PROF_F32,
     PROF_Q4_DENSE, PROF_Q4_EXPERT,
@@ -117,4 +130,28 @@ pub fn release_all() {
     mirror::release_mirrors();
     kernels::release_q4();
     kv::attn_release();
+    prefill::prefill_release();
+}
+
+#[cfg(test)]
+mod tests {
+    /// A failed allocation is handled by its caller (it returns `None` and the
+    /// caller falls back), so it must not linger in CUDA's last-error slot and
+    /// make the next, successful, sync report failure. That is what turned a
+    /// handled "no room for the KV mirror" into a panic in the GatedDeltaNet
+    /// state readback when decoding past the planned context.
+    #[test]
+    fn a_failed_allocation_does_not_poison_the_next_sync() {
+        if !super::init() {
+            return; // no device: nothing to poison
+        }
+        assert!(super::dev::sync(), "the device must be healthy before the test");
+        // 64 TiB: no card has it, so this fails with cudaErrorMemoryAllocation.
+        assert!(super::alloc(1usize << 46).is_none(), "a 64 TiB allocation succeeded");
+        assert!(
+            super::dev::sync(),
+            "a handled allocation failure was reported by the next sync: {}",
+            super::last_error()
+        );
+    }
 }

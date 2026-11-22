@@ -310,6 +310,129 @@ pub fn gemv(
     });
 }
 
+/// Input rows handled per pass over a weight row, at most.
+const GEMM_NB: usize = 16;
+
+/// [`gemv`] for `n` input rows at once: `out[i*rows + r] = row r . xs[i]`.
+///
+/// The point is the weight read. `n` calls to [`gemv`] stream the whole matrix
+/// `n` times; this streams it once per block of up to [`GEMM_NB`] input rows,
+/// with the block held in cache while each weight row's nibbles are decoded
+/// once and applied to every input in it. Each output is the same sum in the
+/// same order as [`row_dot`], so the result is bit-identical to `n` gemv calls.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm(
+    q: &[u8],
+    s: &[f32],
+    rows: usize,
+    cols: usize,
+    group: usize,
+    xs: &[f32],
+    n: usize,
+    out: &mut [f32],
+    threads: usize,
+) {
+    let row_bytes = cols / 2;
+    let ng = cols.div_ceil(group);
+    assert_eq!(q.len(), rows * row_bytes, "q shape");
+    assert!(s.len() >= rows * ng, "scale shape");
+    assert!(xs.len() >= n * cols, "input shape");
+    assert!(out.len() >= n * rows, "output shape");
+    assert!(cols % 2 == 0, "odd cols");
+    if n == 0 || rows == 0 {
+        return;
+    }
+    // Keep the input block around half a P-core's L2.
+    let nb = ((512 * 1024) / (cols * 4)).clamp(1, GEMM_NB);
+    let tile = |r0: usize, r1: usize, dst: &mut [f32], ld: usize, roff: usize| {
+        let mut acc = [0.0f32; GEMM_NB];
+        let mut tot = [0.0f32; GEMM_NB];
+        for b0 in (0..n).step_by(nb) {
+            let bn = nb.min(n - b0);
+            for r in r0..r1 {
+                let qr = &q[r * row_bytes..(r + 1) * row_bytes];
+                let sr = &s[r * ng..(r + 1) * ng];
+                row_dot_multi(qr, sr, cols, group, &xs[b0 * cols..(b0 + bn) * cols], bn, &mut acc, &mut tot);
+                for i in 0..bn {
+                    dst[(b0 + i) * ld + (r - roff)] = tot[i];
+                }
+            }
+        }
+    };
+    let t = threads.clamp(1, rows);
+    if t <= 1 || rows * cols * n < 1 << 16 {
+        tile(0, rows, out, rows, 0);
+        return;
+    }
+    let per = rows.div_ceil(t);
+    let parts: Vec<(usize, usize, Vec<f32>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..rows)
+            .step_by(per)
+            .map(|r0| {
+                let r1 = (r0 + per).min(rows);
+                let tile = &tile;
+                sc.spawn(move || {
+                    let mut buf = vec![0.0f32; n * (r1 - r0)];
+                    tile(r0, r1, &mut buf, r1 - r0, r0);
+                    (r0, r1, buf)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("q4 gemm worker")).collect()
+    });
+    for (r0, r1, buf) in parts {
+        let w = r1 - r0;
+        for i in 0..n {
+            out[i * rows + r0..i * rows + r1].copy_from_slice(&buf[i * w..(i + 1) * w]);
+        }
+    }
+}
+
+/// [`row_dot`] against `bn` inputs (`xs` is `bn` rows of `cols`), each nibble
+/// decoded once. Per input, the additions happen in exactly `row_dot`'s order.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn row_dot_multi(
+    q: &[u8],
+    s: &[f32],
+    cols: usize,
+    group: usize,
+    xs: &[f32],
+    bn: usize,
+    acc: &mut [f32; GEMM_NB],
+    tot: &mut [f32; GEMM_NB],
+) {
+    let ng = cols.div_ceil(group);
+    tot[..bn].fill(0.0);
+    for g in 0..ng {
+        let lo = g * group;
+        let hi = (lo + group).min(cols);
+        let sc = s[g];
+        acc[..bn].fill(0.0);
+        let mut j = lo;
+        while j < hi {
+            let b = q[j / 2];
+            let wl = NIBBLE[(b & 0xF) as usize];
+            let wh = NIBBLE[(b >> 4) as usize];
+            if j + 1 < hi {
+                for i in 0..bn {
+                    let x = &xs[i * cols..];
+                    acc[i] += wl * x[j];
+                    acc[i] += wh * x[j + 1];
+                }
+            } else {
+                for i in 0..bn {
+                    acc[i] += wl * xs[i * cols + j];
+                }
+            }
+            j += 2;
+        }
+        for i in 0..bn {
+            tot[i] += acc[i] * sc;
+        }
+    }
+}
+
 /// One row's dot product, group by group.
 ///
 /// The inner loop is byte-at-a-time on purpose: it is twice the work of a
@@ -371,6 +494,40 @@ pub fn view<'a>(blob: &'a [u8], l: &Layout) -> BlobRef<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemm_is_bit_identical_to_n_gemvs() {
+        // Odd group tail (cols not a multiple of group) and n past one block.
+        for &(rows, cols, group, n) in &[(37usize, 96usize, 32usize, 1usize), (64, 200, 64, 21), (300, 512, 128, 40)] {
+            let mut st = 7u64;
+            let mut rnd = || {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 33) as f32) / 4.3e9 - 0.25
+            };
+            let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+            let xs: Vec<f32> = (0..n * cols).map(|_| rnd()).collect();
+            let ng = cols.div_ceil(group);
+            let mut q = vec![0u8; rows * cols / 2];
+            let mut s = vec![0.0f32; rows * ng];
+            for r in 0..rows {
+                quantize_row(
+                    &w[r * cols..(r + 1) * cols],
+                    group,
+                    &mut q[r * cols / 2..(r + 1) * cols / 2],
+                    &mut s[r * ng..(r + 1) * ng],
+                );
+            }
+            for threads in [1, 4] {
+                let mut got = vec![0.0f32; n * rows];
+                gemm(&q, &s, rows, cols, group, &xs, n, &mut got, threads);
+                for i in 0..n {
+                    let mut want = vec![0.0f32; rows];
+                    gemv(&q, &s, rows, cols, group, &xs[i * cols..(i + 1) * cols], &mut want, 1);
+                    assert_eq!(&got[i * rows..(i + 1) * rows], &want[..], "row {i} ({rows}x{cols}/g{group}, t{threads})");
+                }
+            }
+        }
+    }
 
     fn sample(rows: usize, cols: usize, seed: f32) -> Vec<f32> {
         (0..rows * cols)

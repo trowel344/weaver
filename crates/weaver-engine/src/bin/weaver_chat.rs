@@ -293,7 +293,7 @@ fn main() {
     if let Some(t) = kv_tier.as_mut() {
         let mut ctx = ids.clone();
         ctx.extend_from_slice(&fed);
-        match t.put(&conv_id, std::mem::take(&mut model.cache), ctx) {
+        match t.put(&conv_id, model.take_cache(), ctx) {
             Ok(tier) => {
                 let st = t.stats();
                 eprintln!(

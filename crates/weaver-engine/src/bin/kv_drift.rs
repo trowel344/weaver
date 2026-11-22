@@ -288,8 +288,8 @@ fn main() {
     // only sets it.
     if let Some(w) = &args.width {
         let name = w.trim().to_ascii_lowercase();
-        if !matches!(name.as_str(), "f32" | "f16" | "bf16") {
-            eprintln!("kv-drift: --width wants f32, f16 or bf16 (got {w})");
+        if !matches!(name.as_str(), "f32" | "f16" | "bf16" | "i8" | "i4" | "k8v4") {
+            eprintln!("kv-drift: --width wants f32, f16, bf16 or i8 (got {w})");
             std::process::exit(2);
         }
         std::env::set_var("WEAVER_KV_WIDTH", &name);
@@ -337,7 +337,7 @@ fn main() {
     });
     let mut model = loaded.model;
     let cfg = model.cfg.clone();
-    let width = model.cache.width();
+    let width = model.cache_width();
     println!(
         "kv width in effect: {}   (dense {} layers, vocab {}, {} experts, top {})",
         width.name(),

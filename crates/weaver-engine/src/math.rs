@@ -42,25 +42,60 @@ pub fn threads() -> usize {
 /// Below this many multiply-adds, spawning threads costs more than it saves.
 const PAR_MIN: usize = 1 << 17;
 
-/// Dot product, four accumulators so the compiler can issue two FMAs at once.
+/// `a * b + c`, fused when the target has FMA (`.cargo/config.toml` builds for
+/// the host CPU), and the plain two-op form otherwise — never a libm call.
+#[inline(always)]
+pub fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(target_feature = "fma")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_feature = "fma"))]
+    {
+        a * b + c
+    }
+}
+
+/// Lanes per step of [`dot`]: two 8-wide AVX registers, so two independent FMA
+/// chains are in flight and the loop is not bound by one chain's latency.
+const DOT_LANES: usize = 16;
+
+/// Dot product, sixteen accumulators so the compiler can keep two AVX2 FMA
+/// chains in flight. The summation order is fixed (lane-wise, then a pairwise
+/// fold, then the tail), so results do not depend on threading.
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    let mut s = [0.0f32; 4];
-    let ca = a.chunks_exact(4);
-    let cb = b.chunks_exact(4);
+    let mut s = [0.0f32; DOT_LANES];
+    let ca = a.chunks_exact(DOT_LANES);
+    let cb = b.chunks_exact(DOT_LANES);
     let (ra, rb) = (ca.remainder(), cb.remainder());
     for (x, y) in ca.zip(cb) {
-        s[0] += x[0] * y[0];
-        s[1] += x[1] * y[1];
-        s[2] += x[2] * y[2];
-        s[3] += x[3] * y[3];
+        for j in 0..DOT_LANES {
+            s[j] = fmadd(x[j], y[j], s[j]);
+        }
     }
     let mut tail = 0.0;
     for (x, y) in ra.iter().zip(rb) {
-        tail += x * y;
+        tail = fmadd(*x, *y, tail);
     }
-    s[0] + s[1] + s[2] + s[3] + tail
+    let mut w = DOT_LANES / 2;
+    while w > 0 {
+        for j in 0..w {
+            s[j] += s[j + w];
+        }
+        w /= 2;
+    }
+    s[0] + tail
+}
+
+/// `y += a * x`, fused where the target allows.
+#[inline]
+pub fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    debug_assert_eq!(x.len(), y.len());
+    for (yi, xi) in y.iter_mut().zip(x) {
+        *yi = fmadd(a, *xi, *yi);
+    }
 }
 
 /// `out[r] = dot(w[r*cols..(r+1)*cols], x)`, plus optional bias.
@@ -709,6 +744,282 @@ pub fn matvec_w(w: &W, rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>
     }
 }
 
+/// Input rows handled per pass over a weight row, at most.
+const MM_NB: usize = 16;
+
+/// How many input rows to hold in cache per pass: about half a P-core's L2.
+fn mm_block(cols: usize) -> usize {
+    ((512 * 1024) / (cols.max(1) * 4)).clamp(1, MM_NB)
+}
+
+/// The host side of a batched projection, split over weight rows.
+///
+/// `tile(r0, r1, dst, ld)` fills `dst[i*ld + (r - r0)]` for `r0 <= r < r1` and
+/// every input `i`. Each thread writes its own tile, scattered back afterwards
+/// (`n * rows` copies against `n * rows * cols` multiply-adds).
+fn mm_rows<F>(rows: usize, cols: usize, n: usize, out: &mut [f32], tile: F)
+where
+    F: Fn(usize, usize, &mut [f32], usize) + Sync,
+{
+    let t = threads().min(rows);
+    if t <= 1 || rows * cols * n < PAR_MIN {
+        tile(0, rows, out, rows);
+        return;
+    }
+    let per = rows.div_ceil(t);
+    let parts: Vec<(usize, usize, Vec<f32>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..rows)
+            .step_by(per)
+            .map(|r0| {
+                let r1 = (r0 + per).min(rows);
+                let tile = &tile;
+                s.spawn(move || {
+                    let mut buf = vec![0.0f32; n * (r1 - r0)];
+                    tile(r0, r1, &mut buf, r1 - r0);
+                    (r0, r1, buf)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("matmul worker")).collect()
+    });
+    for (r0, r1, buf) in parts {
+        let w = r1 - r0;
+        for i in 0..n {
+            out[i * rows + r0..i * rows + r1].copy_from_slice(&buf[i * w..(i + 1) * w]);
+        }
+    }
+}
+
+/// The batched device paths: every input row in one tensor-core GEMM, when the
+/// weight lives on the card in a form the GEMM reads (4-bit, or bf16) and the
+/// batch is at least [`crate::gpu::gemm_min_rows`] long.
+///
+/// `false` means nothing ran, and the per-row dispatch below decides. The
+/// results are not bit-identical to the per-row GEMV — the tensor cores take
+/// fp16 inputs — and the bound they meet is in `gpu/cuda/kernels.rs`.
+/// Rows per device GEMM call. The staging buffers (pinned host and device)
+/// are sized by the call, so an 8k-token prefill chunk through an 8192-wide
+/// projection would otherwise stage 256 MiB each way on a card whose expert
+/// cache leaves a few hundred MiB free. `WEAVER_GEMM_ROWS` overrides.
+///
+/// 512, not 1024: measured on the 35B at a 4k-token chunk, 1024 rows of the
+/// attention out-projection's staging did not fit beside the prefill buffers,
+/// so the call fell back to one GEMV per row (3.36 s against 0.86 s over an
+/// 8k prefill) and left an out-of-memory error behind for the next launch.
+fn gpu_batch_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("WEAVER_GEMM_ROWS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(512)
+    })
+}
+
+/// [`gpu_batch_one`] over sub-batches of [`gpu_batch_rows`]. All or nothing:
+/// a refusal part-way leaves `out` to be overwritten by the caller's host path.
+fn gpu_batch(w: &W, rows: usize, cols: usize, xs: &[f32], n: usize, bias: Option<&[f32]>, out: &mut [f32]) -> bool {
+    let sub = gpu_batch_rows();
+    if n <= sub {
+        return gpu_batch_one(w, rows, cols, xs, n, bias, out);
+    }
+    let mut r0 = 0;
+    while r0 < n {
+        let m = sub.min(n - r0);
+        if !gpu_batch_one(w, rows, cols, &xs[r0 * cols..(r0 + m) * cols], m, bias, &mut out[r0 * rows..(r0 + m) * rows]) {
+            return false;
+        }
+        r0 += m;
+    }
+    true
+}
+
+fn gpu_batch_one(w: &W, rows: usize, cols: usize, xs: &[f32], n: usize, bias: Option<&[f32]>, out: &mut [f32]) -> bool {
+    match w {
+        W::F32(v) => crate::gpu::matmul(v, rows, cols, xs, n, bias, out),
+        W::Bf16(v) => crate::gpu::matmul_bf16(v, rows, cols, xs, n, bias, out),
+        W::Q4(q) => {
+            if n < crate::gpu::gemm_min_rows() {
+                return false;
+            }
+            let Some((dq, ds)) = q.device() else { return false };
+            let permuted: Option<Vec<f32>> = (!q.perm.is_empty()).then(|| {
+                let mut p = vec![0.0f32; n * cols];
+                for i in 0..n {
+                    let x = &xs[i * cols..(i + 1) * cols];
+                    for (k, &c) in q.perm.iter().enumerate() {
+                        p[i * cols + k] = x[c as usize];
+                    }
+                }
+                p
+            });
+            let xv = permuted.as_deref().unwrap_or(&xs[..n * cols]);
+            if !crate::gpu::q4_gemm(dq, ds, rows, cols, q.group, xv, n, None, out) {
+                return false;
+            }
+            for i in 0..n {
+                add_bias(&mut out[i * rows..(i + 1) * rows], rows, bias);
+            }
+            true
+        }
+    }
+}
+
+/// The device paths `matvec_w` would take for this weight, tried on one row.
+///
+/// `true` means the row was computed on the card, so the rest should go there
+/// too; `false` means nothing ran and the host path owns the whole batch. The
+/// order of the attempts is `matvec_w`'s own, so which processor computes a
+/// projection does not depend on whether it was called batched.
+fn gpu_row(w: &W, rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) -> bool {
+    match w {
+        W::F32(v) => {
+            (bias.is_none() && crate::gpu::q4_matvec(v, rows, cols, x, out))
+                || crate::gpu::gemv(v, rows, cols, x, bias, out)
+        }
+        W::Bf16(v) => {
+            (bias.is_none() && crate::gpu::q4_matvec_bf16(v, rows, cols, x, out))
+                || crate::gpu::gemv_bf16(v, rows, cols, x, bias, out)
+        }
+        W::Q4(q) => {
+            let Some((dq, ds)) = q.device() else { return false };
+            let permuted = q.permuted_input(x);
+            let xv = permuted.as_deref().unwrap_or(x);
+            if crate::gpu::q4_gemv(dq, ds, rows, cols, q.group, xv, out) {
+                add_bias(out, rows, bias);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// `matvec` over `n` input rows: `out[i*rows + r] = w[r] . xs[i] (+ bias[r])`.
+///
+/// Prefill used to call `matvec` once per token, which streams the whole weight
+/// matrix from memory once per token. This reads each weight row once per block
+/// of input rows held in cache. Every output is `dot(row, x)` exactly as
+/// `matvec` computes it, so the results are bit-identical to `n` calls; only
+/// the number of times the weights cross the memory bus changes.
+pub fn matmul(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    xs: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    assert_eq!(w.len(), rows * cols, "matmul weight shape");
+    assert!(xs.len() >= n * cols, "matmul input shape");
+    assert!(out.len() >= n * rows, "matmul output too small");
+    if n == 0 {
+        return;
+    }
+    if n > 1 && crate::gpu::matmul(w, rows, cols, xs, n, bias, out) {
+        return;
+    }
+    if n == 1 || (bias.is_none() && crate::gpu::q4_matvec(w, rows, cols, &xs[..cols], &mut out[..rows]))
+        || crate::gpu::gemv(w, rows, cols, &xs[..cols], bias, &mut out[..rows])
+    {
+        // Decode, or a weight the card holds: the per-row path, unchanged.
+        let start = if n == 1 { 0 } else { 1 };
+        for i in start..n {
+            matvec(w, rows, cols, &xs[i * cols..(i + 1) * cols], bias, &mut out[i * rows..(i + 1) * rows]);
+        }
+        return;
+    }
+    let nb = mm_block(cols);
+    mm_rows(rows, cols, n, out, |r0, r1, dst, ld| {
+        for b0 in (0..n).step_by(nb) {
+            let bn = nb.min(n - b0);
+            for r in r0..r1 {
+                let row = &w[r * cols..(r + 1) * cols];
+                let b = bias.map_or(0.0, |b| b[r]);
+                for i in b0..b0 + bn {
+                    dst[i * ld + (r - r0)] = dot(row, &xs[i * cols..(i + 1) * cols]) + b;
+                }
+            }
+        }
+    });
+}
+
+/// [`matmul`] for a possibly-narrowed weight: [`matvec_w`] over `n` rows.
+///
+/// A weight the card holds runs row by row on the card exactly as before. On
+/// the host each weight row is read (and for bf16 widened, for q4 decoded)
+/// once per block of inputs, and every output is the same sum in the same order
+/// as `matvec_w`'s host path.
+pub fn matmul_w(
+    w: &W,
+    rows: usize,
+    cols: usize,
+    xs: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    assert_eq!(w.len(), rows * cols, "matmul weight shape");
+    assert!(xs.len() >= n * cols, "matmul input shape");
+    assert!(out.len() >= n * rows, "matmul output too small");
+    if n == 0 {
+        return;
+    }
+    if n > 1 && gpu_batch(w, rows, cols, xs, n, bias, out) {
+        return;
+    }
+    if n == 1 || gpu_row(w, rows, cols, &xs[..cols], bias, &mut out[..rows]) {
+        let start = if n == 1 { 0 } else { 1 };
+        for i in start..n {
+            matvec_w(w, rows, cols, &xs[i * cols..(i + 1) * cols], bias, &mut out[i * rows..(i + 1) * rows]);
+        }
+        return;
+    }
+    match w {
+        W::F32(v) => matmul(v, rows, cols, xs, n, bias, out),
+        W::Bf16(v) => {
+            let nb = mm_block(cols);
+            mm_rows(rows, cols, n, out, |r0, r1, dst, ld| {
+                let mut row = vec![0.0f32; cols];
+                for b0 in (0..n).step_by(nb) {
+                    let bn = nb.min(n - b0);
+                    for r in r0..r1 {
+                        for (o, h) in row.iter_mut().zip(&v[r * cols..(r + 1) * cols]) {
+                            *o = bf16_to_f32(*h);
+                        }
+                        let b = bias.map_or(0.0, |b| b[r]);
+                        for i in b0..b0 + bn {
+                            dst[i * ld + (r - r0)] = dot(&row, &xs[i * cols..(i + 1) * cols]) + b;
+                        }
+                    }
+                }
+            });
+        }
+        W::Q4(q) => q4_host_matmul(q, xs, n, bias, out),
+    }
+}
+
+/// The host side of [`matmul_w`] for a 4-bit weight: the input put in the
+/// payload's column order, then [`weaver_pager::q4::gemm`].
+fn q4_host_matmul(q: &Q4Weight, xs: &[f32], n: usize, bias: Option<&[f32]>, out: &mut [f32]) {
+    let (rows, cols) = (q.rows, q.cols);
+    let permuted: Option<Vec<f32>> = (!q.perm.is_empty()).then(|| {
+        let mut p = vec![0.0f32; n * cols];
+        for i in 0..n {
+            let x = &xs[i * cols..(i + 1) * cols];
+            for (k, &c) in q.perm.iter().enumerate() {
+                p[i * cols + k] = x[c as usize];
+            }
+        }
+        p
+    });
+    let xv = permuted.as_deref().unwrap_or(&xs[..n * cols]);
+    weaver_pager::q4::gemm(&q.q, &q.s, rows, cols, q.group, xv, n, out, threads());
+    if bias.is_some() {
+        for i in 0..n {
+            add_bias(&mut out[i * rows..(i + 1) * rows], rows, bias);
+        }
+    }
+}
+
 /// The q4 kernel has no bias add, so a biased projection gets its bias here.
 /// It is `rows` adds against a matvec that just did `rows * cols` multiplies.
 #[inline]
@@ -732,6 +1043,114 @@ mod tests {
         matvec(&w, 2, 3, &x, Some(&[0.25, -0.5]), &mut out);
         assert!((out[0] - (0.5 - 2.0 + 6.0 + 0.25)).abs() < 1e-6);
         assert!((out[1] - (2.0 - 5.0 + 12.0 - 0.5)).abs() < 1e-6);
+    }
+
+    fn lcg(seed: u64) -> impl FnMut() -> f32 {
+        let mut s = seed;
+        move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / 4.3e9 - 0.25
+        }
+    }
+
+    /// A q4 weight quantized from `w`, optionally with a column permutation.
+    fn q4_of(w: &[f32], rows: usize, cols: usize, group: usize, permute: bool) -> Q4Weight {
+        let perm: Vec<u16> = if permute { (0..cols as u16).rev().collect() } else { Vec::new() };
+        let ng = cols.div_ceil(group);
+        let mut q = vec![0u8; rows * cols / 2];
+        let mut s = vec![0.0f32; rows * ng];
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for k in 0..cols {
+                row[k] = w[r * cols + if permute { perm[k] as usize } else { k }];
+            }
+            weaver_pager::q4::quantize_row(&row, group, &mut q[r * cols / 2..(r + 1) * cols / 2], &mut s[r * ng..(r + 1) * ng]);
+        }
+        Q4Weight::with_perm(q, s, rows, cols, group, perm)
+    }
+
+    /// `matmul_w` against `n` calls of `matvec_w`, for every storage kind, with
+    /// and without bias, at shapes that use one block, several blocks, and the
+    /// threaded split. The host paths are the same sums in the same order, so
+    /// the comparison is exact.
+    #[test]
+    fn matmul_w_matches_n_matvec_w_for_every_width() {
+        // (rows, cols, n): tiny, past one input block, threaded, and a
+        // wide-cols shape where the block shrinks to a few rows.
+        let shapes = [(5usize, 8usize, 1usize), (24, 64, 37), (256, 512, 20), (40, 40000, 7)];
+        for &(rows, cols, n) in &shapes {
+            let mut rnd = lcg((rows * 131 + cols) as u64);
+            let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+            let xs: Vec<f32> = (0..n * cols).map(|_| rnd()).collect();
+            let bias: Vec<f32> = (0..rows).map(|_| rnd()).collect();
+            let mut kinds: Vec<(&str, W)> = vec![
+                ("f32", W::F32(w.clone())),
+                ("bf16", W::Bf16(w.iter().map(|x| crate::gpu::to_bf16(*x)).collect())),
+            ];
+            // With a card, a q4 weight uploads itself on first use and both
+            // sides of this comparison become the same per-row kernel, and
+            // that kernel's staging buffers are process-wide: running it here
+            // races the other GPU tests. The host batch is pinned instead by
+            // `q4_host_matmul_matches_the_host_gemv` and the pager's own test.
+            if !cfg!(cuda) {
+                kinds.push(("q4", W::Q4(q4_of(&w, rows, cols, 32.min(cols), false))));
+                kinds.push(("q4-perm", W::Q4(q4_of(&w, rows, cols, 32.min(cols), true))));
+            }
+            // A biased call on a card build uploads the bias (`gpu::gemv` mirrors
+            // it even for a weight that is not resident), which is a real CUDA
+            // copy and races the other GPU tests; on a card build the biased
+            // host path is pinned by `q4_host_matmul_matches_the_host_gemv`.
+            let biases: &[Option<&[f32]>] =
+                if cfg!(cuda) { &[None] } else { &[None, Some(&bias[..])] };
+            for (name, wk) in &kinds {
+                for &b in biases {
+                    let mut got = vec![0.0f32; n * rows];
+                    matmul_w(wk, rows, cols, &xs, n, b, &mut got);
+                    for i in 0..n {
+                        let mut want = vec![0.0f32; rows];
+                        matvec_w(wk, rows, cols, &xs[i * cols..(i + 1) * cols], b, &mut want);
+                        assert_eq!(
+                            &got[i * rows..(i + 1) * rows],
+                            &want[..],
+                            "{name} {rows}x{cols} n={n} bias={} row {i}",
+                            b.is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The host 4-bit batch, called directly: on a build with a card,
+    /// `matmul_w` hands a q4 weight to the device, so this is the test that
+    /// the host batch is exercised at all there.
+    #[test]
+    fn q4_host_matmul_matches_the_host_gemv() {
+        let (rows, cols, n, group) = (48usize, 256usize, 19usize, 64usize);
+        let mut rnd = lcg(99);
+        let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+        let xs: Vec<f32> = (0..n * cols).map(|_| rnd()).collect();
+        let bias: Vec<f32> = (0..rows).map(|_| rnd()).collect();
+        for permute in [false, true] {
+            let q = q4_of(&w, rows, cols, group, permute);
+            let mut got = vec![0.0f32; n * rows];
+            q4_host_matmul(&q, &xs, n, Some(&bias), &mut got);
+            for i in 0..n {
+                let x = &xs[i * cols..(i + 1) * cols];
+                let px = q.permuted_input(x);
+                let mut want = vec![0.0f32; rows];
+                weaver_pager::q4::gemv(&q.q, &q.s, rows, cols, group, px.as_deref().unwrap_or(x), &mut want, 1);
+                add_bias(&mut want, rows, Some(&bias));
+                assert_eq!(&got[i * rows..(i + 1) * rows], &want[..], "perm={permute} row {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_with_no_rows_is_a_no_op() {
+        let w = W::F32(vec![1.0; 6]);
+        let mut out: Vec<f32> = Vec::new();
+        matmul_w(&w, 2, 3, &[], 0, None, &mut out);
     }
 
     #[test]
@@ -994,6 +1413,138 @@ mod tests {
         bf16_row_to_f32(&all, &mut dst);
         for (h, d) in all.iter().zip(&dst) {
             assert_eq!(d.to_bits(), bf16_to_f32(*h).to_bits(), "bf16 {h:#06x}");
+        }
+    }
+
+    /// The tensor-core GEMM against the exact host product, per output, within
+    /// the bound its numerics promise.
+    ///
+    /// The q4 weight enters the tensor core exactly (integer nibbles, f32 scale
+    /// applied after), the bf16 weight enters exactly for any normal fp16 value,
+    /// and each activation is rounded to fp16 once after an exact power-of-two
+    /// scale: at most `2^-11` relative. So `|got - want| <= 2^-11 * sum|w x|`,
+    /// plus f32 accumulation (`~cols * 2^-24` of the same sum, taken generously
+    /// as `cols * 2^-23`). A wrong fragment layout, scale offset or tail guard
+    /// misses this by orders of magnitude, not by a rounding.
+    ///
+    /// Shapes are ragged on purpose: 200 rows is not a multiple of the 64-row
+    /// tile and n = 17, 70 and 130 are not multiples of the 64-token tile (and all
+    /// sit above the default `gemm_min_rows`, so the GEMM is what runs).
+    #[cfg(cuda)]
+    #[test]
+    fn gpu_gemm_matches_host_within_the_fp16_bound() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP gpu_gemm_matches_host_within_the_fp16_bound: no CUDA device");
+            return;
+        }
+        let (rows, cols, group) = (200usize, 256usize, 128usize);
+        let mut rnd = lcg(77);
+        let wf: Vec<f32> = (0..rows * cols).map(|_| rnd() * 0.2).collect();
+        let bias: Vec<f32> = (0..rows).map(|_| rnd()).collect();
+        let wb: Vec<u16> = wf.iter().map(|&v| f32_to_bf16(v)).collect();
+        assert!(crate::gpu::upload_bf16_raw(&wb), "bf16 mirror: {}", crate::gpu::last_error());
+        let tol = |abs_sum: f32| (2f32.powi(-11) + cols as f32 * 2f32.powi(-23)) * abs_sum + 1e-6;
+
+        for permute in [false, true] {
+            let q = q4_of(&wf, rows, cols, group, permute);
+            assert!(q.device().is_some(), "q4 upload: {}", crate::gpu::last_error());
+            let wq = W::Q4(q);
+            for n in [17usize, 70, 130] {
+                // Activations with a wide magnitude spread, as real ones have.
+                let xs: Vec<f32> = (0..n * cols).map(|i| rnd() * if i % 17 == 0 { 300.0 } else { 1.0 }).collect();
+                for b in [None, Some(&bias[..])] {
+                    let mut got = vec![0.0f32; n * rows];
+                    assert!(gpu_batch(&wq, rows, cols, &xs, n, b, &mut got), "q4 gemm refused: {}", crate::gpu::last_error());
+                    let W::Q4(q) = &wq else { unreachable!() };
+                    let mut row = vec![0.0f32; cols];
+                    let mut worst = 0.0f32;
+                    for r in 0..rows {
+                        q.dequant_row(r, &mut row);
+                        for t in 0..n {
+                            let x = &xs[t * cols..(t + 1) * cols];
+                            let want: f64 = row.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>()
+                                + b.map_or(0.0, |b| b[r] as f64);
+                            let abs: f32 = row.iter().zip(x).map(|(a, b)| (a * b).abs()).sum();
+                            let err = (got[t * rows + r] as f64 - want).abs() as f32;
+                            assert!(err <= tol(abs), "q4 perm={permute} n={n} r={r} t={t}: err {err} > {}", tol(abs));
+                            worst = worst.max(err / abs.max(1e-30));
+                        }
+                    }
+                    eprintln!("gemm q4 perm={permute} n={n} bias={}: worst err / sum|wx| = {worst:.2e}", b.is_some());
+                }
+            }
+        }
+
+        // Moved, not cloned: the mirror is keyed by the buffer's address, and a
+        // Vec's buffer does not move with the Vec.
+        let wbw = W::Bf16(wb);
+        let W::Bf16(wb) = &wbw else { unreachable!() };
+        for n in [17usize, 70, 130] {
+            let xs: Vec<f32> = (0..n * cols).map(|_| rnd()).collect();
+            let mut got = vec![0.0f32; n * rows];
+            assert!(gpu_batch(&wbw, rows, cols, &xs, n, Some(&bias), &mut got), "bf16 gemm refused: {}", crate::gpu::last_error());
+            let mut worst = 0.0f32;
+            for r in 0..rows {
+                let row: Vec<f32> = wb[r * cols..(r + 1) * cols].iter().map(|&h| bf16_to_f32(h)).collect();
+                for t in 0..n {
+                    let x = &xs[t * cols..(t + 1) * cols];
+                    let want: f64 = row.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() + bias[r] as f64;
+                    let abs: f32 = row.iter().zip(x).map(|(a, b)| (a * b).abs()).sum();
+                    let err = (got[t * rows + r] as f64 - want).abs() as f32;
+                    assert!(err <= tol(abs), "bf16 n={n} r={r} t={t}: err {err} > {}", tol(abs));
+                    worst = worst.max(err / abs.max(1e-30));
+                }
+            }
+            eprintln!("gemm bf16 n={n}: worst err / sum|wx| = {worst:.2e}");
+        }
+    }
+
+    /// GEMM against `n` per-row GEMVs on the card, at the projection shapes the
+    /// real models run. An instrument, not a gate: `WEAVER_GEMM_BENCH=1 cargo
+    /// test --release gemm_vs_gemv_probe -- --nocapture --test-threads=1`.
+    #[cfg(cuda)]
+    #[test]
+    fn gemm_vs_gemv_probe() {
+        if std::env::var("WEAVER_GEMM_BENCH").ok().as_deref() != Some("1") || !crate::gpu::init() {
+            return;
+        }
+        let mut rnd = lcg(5);
+        for (rows, cols) in [(2048usize, 2048usize), (4864, 896), (896, 4864), (768, 2048)] {
+            let wf: Vec<f32> = (0..rows * cols).map(|_| rnd() * 0.1).collect();
+            let wb: Vec<u16> = wf.iter().map(|&v| f32_to_bf16(v)).collect();
+            let q = q4_of(&wf, rows, cols, 128, false);
+            let (dq, ds) = q.device().expect("q4 upload");
+            assert!(crate::gpu::upload_bf16_raw(&wb));
+            for n in [2usize, 4, 8, 16, 64, 128, 512] {
+                let xs: Vec<f32> = (0..n * cols).map(|_| rnd()).collect();
+                let mut out = vec![0.0f32; n * rows];
+                let time = |f: &mut dyn FnMut()| {
+                    f();
+                    let reps = 5;
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..reps {
+                        f();
+                    }
+                    t0.elapsed().as_secs_f64() * 1e3 / reps as f64
+                };
+                let q4_gemv = time(&mut || {
+                    for i in 0..n {
+                        assert!(crate::gpu::q4_gemv(dq, ds, rows, cols, 128, &xs[i * cols..(i + 1) * cols], &mut out[i * rows..(i + 1) * rows]));
+                    }
+                });
+                let q4_gemm = time(&mut || assert!(crate::gpu::q4_gemm(dq, ds, rows, cols, 128, &xs, n, None, &mut out)));
+                let bf_gemv = time(&mut || {
+                    for i in 0..n {
+                        assert!(crate::gpu::gemv_bf16(&wb, rows, cols, &xs[i * cols..(i + 1) * cols], None, &mut out[i * rows..(i + 1) * rows]));
+                    }
+                });
+                let bf_gemm = time(&mut || assert!(crate::gpu::matmul_bf16(&wb, rows, cols, &xs, n, None, &mut out)));
+                eprintln!(
+                    "PROBE gemm {rows:>5}x{cols:<5} n={n:>3}: q4 gemv {q4_gemv:8.3} ms  gemm {q4_gemm:8.3} ms ({:5.1}x) | bf16 gemv {bf_gemv:8.3} ms  gemm {bf_gemm:8.3} ms ({:5.1}x)",
+                    q4_gemv / q4_gemm,
+                    bf_gemv / bf_gemm
+                );
+            }
         }
     }
 }

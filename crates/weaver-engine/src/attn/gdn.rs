@@ -51,6 +51,49 @@ fn l2norm(v: &mut [f32]) {
     }
 }
 
+// Per-row recurrent-state checkpoints for speculative verification.
+//
+// A GatedDeltaNet layer cannot be rolled back: its state has already absorbed
+// every row it saw. A verifier that runs `k + 1` rows and may keep fewer needs
+// the state after each kept prefix, so while checkpointing is on, every row but
+// the last leaves a copy of `(conv, state)` here, keyed by the layer cache's
+// address. Off by default: an ordinary prefill copies nothing.
+thread_local! {
+    static CHECKPOINTS: std::cell::RefCell<Option<std::collections::HashMap<usize, Vec<(Vec<f32>, Vec<f32>)>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn checkpoint(cache: &LayerCache) {
+    CHECKPOINTS.with(|c| {
+        if let Some(m) = c.borrow_mut().as_mut() {
+            let key = cache as *const LayerCache as usize;
+            m.entry(key).or_default().push((cache.conv.clone(), cache.state.clone()));
+        }
+    });
+}
+
+/// Start (`true`) or stop (`false`) recording per-row GDN checkpoints on this
+/// thread. Starting clears whatever was recorded before.
+pub fn checkpoints(on: bool) {
+    CHECKPOINTS.with(|c| *c.borrow_mut() = if on { Some(Default::default()) } else { None });
+}
+
+/// Restore `cache` to the state it had after row `row` of the last recorded
+/// forward. `false` when there is no such checkpoint (e.g. `row` was the last
+/// row, whose state is the current one).
+pub fn restore(cache: &mut LayerCache, row: usize) -> bool {
+    CHECKPOINTS.with(|c| {
+        let b = c.borrow();
+        let Some(m) = b.as_ref() else { return false };
+        let key = cache as *const LayerCache as usize;
+        let Some(v) = m.get(&key) else { return false };
+        let Some((conv, state)) = v.get(row) else { return false };
+        cache.conv.clone_from(conv);
+        cache.state.clone_from(state);
+        true
+    })
+}
+
 impl Gdn {
     pub(super) fn forward(&self, cfg: &ArchConfig, cache: &mut LayerCache, x: &[f32], n: usize) -> Vec<f32> {
         let hidden = cfg.hidden;
@@ -83,12 +126,78 @@ impl Gdn {
         // the rows are gathered here and handed over in one go.
         let mut collected = vec![0.0f32; n * vd];
 
+        // The in-projections read only `x`, not the recurrent state, so they
+        // run for the whole batch up front: each weight is read once per block
+        // of rows instead of once per row. Only the scan below is sequential.
+        let mut mixed_all = vec![0.0f32; n * conv_dim];
+        let mut z_all = vec![0.0f32; n * vd];
+        let mut b_all = vec![0.0f32; n * nvh];
+        let mut a_all = vec![0.0f32; n * nvh];
+        // A long batch, outside calibration (which needs the intermediates on
+        // the host), with the three big projections at 4 bits on the card: the
+        // whole layer runs there and only the result comes home.
+        if n >= crate::gpu::prefill_min_rows() && crate::calib::capture(|_| true).is_none() {
+            let dev = (
+                crate::gpu::q4_device_of(&self.in_qkv, conv_dim, hidden),
+                crate::gpu::q4_device_of(&self.in_z, vd, hidden),
+                crate::gpu::q4_device_of(&self.out_proj, hidden, vd),
+            );
+            if let (Some(q), Some(zw), Some(o)) = dev {
+                let tp = std::time::Instant::now();
+                math::matmul_w(&self.in_b, nvh, hidden, x, n, None, &mut b_all);
+                math::matmul_w(&self.in_a, nvh, hidden, x, n, None, &mut a_all);
+                let mut hist_buf = cache.conv.clone();
+                if crate::gpu::gdn_layer_prefill(
+                    x, n, hidden, q, zw, o, &mut hist_buf, &self.conv, &b_all, &a_all, &self.a_log,
+                    &self.dt_bias, &self.norm, &mut cache.state, conv_dim, taps, nkh, nvh, dk, dv,
+                    cfg.rms_eps, &mut res,
+                ) {
+                    cache.conv = hist_buf;
+                    crate::pftrace::add(1, tp);
+                    return res;
+                }
+            }
+        }
+        let tp = std::time::Instant::now();
+        math::matmul_w(&self.in_qkv, conv_dim, hidden, x, n, None, &mut mixed_all);
+        math::matmul_w(&self.in_z, vd, hidden, x, n, None, &mut z_all);
+        math::matmul_w(&self.in_b, nvh, hidden, x, n, None, &mut b_all);
+        math::matmul_w(&self.in_a, nvh, hidden, x, n, None, &mut a_all);
+        crate::pftrace::add(0, tp);
+        let tp = std::time::Instant::now();
+
+        // A long batch runs the whole scan on the card: the conv, the delta rule
+        // and the gated norm, one block per value head. `z_all` comes back as the
+        // gated output, the state is advanced in place, and the conv history is
+        // rolled forward here exactly as the host loop would.
+        if n >= crate::gpu::prefill_min_rows()
+            && crate::gpu::gdn_prefill(
+                &mixed_all, &cache.conv, &self.conv, &mut z_all, &b_all, &a_all, &self.a_log,
+                &self.dt_bias, &self.norm, &mut cache.state, n, conv_dim, taps, nkh, nvh, dk, dv,
+                cfg.rms_eps,
+            )
+        {
+            crate::pftrace::add(1, tp);
+            let tp = std::time::Instant::now();
+            if hist > 0 {
+                // The last `hist` pre-conv frames, as the host loop leaves them.
+                let tail = &mixed_all[(n - n.min(hist)) * conv_dim..n * conv_dim];
+                let keep = hist - tail.len() / conv_dim;
+                let mut frames = cache.conv[(hist - keep) * conv_dim..].to_vec();
+                frames.extend_from_slice(tail);
+                cache.conv = frames;
+            }
+            math::matmul_w(&self.out_proj, hidden, vd, &z_all, n, None, &mut res);
+            crate::pftrace::add(2, tp);
+            crate::calib::capture(|s| s.attn_out(&z_all, n));
+            return res;
+        }
+
         for r in 0..n {
-            let xr = &x[r * hidden..(r + 1) * hidden];
-            math::matvec_w(&self.in_qkv, conv_dim, hidden, xr, None, &mut mixed);
-            math::matvec_w(&self.in_z, vd, hidden, xr, None, &mut z);
-            math::matvec_w(&self.in_b, nvh, hidden, xr, None, &mut b);
-            math::matvec_w(&self.in_a, nvh, hidden, xr, None, &mut a);
+            mixed.copy_from_slice(&mixed_all[r * conv_dim..(r + 1) * conv_dim]);
+            z.copy_from_slice(&z_all[r * vd..(r + 1) * vd]);
+            b.copy_from_slice(&b_all[r * nvh..(r + 1) * nvh]);
+            a.copy_from_slice(&a_all[r * nvh..(r + 1) * nvh]);
 
             // Causal depthwise conv. `frames` holds the last `taps-1` pre-conv
             // projections plus the current one, so this is HF's left-padded
@@ -172,10 +281,13 @@ impl Gdn {
             }
 
             collected[r * vd..(r + 1) * vd].copy_from_slice(&o);
-            math::matvec_w(
-                &self.out_proj, hidden, vd, &o, None, &mut res[r * hidden..(r + 1) * hidden],
-            );
+            // Speculative verification: keep the state after every row but the
+            // last, so a rejected tail can be undone (see [`checkpoints`]).
+            if r + 1 < n {
+                checkpoint(cache);
+            }
         }
+        math::matmul_w(&self.out_proj, hidden, vd, &collected, n, None, &mut res);
         crate::calib::capture(|s| s.attn_out(&collected, n));
         res
     }
@@ -184,7 +296,9 @@ impl Gdn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attn::fixtures::{basis, gdn, gdn_cfg};
+    use crate::attn::fixtures::{basis, gdn, gdn_cfg, wb};
+    use crate::cfg::ArchConfig;
+    use crate::math::W;
     use crate::attn::LayerCache;
 
     /// One token from a zero state has a closed form: the state after the update
@@ -242,6 +356,189 @@ mod tests {
         for (i, (g, w)) in got.iter().zip(&want_h).enumerate() {
             assert!((g - w).abs() < 1e-5, "token 0 dim {i}: {g} vs closed form {w}");
         }
+    }
+
+    /// A GDN layer of the given shape, pseudo-random weights.
+    fn gdn_of(hidden: usize, nkh: usize, dk: usize, nvh: usize, dv: usize, taps: usize) -> (ArchConfig, Gdn) {
+        let mut c = gdn_cfg();
+        c.hidden = hidden;
+        c.lin_k_heads = nkh;
+        c.lin_k_dim = dk;
+        c.lin_v_heads = nvh;
+        c.lin_v_dim = dv;
+        c.lin_conv = taps;
+        let (kd, vd) = (nkh * dk, nvh * dv);
+        let cd = 2 * kd + vd;
+        let g = Gdn {
+            in_qkv: wb(cd * hidden, 3),
+            in_z: wb(vd * hidden, 5),
+            in_b: wb(nvh * hidden, 7),
+            in_a: wb(nvh * hidden, 11),
+            conv: basis(cd * taps, 13),
+            dt_bias: basis(nvh, 17),
+            a_log: basis(nvh, 19),
+            norm: basis(dv, 23),
+            out_proj: wb(hidden * vd, 29),
+        };
+        (c, g)
+    }
+
+    /// A long batch takes the device scan; one token at a time stays on the
+    /// host. The two must agree on every output and on the state they leave,
+    /// across two batches (so the state and conv history the device hands
+    /// back are what the second batch starts from), at the 35B's head shape
+    /// (128 x 128, 2:1 grouping, 4 taps) and at the tiny fixture's.
+    #[test]
+    fn device_gdn_prefill_matches_stepwise_host() {
+        if !crate::gpu::init() || crate::gpu::prefill_min_rows() > 100 {
+            return;
+        }
+        for &(hidden, nkh, dk, nvh, dv, taps) in
+            &[(64usize, 2usize, 128usize, 4usize, 128usize, 4usize), (8, 2, 4, 2, 4, 2)]
+        {
+            let (c, g) = gdn_of(hidden, nkh, dk, nvh, dv, taps);
+            let lens = [130usize, 100];
+            let total: usize = lens.iter().sum();
+            let x: Vec<f32> = (0..total).flat_map(|t| basis(hidden, 1000 + t as u64)).collect();
+
+            let mut dev = LayerCache::default();
+            let mut got = Vec::new();
+            let mut at = 0;
+            for &n in &lens {
+                got.extend(g.forward(&c, &mut dev, &x[at * hidden..(at + n) * hidden], n));
+                at += n;
+            }
+
+            let mut host = LayerCache::default();
+            let mut want = Vec::new();
+            for t in 0..total {
+                want.extend(g.forward(&c, &mut host, &x[t * hidden..(t + 1) * hidden], 1));
+            }
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-3);
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst <= 1e-4 * scale, "dk {dk}: outputs differ by {worst} (scale {scale})");
+            let sworst =
+                dev.state.iter().zip(&host.state).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(sworst < 1e-4, "dk {dk}: states differ by {sworst}");
+            assert_eq!(dev.conv, host.conv, "dk {dk}: conv history");
+        }
+    }
+
+    /// Timing probe: the device scan at the 35B's shape. Prints, asserts
+    /// nothing. `WEAVER_GDN_BENCH=1 cargo test --release gdn_device_probe -- --nocapture`
+    #[test]
+    fn gdn_device_probe() {
+        if std::env::var_os("WEAVER_GDN_BENCH").is_none() || !crate::gpu::init() {
+            return;
+        }
+        let (nkh, dk, nvh, dv, taps) = (16usize, 128usize, 32usize, 128usize, 4usize);
+        let cd = 2 * nkh * dk + nvh * dv;
+        let n = 2048;
+        let mixed = basis(n * cd, 41);
+        let hist = basis((taps - 1) * cd, 43);
+        let conv = basis(cd * taps, 47);
+        let z = basis(n * nvh * dv, 53);
+        let (b, a) = (basis(n * nvh, 59), basis(n * nvh, 61));
+        let (a_log, dt_bias, norm) = (basis(nvh, 67), basis(nvh, 71), basis(dv, 73));
+        for &sub in &[256usize, 1024, 2048] {
+            for _ in 0..2 {
+                let mut zo = z.clone();
+                let mut state = vec![0.0f32; nvh * dk * dv];
+                let t = std::time::Instant::now();
+                assert!(crate::gpu::gdn_prefill_with(
+                    &mixed, &hist, &conv, &mut zo, &b, &a, &a_log, &dt_bias, &norm, &mut state, n,
+                    cd, taps, nkh, nvh, dk, dv, 1e-6, sub,
+                ));
+                eprintln!("GDNPROBE n {n} sub {sub}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+
+    /// The whole layer on the card (projections at 4 bits, conv, scan, gated
+    /// norm, out-projection) against the host fed one token at a time over the
+    /// same 4-bit device copies, at the 35B's head shape, across two batches so
+    /// the state and conv history it hands back are what the next starts from.
+    /// The device GEMMs round their inputs to fp16 (2^-11 relative) where the
+    /// one-row path does not, hence a relative bar rather than f32 rounding.
+    #[test]
+    fn device_gdn_layer_matches_stepwise_host() {
+        if !crate::gpu::init() || crate::gpu::prefill_min_rows() > 100 {
+            return;
+        }
+        let (hidden, nkh, dk, nvh, dv, taps) = (64usize, 2usize, 128usize, 4usize, 128usize, 4usize);
+        let (c, g) = gdn_of(hidden, nkh, dk, nvh, dv, taps);
+        // The 4-bit registry is keyed by host address: freeing these weights
+        // (even by a failed assertion unwinding) would let a later test's
+        // tensor reuse an address and inherit their device copy. The engine
+        // never frees a registered weight; neither may this test.
+        let g: &'static Gdn = Box::leak(Box::new(g));
+        let (kd, vd) = (nkh * dk, nvh * dv);
+        let cd = 2 * kd + vd;
+        for (w, rows, cols) in [(&g.in_qkv, cd, hidden), (&g.in_z, vd, hidden), (&g.out_proj, hidden, vd)] {
+            let W::F32(v) = w else { panic!("fixture weights are f32") };
+            assert!(crate::gpu::q4_register(v, rows, cols), "4-bit copy refused");
+        }
+        let lens = [130usize, 100];
+        let total: usize = lens.iter().sum();
+        let x: Vec<f32> = (0..total).flat_map(|t| basis(hidden, 3000 + t as u64)).collect();
+        let r0 = crate::gpu::gdn_layer_runs();
+        let mut dev = LayerCache::default();
+        let mut got = Vec::new();
+        let mut at = 0;
+        for &n in &lens {
+            got.extend(g.forward(&c, &mut dev, &x[at * hidden..(at + n) * hidden], n));
+            at += n;
+        }
+        assert_eq!(crate::gpu::gdn_layer_runs() - r0, lens.len() as u64, "the device layer did not run");
+        let mut host = LayerCache::default();
+        let mut want = Vec::new();
+        for t in 0..total {
+            want.extend(g.forward(&c, &mut host, &x[t * hidden..(t + 1) * hidden], 1));
+        }
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-3);
+        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst <= 5e-3 * scale, "outputs differ by {worst} (scale {scale})");
+        let sscale = host.state.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-3);
+        let sworst = dev.state.iter().zip(&host.state).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(sworst <= 5e-3 * sscale, "states differ by {sworst} (scale {sscale})");
+        // The conv history is the last pre-conv projection rows, which the
+        // device computes from fp16 inputs and the one-row path does not.
+        let cscale = host.conv.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-3);
+        let cworst = dev.conv.iter().zip(&host.conv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(dev.conv.len(), host.conv.len(), "conv history length");
+        assert!(cworst <= 5e-3 * cscale, "conv history differs by {cworst} (scale {cscale})");
+    }
+
+    /// Sub-batches only move the state through the host between launches, an
+    /// exact copy, so cutting a batch into pieces must change nothing at all.
+    #[test]
+    fn device_gdn_sub_batches_are_exact() {
+        if !crate::gpu::init() {
+            return;
+        }
+        let (nkh, dk, nvh, dv, taps) = (2usize, 128usize, 4usize, 128usize, 4usize);
+        let cd = 2 * nkh * dk + nvh * dv;
+        let n = 150;
+        let mixed = basis(n * cd, 41);
+        let hist = basis((taps - 1) * cd, 43);
+        let conv = basis(cd * taps, 47);
+        let z = basis(n * nvh * dv, 53);
+        let (b, a) = (basis(n * nvh, 59), basis(n * nvh, 61));
+        let (a_log, dt_bias, norm) = (basis(nvh, 67), basis(nvh, 71), basis(dv, 73));
+        let run = |sub: usize| {
+            let mut zo = z.clone();
+            let mut state = basis(nvh * dk * dv, 79);
+            let ok = crate::gpu::gdn_prefill_with(
+                &mixed, &hist, &conv, &mut zo, &b, &a, &a_log, &dt_bias, &norm, &mut state, n, cd,
+                taps, nkh, nvh, dk, dv, 1e-6, sub,
+            );
+            assert!(ok, "device gdn refused: {}", crate::gpu::last_error());
+            (zo, state)
+        };
+        let whole = run(1000);
+        let cut = run(37);
+        assert_eq!(whole.0, cut.0, "outputs");
+        assert_eq!(whole.1, cut.1, "state");
     }
 
     /// `forward(&[t0,t1,t2])` must equal three single-token calls. That is the

@@ -189,12 +189,23 @@ fn qwen3_5_hybrid_checkpoint_loads_and_decodes() {
     assert!(d < 1e-5, "decode vs prefill differ by {d}");
 
     // The linear layer carries state and no KV cache; the full layer the reverse.
-    let linear = &l3.model.cache.layers[0];
+    let cache = l3.model.cache();
+    let linear = &cache.layers[0];
     assert_eq!(linear.state.len(), NVH * DKD * DVD, "GDN state not allocated");
     assert!(linear.k.is_empty(), "linear layer must not grow a KV cache");
-    let full = &l3.model.cache.layers[1];
+    let full = &cache.layers[1];
     assert_eq!(full.k.len(), tok.len() * NKV * HD, "full layer KV cache size");
     assert!(full.state.is_empty());
+
+    // Layer 0 is the linear one, and it never advances `len`. The context
+    // length must still be the number of positions held, and a rewind must be
+    // refused (GDN state cannot be undone) rather than "succeed" as a no-op.
+    assert_eq!(l3.model.cache_len(), tok.len(), "hybrid cache_len read the GDN layer");
+    assert!(
+        !l3.model.truncate_cache(c.n_layers, 2),
+        "truncating a hybrid must be refused, not silently skipped"
+    );
+    assert_eq!(l3.model.cache_len(), tok.len(), "a refused truncate must not touch the cache");
 
     std::fs::remove_dir_all(&dir).ok();
 }

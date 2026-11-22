@@ -395,6 +395,17 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
     } else {
         "oneshot"
     };
+    // And so is the head's width: the head is 27% of a small model's
+    // parameters, and whether it is quantized changes the payload. Leaving it
+    // out of the key meant a run with the head at f32 could hand its payload
+    // to a run that wanted the head quantized.
+    let head = match std::env::var("WEAVER_HEAD_BITS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(0) => "h0",
+        _ => "h4",
+    };
     let search = if std::env::var("WEAVER_SCALE_SEARCH")
         .map(|v| v != "0")
         .unwrap_or(true)
@@ -404,7 +415,7 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
         "n"
     };
     model_dir.join(format!(
-        "dense_q4-{samples}x{seqlen}g{group}{act}d{damp:.4}{search}{seq}.wvq4"
+        "dense_q4-{samples}x{seqlen}g{group}{act}d{damp:.4}{search}{seq}{head}.wvq4"
     ))
 }
 

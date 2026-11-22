@@ -22,7 +22,8 @@
 use std::sync::{Mutex, OnceLock};
 
 use super::ffi::{
-    wg_gemv, wg_gemv_bf16, wg_gemv_q4, wg_gemv_q4_batch, wg_gemv_q4_batch_x,
+    wg_gemm_bf16, wg_gemm_q4, wg_gemv, wg_gemv_bf16, wg_gemv_q4, wg_gemv_q4_batch,
+    wg_gemv_q4_batch_x,
 };
 use super::mirror::{lookup, lookup_f32, mirror, mirror_b, upload};
 use super::prof::{prof_add, PROF_BATCH, PROF_BATCH_X, PROF_BF16, PROF_F32, PROF_Q4_DENSE, PROF_Q4_EXPERT};
@@ -468,5 +469,203 @@ pub(super) fn release_q4() {
     for (_, d) in q4_map().lock().expect("q4 lock").drain() {
         super::free_ptr(d.q);
         super::free_ptr(d.s);
+    }
+}
+
+// --- batched projections: many tokens, one weight (prefill) -------------------
+//
+// The per-row entry points above are a launch, two copies and a stream sync per
+// token. These take all `n` tokens of a prefill in one call: one copy in, one
+// tensor-core GEMM, one copy out, and the weight read once per 64 tokens instead
+// of once per token. The arithmetic is fp16 x fp16 -> f32 on the tensor cores,
+// so the results agree with the GEMV to a bound (`2^-11` of `sum |w x|`, see the
+// kernel's header in weaver_gpu.cu) rather than bit for bit — which is why
+// decode (`n == 1`) never comes here, and why below [`gemm_min_rows`] the GEMV
+// still runs.
+
+/// Input rows at which a batched projection goes to the tensor-core GEMM.
+///
+/// `WEAVER_GEMM_MIN=0` turns the GEMM off (every row back on the GEMV); any
+/// other value moves the threshold. The default is the crossover measured by
+/// `gemm_vs_gemv_probe`.
+pub fn gemm_min_rows() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        match std::env::var("WEAVER_GEMM_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => usize::MAX,
+            Some(n) => n.max(2),
+            None => GEMM_MIN_DEFAULT,
+        }
+    })
+}
+
+/// Measured with `gemm_vs_gemv_probe` (2026-11-17, one session, noisy box): the
+/// GEMM overtakes `n` GEMVs between n = 4 and n = 16 depending on shape — wide
+/// rows win earliest (4864x896: 1.5x at n=4), a short tall weight latest (896x4864
+/// bf16: 0.9x at n=8, 1.6x at n=16, because 14 row tiles leave SMs idle). At 16 it
+/// wins on every shape measured, and by 5-8x from n = 64.
+const GEMM_MIN_DEFAULT: usize = 16;
+
+/// The device copy of `bias`, uploaded on first use: `Some(null)` for no bias,
+/// `None` when the upload failed.
+fn bias_dev(bias: Option<&[f32]>) -> Option<*const f32> {
+    match bias {
+        None => Some(std::ptr::null()),
+        Some(b) => lookup_f32(b).or_else(|| if upload(b) { lookup_f32(b) } else { None }),
+    }
+}
+
+fn gemm_ok(rows: usize, cols: usize, xs: &[f32], n: usize, out: &[f32]) -> bool {
+    n >= gemm_min_rows()
+        && rows > 0
+        && cols > 0
+        && cols % 32 == 0
+        && n.checked_mul(cols).is_some_and(|v| v <= i32::MAX as usize && xs.len() >= v)
+        && n.checked_mul(rows).is_some_and(|v| v <= i32::MAX as usize && out.len() >= v)
+        && super::init()
+}
+
+/// `out[t*rows + r] = dequant(w)[r] . xs[t] (+ bias[r])` for `t < n`, with the
+/// weight at 4 bits in VRAM (device addresses, the [`q4_gemv`] layout).
+#[allow(clippy::too_many_arguments)]
+pub fn q4_gemm(
+    w: u64,
+    scales: u64,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    xs: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> bool {
+    q4_gemm_cat(PROF_Q4_DENSE, w, scales, rows, cols, group, xs, n, bias, out)
+}
+
+/// [`q4_gemm`], counted as an expert projection.
+#[allow(clippy::too_many_arguments)]
+pub fn q4_gemm_expert(
+    w: u64,
+    scales: u64,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    xs: &[f32],
+    n: usize,
+    out: &mut [f32],
+) -> bool {
+    q4_gemm_cat(PROF_Q4_EXPERT, w, scales, rows, cols, group, xs, n, None, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q4_gemm_cat(
+    cat: usize,
+    w: u64,
+    scales: u64,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    xs: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> bool {
+    if w == 0 || scales == 0 || !group.is_power_of_two() || group % 32 != 0 {
+        return false;
+    }
+    if !gemm_ok(rows, cols, xs, n, out) {
+        return false;
+    }
+    let Some(bdev) = bias_dev(bias) else { return false };
+    let t0 = std::time::Instant::now();
+    let rc = unsafe {
+        wg_gemm_q4(
+            w as *const u8,
+            scales as *const f32,
+            rows as i32,
+            cols as i32,
+            group.trailing_zeros() as i32,
+            xs.as_ptr(),
+            n as i32,
+            out.as_mut_ptr(),
+            bdev,
+        )
+    };
+    prof_add(cat, t0.elapsed().as_nanos() as u64, n * rows);
+    rc == 0
+}
+
+fn bf16_gemm_dev(
+    dev: *const u16,
+    rows: usize,
+    cols: usize,
+    xs: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> bool {
+    if !gemm_ok(rows, cols, xs, n, out) {
+        return false;
+    }
+    let Some(bdev) = bias_dev(bias) else { return false };
+    let t0 = std::time::Instant::now();
+    let rc = unsafe {
+        wg_gemm_bf16(dev, rows as i32, cols as i32, xs.as_ptr(), n as i32, out.as_mut_ptr(), bdev)
+    };
+    prof_add(PROF_BF16, t0.elapsed().as_nanos() as u64, n * rows);
+    rc == 0
+}
+
+pub(super) fn q4_dev_of(key: (usize, usize), rows: usize, cols: usize) -> Option<Q4Dev> {
+    let m = q4_map().lock().expect("q4 lock");
+    m.get(&key).copied().filter(|d| d.rows == rows && d.cols == cols)
+}
+
+/// The batched form of [`q4_matvec`] then [`gemv`]: the device copies a host
+/// f32 weight can have, tried in the order the per-row dispatch tries them. A
+/// weight mirrored at f32 (the `WEAVER_GPU_F32=1` parity mode) is not taken
+/// here, so it stays on its exact per-row kernel.
+pub fn matmul(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    xs: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> bool {
+    if bias.is_none() {
+        if let Some(d) = q4_dev_of((w.as_ptr() as usize, w.len()), rows, cols) {
+            return q4_gemm(d.q, d.s, rows, cols, d.group, xs, n, None, out);
+        }
+    }
+    match lookup(w) {
+        Some(dev) => bf16_gemm_dev(dev as *const u16, rows, cols, xs, n, bias, out),
+        None => false,
+    }
+}
+
+/// [`matmul`] for a host tensor held as bf16.
+pub fn matmul_bf16(
+    w: &[u16],
+    rows: usize,
+    cols: usize,
+    xs: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> bool {
+    if bias.is_none() {
+        if let Some(d) = q4_dev_of((w.as_ptr() as usize, w.len()), rows, cols) {
+            return q4_gemm(d.q, d.s, rows, cols, d.group, xs, n, None, out);
+        }
+    }
+    let dev = {
+        let m = mirror_b().lock().expect("mirror lock");
+        m.get(&(w.as_ptr() as usize, w.len())).copied()
+    };
+    match dev {
+        Some(dev) => bf16_gemm_dev(dev as *const u16, rows, cols, xs, n, bias, out),
+        None => false,
     }
 }

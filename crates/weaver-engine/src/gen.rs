@@ -71,9 +71,49 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn unit(&mut self) -> f32 {
+    pub fn unit(&mut self) -> f32 {
         ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
     }
+}
+
+/// The distribution the sampler draws from: temperature, then top-p, then
+/// normalized.
+///
+/// [`sample`] picks a token out of this distribution; the speculative verifier
+/// needs the distribution itself, because the rejection rule compares two of
+/// them pointwise. The two are the same distribution — `sample`'s ordering
+/// decides which token a given draw maps to, not how likely each token is.
+pub fn distribution(logits: &[f32], cfg: &GenConfig) -> Vec<f32> {
+    if cfg.temperature <= 0.0 {
+        // Greedy is a point mass on the maximum. Writing it out as a vector
+        // keeps the verifier's arithmetic the same in both modes.
+        let mut p = vec![0.0f32; logits.len()];
+        p[argmax(logits) as usize] = 1.0;
+        return p;
+    }
+    let mut p: Vec<f32> = logits.iter().map(|&l| l / cfg.temperature).collect();
+    math::softmax_inplace(&mut p);
+
+    // Top-p: keep the smallest set whose mass reaches `top_p`.
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    idx.sort_unstable_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut cum = 0.0f32;
+    let mut keep = 0usize;
+    for (rank, &i) in idx.iter().enumerate() {
+        cum += p[i];
+        keep = rank + 1;
+        if cum >= cfg.top_p {
+            break;
+        }
+    }
+    let total: f32 = idx[..keep].iter().map(|&i| p[i]).sum();
+    let mut out = vec![0.0f32; p.len()];
+    if total > 0.0 {
+        for &i in &idx[..keep] {
+            out[i] = p[i] / total;
+        }
+    }
+    out
 }
 
 pub fn sample(logits: &[f32], cfg: &GenConfig, rng: &mut Rng) -> u32 {
@@ -137,7 +177,7 @@ pub fn resume_prefix(
         Some((cache, ctx))
             if !ctx.is_empty() && ctx.len() < prompt.len() && prompt[..ctx.len()] == ctx[..] =>
         {
-            model.cache = cache;
+            model.set_cache(cache);
             ctx.len()
         }
         _ => {
@@ -169,12 +209,11 @@ pub fn generate_with(
         logits = model.forward(&[tok], experts);
     }
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-    let n_layers = model.cache.layers.len();
     let mut context = prompt.to_vec();
     context.extend_from_slice(&tokens[..tokens.len().saturating_sub(1)]);
     // The cache must cover exactly `context`; if this drifts, the next resume
     // would prefill from the wrong position and still look plausible.
-    debug_assert_eq!(model.cache.len(), context.len(), "kv cache and stored context disagree");
+    debug_assert_eq!(model.cache_len(), context.len(), "kv cache and stored context disagree");
     Generation {
         paging: experts.stats(),
         ms_per_token: elapsed / cfg.max_new.max(1) as f64,
@@ -183,7 +222,7 @@ pub fn generate_with(
         context,
         // Replace rather than take: a `Model` with no cache layers cannot run a
         // step at all, and the caller may well decode again after parking this.
-        cache: std::mem::replace(&mut model.cache, KvCache::new(n_layers, 0)),
+        cache: model.take_cache(),
     }
 }
 

@@ -1,9 +1,15 @@
 //! `weaver` CLI.
 //!
 //! ```text
+//! weaver [--model DIR]                  # boot, setup, then interactive chat
+//! weaver --prompt TEXT [--max 128]
+//! weaver serve [--model DIR] [--port 8080]   # OpenAI-compatible endpoint
 //! weaver inspect <checkpoint-dir>
 //! weaver generate <checkpoint-dir> [--ids 1,2,3] [--max 16] [--temp 0.8] [--paged SLOTS]
 //! ```
+//!
+//! With no subcommand `weaver` starts the terminal chat loop
+//! (`weaver_engine::chat`), which also auto-detects a resident checkpoint.
 //!
 //! `--paged N` packs the checkpoint's experts into an `O_DIRECT` container and
 //! runs the forward pass with only `N` experts resident at a time.
@@ -19,9 +25,23 @@ use weaver_engine::moe::Mlp;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        help();
+    }
     let res = match args.first().map(|s| s.as_str()) {
-        Some("inspect") => args.get(1).map(|d| inspect(Path::new(d))).unwrap_or_else(usage),
-        Some("generate") => args.get(1).map(|d| generate_cmd(Path::new(d), &args[2..])).unwrap_or_else(usage),
+        // Bare `weaver` is the chat loop; its options can follow directly.
+        None => weaver_engine::chat::run(Vec::new()),
+        Some("chat") => weaver_engine::chat::run(args[1..].to_vec()),
+        Some("serve") => weaver_engine::chat::serve(args[1..].to_vec()),
+        Some(a) if a.starts_with('-') => weaver_engine::chat::run(args.clone()),
+        Some("inspect") => args
+            .get(1)
+            .map(|d| inspect(Path::new(d)).map_err(|e| e.to_string()))
+            .unwrap_or_else(usage),
+        Some("generate") => args
+            .get(1)
+            .map(|d| generate_cmd(Path::new(d), &args[2..]).map_err(|e| e.to_string()))
+            .unwrap_or_else(usage),
         _ => usage(),
     };
     if let Err(e) = res {
@@ -30,10 +50,26 @@ fn main() {
     }
 }
 
-fn usage() -> io::Result<()> {
+fn print_usage() {
     eprintln!(
-        "usage:\n  weaver inspect <dir>\n  weaver generate <dir> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]"
+        "usage:\n  \
+         weaver [chat] [OPTIONS]             setup screens, then interactive chat\n  \
+         weaver --prompt TEXT [OPTIONS]      one answer, then exit\n  \
+         weaver serve [OPTIONS]              OpenAI-compatible HTTP endpoint\n  \
+         weaver inspect <dir>\n  \
+         weaver generate <dir> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n\n\
+         chat options: weaver chat --help\n  \
+         serve options: --host ADDR --port N"
     );
+}
+
+fn help() -> ! {
+    print_usage();
+    std::process::exit(0)
+}
+
+fn usage() -> Result<(), String> {
+    print_usage();
     std::process::exit(2)
 }
 

@@ -32,6 +32,16 @@ use weaver_pager::store::Container;
 const MIB: f64 = (1 << 20) as f64;
 
 fn tokens_for(vocab: usize, n: usize) -> Vec<u32> {
+    // `WEAVER_A2_TOKENS=<file>`: whitespace-separated token ids of real text,
+    // teacher-forced in place of the synthetic stream. Routing on real text is
+    // what an instrument such as the lookahead probe needs to see.
+    if let Ok(path) = std::env::var("WEAVER_A2_TOKENS") {
+        let text = std::fs::read_to_string(&path).expect("read WEAVER_A2_TOKENS");
+        let ids: Vec<u32> = text.split_whitespace().map(|t| t.parse().expect("token id")).collect();
+        assert!(ids.len() >= n, "WEAVER_A2_TOKENS holds {} tokens, need {n}", ids.len());
+        assert!(ids.iter().all(|&t| (t as usize) < vocab), "token outside vocab");
+        return ids[..n].to_vec();
+    }
     (0..n).map(|i| ((i * 37 + 11) % vocab) as u32).collect()
 }
 
@@ -103,6 +113,24 @@ fn main() {
         );
     }
 
+    // The device decode's own buffers, before the expert cache takes the card:
+    // built lazily on the first step, they could find it full.
+    if gpu::resident() > 0 && model.prepare_device_decode() {
+        eprintln!("  device decode: engine ready ({:.0} MiB vram resident)", gpu::resident_bytes() as f64 / MIB);
+    }
+
+    // The device KV mirror for the planned context is reserved before the
+    // expert cache takes the card (see `Model::reserve_kv_mirrors`).
+    let reserved = model.reserve_kv_mirrors();
+    if reserved > 0 {
+        eprintln!(
+            "  kv mirror reserved: {:.0} MiB for {} tokens at {}",
+            reserved as f64 / MIB,
+            gpu::kv_plan_tokens(),
+            model.cache_width().name()
+        );
+    }
+
     // `auto` spends whatever VRAM the dense half did not take, minus slack for
     // the driver and for the user's other process (llama-server holds 1.1 GiB on
     // this box). Sizing right up to `free` makes the last `cudaMalloc`s fail.
@@ -112,7 +140,14 @@ fn main() {
                 // 256 MiB, not 512: with the dense half at 4 bits the cache is the
                 // thing worth spending VRAM on, and every MiB is half a slot — the
                 // difference between 5.09 and 5.40 GiB was 0.8 points of hit rate.
-                ((free as i64 - (256 << 20)).max(0) as usize) / layout.blob_bytes()
+                // Minus the device KV mirror the planned context will need.
+                weaver_engine::budget::expert_vram_bytes(
+                    free as i64,
+                    &c,
+                    gpu::kv_plan_tokens(),
+                    model.cache_width(),
+                    gpu::attn_bytes() as u64,
+                ) / layout.blob_bytes()
             }
             // No GPU: a host cache is a correctness path, not a speed one, and
             // 2.4 MB slots add up fast in RAM.
@@ -165,15 +200,25 @@ fn main() {
     // V2-B: speculative next-layer prefetch (`WEAVER_PREFETCH=m`, 0 = off). The
     // staging window comes out of the cache, so this trades `m` demand slots for
     // reads issued one layer early.
-    let prefetch_m: usize = std::env::var("WEAVER_PREFETCH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    //
+    // `WEAVER_PREFETCH=router[:m]` uses the router lookahead instead: layer L+1's
+    // router on the residual after layer L's attention. Its window defaults to two
+    // layers' worth of reads (2 x top_k), since a layer's staged blobs are held
+    // until that layer runs.
+    let pf = std::env::var("WEAVER_PREFETCH").unwrap_or_default();
+    let router_m: Option<usize> = pf.strip_prefix("router").map(|rest| {
+        rest.strip_prefix(':').and_then(|v| v.parse().ok()).unwrap_or(2 * c.top_k)
+    });
+    let prefetch_m: usize = if router_m.is_some() { 0 } else { pf.parse().unwrap_or(0) };
     let mut experts = experts.with_ram(ram_cap).with_prefetch(prefetch_m);
+    if let Some(m) = router_m {
+        experts = experts.with_router_prefetch(m);
+    }
     if experts.prefetch_slots() > 0 {
         eprintln!(
-            "  prefetch: {} staging slots, next-layer transition matrix trained online",
-            experts.prefetch_slots()
+            "  prefetch: {} staging slots, predictor: {}",
+            experts.prefetch_slots(),
+            if router_m.is_some() { "router lookahead" } else { "transition matrix" }
         );
     }
     eprintln!(
@@ -296,6 +341,54 @@ fn main() {
     if rss_probe {
         eprintln!("  rss after prefill: {:.0} MiB", rss_mib());
     }
+    // `WEAVER_A2_FAKE_CTX=N`: after the real prompt, append N synthetic positions
+    // to every full-attention layer's cache, at the cache's width, so the decode
+    // below runs at an N-token context: the host copy, the device mirror (sized
+    // by `WEAVER_CTX`'s plan), attention over N positions, and the expert cache
+    // shrunk by the mirror are all real. What is not real is the text: the
+    // keys are noise, so the attention pattern (and through it the routing) is
+    // not a real 128k document's. A real 128k prefill is the GPU prefill's job.
+    let fake_ctx: usize = std::env::var("WEAVER_A2_FAKE_CTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if fake_ctx > 0 {
+        let t = Instant::now();
+        let per = c.n_kv_heads * c.head_dim;
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move |amp: f32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 33) as f32) / 2.147e9 - 1.0) * amp
+        };
+        const CHUNK: usize = 2048;
+        let mut buf = vec![0.0f32; CHUNK * per];
+        for (i, l) in model.cache_mut().layers.iter_mut().enumerate() {
+            if c.layer_kind(i) == weaver_engine::cfg::LayerKind::Full {
+                let mut done = 0;
+                while done < fake_ctx {
+                    let n = CHUNK.min(fake_ctx - done);
+                    for x in buf[..n * per].iter_mut() {
+                        *x = rnd(1.5);
+                    }
+                    l.k.extend_f32(&buf[..n * per]);
+                    for x in buf[..n * per].iter_mut() {
+                        *x = rnd(0.5);
+                    }
+                    l.v.extend_f32(&buf[..n * per]);
+                    done += n;
+                }
+            }
+            l.len += fake_ctx;
+        }
+        eprintln!(
+            "  fake context: +{fake_ctx} positions ({} wide, {:.0} MiB host KV) in {:.1} s, rss {:.0} MiB",
+            model.cache_width().name(),
+            model.cache().bytes() as f64 / MIB,
+            t.elapsed().as_secs_f64(),
+            rss_mib()
+        );
+    }
+
     // Raw last-position logits, for comparing a resumed prefill against a full
     // one byte for byte instead of by eye.
     if let Ok(path) = std::env::var("WEAVER_A2_LOGITS") {
@@ -322,15 +415,98 @@ fn main() {
     let route0 = weaver_engine::moe::route_prof();
     let stage0 = weaver_engine::model::stage_prof();
     let t = Instant::now();
+    let hint0 = weaver_engine::lookahead::hint_ns();
     let mut fed: Vec<u32> = Vec::with_capacity(decode);
+    // Teacher-forced likelihood of the fed stream: the logits of step i-1 (the
+    // prefill's for i = 0) score the token fed at step i. Meaningful with
+    // `WEAVER_A2_TOKENS` (real text). `WEAVER_A2_ARGMAX_OUT=<path>` writes each
+    // step's top-1 (greedy: the generated ids) and `<path>.nll` the per-step NLL,
+    // so two runs can be compared token by token.
+    let defer0 = weaver_engine::defer::stats();
+    let mut nll = 0.0f64;
+    let mut prev = logits.clone();
+    let mut tops: Vec<u32> = Vec::with_capacity(decode);
+    let mut step_nlls: Vec<f64> = Vec::with_capacity(decode);
     for i in 0..decode {
         let tok = if greedy { next } else { stream[prompt + i] };
         fed.push(tok);
+        let m = prev.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let lse = m + prev.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln();
+        let step_nll = lse - prev[tok as usize] as f64;
+        nll += step_nll;
+        step_nlls.push(step_nll);
         let l = model.forward(&[tok], &mut experts);
         next = argmax(&l);
+        tops.push(next);
+        prev = l;
     }
     let dt = t.elapsed().as_secs_f64();
+    {
+        let n = decode.max(1) as f64;
+        println!("A2NLL mean_nll={:.6} ppl={:.4} tokens={decode}", nll / n, (nll / n).exp());
+        let d = weaver_engine::defer::stats();
+        if let Some(r) = weaver_engine::defer::rank_cut() {
+            println!(
+                "A2DEFER rank_cut={r} deferred_per_tok={:.3} dropped={} late_wait_ms_per_tok={:.3}",
+                (d.deferred - defer0.deferred) as f64 / n,
+                d.dropped - defer0.dropped,
+                (d.late_ns - defer0.late_ns) as f64 / 1e6 / n
+            );
+        }
+        if let Ok(path) = std::env::var("WEAVER_A2_ARGMAX_OUT") {
+            let ids = if greedy { &fed } else { &tops };
+            let s: Vec<String> = ids.iter().map(|t| t.to_string()).collect();
+            std::fs::write(&path, s.join(" ")).expect("write argmax");
+            let s: Vec<String> = step_nlls.iter().map(|v| format!("{v:.6}")).collect();
+            std::fs::write(format!("{path}.nll"), s.join(" ")).expect("write nll");
+        }
+    }
     let s = experts.stats();
+    {
+        let (n, total, sync, pager) = weaver_engine::devdec::prof();
+        if n > 0 {
+            let per = |ns: u64| ns as f64 / 1e6 / n as f64;
+            eprintln!(
+                "DEVDEC steps={n} ms_per_tok={:.2} blocked_on_device={:.2} pager={:.2} host_rest={:.2}",
+                per(total),
+                per(sync),
+                per(pager),
+                per(total.saturating_sub(sync + pager))
+            );
+            let g = weaver_engine::devdec::gpu_prof();
+            if g.iter().any(|&v| v > 0) {
+                let parts: Vec<String> = weaver_engine::devdec::GPU_STAGES
+                    .iter()
+                    .zip(g)
+                    .map(|(name, ns)| format!("{name}={:.2}", per(ns)))
+                    .collect();
+                eprintln!(
+                    "DEVDEC_GPU ms_per_tok total={:.2} {}",
+                    per(g[..weaver_engine::devdec::GPU_TOP].iter().sum()),
+                    parts.join(" ")
+                );
+            }
+        }
+    }
+    println!(
+        "A2LONG ctx={} kv_width={} kv_host_mib={:.0} kv_mirror_mib={:.0} plan_tokens={} rss_mib={:.0} vram_used_mib={:.0}",
+        model.cache_len(),
+        model.cache_width().name(),
+        model.cache().bytes() as f64 / MIB,
+        gpu::attn_bytes() as f64 / MIB,
+        gpu::kv_plan_tokens(),
+        rss_mib(),
+        gpu::mem_info().map(|(f, t)| (t - f) as f64 / MIB).unwrap_or(0.0),
+    );
+    if router_m.is_some() {
+        let ns = weaver_engine::lookahead::hint_ns() - hint0;
+        eprintln!("  router hint: {:.2} ms/token on the decode thread", ns as f64 / 1e6 / decode.max(1) as f64);
+    }
+    if weaver_engine::lookahead::enabled() {
+        let blob_mb = layout.blob_bytes() as f64 / MIB;
+        eprintln!("  blob {blob_mb:.3} MiB");
+        eprint!("{}", weaver_engine::lookahead::report(c.top_k, blob_mb));
+    }
 
     // Park this conversation's KV: `toks` plus everything the loop read is
     // exactly what the cache now holds.
@@ -341,7 +517,7 @@ fn main() {
         if rss_probe {
             eprintln!("  rss before park: {rss_before:.0} MiB, ctx {} tokens", ctx.len());
         }
-        match t.put(&conv, std::mem::take(&mut model.cache), ctx.clone()) {
+        match t.put(&conv, model.take_cache(), ctx.clone()) {
             Ok(tier) => {
                 let st = t.stats();
                 println!(

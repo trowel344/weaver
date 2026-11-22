@@ -70,10 +70,33 @@ extern "C" {
         x: *const f32,
         out: *mut f32,
     ) -> i32;
+    pub(crate) fn wg_gemm_q4(
+        w: *const u8,
+        scales: *const f32,
+        rows: i32,
+        cols: i32,
+        log2group: i32,
+        x: *const f32,
+        n: i32,
+        out: *mut f32,
+        bias: *const f32,
+    ) -> i32;
+    pub(crate) fn wg_gemm_bf16(
+        w: *const u16,
+        rows: i32,
+        cols: i32,
+        x: *const f32,
+        n: i32,
+        out: *mut f32,
+        bias: *const f32,
+    ) -> i32;
     pub(crate) fn wg_attn_decode(
         q: *const f32,
         kc: *const u8,
         vc: *const u8,
+        ks: *const u8,
+        vs: *const u8,
+        width: i32,
         len: i32,
         nh: i32,
         nkv: i32,
@@ -84,4 +107,148 @@ extern "C" {
         gated: i32,
         out: *mut f32,
     ) -> i32;
+
+    // --- device-resident decode: enqueue only, device pointers ---------------
+    pub(crate) fn wg_host_alloc(bytes: usize) -> *mut u8;
+    pub(crate) fn wg_host_free(p: *mut u8);
+    pub(crate) fn wg_d_gemv_q4(
+        w: *const u8,
+        scales: *const f32,
+        rows: i32,
+        cols: i32,
+        log2group: i32,
+        x: *const f32,
+        out: *mut f32,
+    ) -> i32;
+    pub(crate) fn wg_d_gemv_bf16(w: *const u16, rows: i32, cols: i32, x: *const f32, out: *mut f32) -> i32;
+    pub(crate) fn wg_d_gemv_f32(w: *const f32, rows: i32, cols: i32, x: *const f32, out: *mut f32) -> i32;
+    pub(crate) fn wg_d_bias(out: *mut f32, bias: *const f32, rows: i32) -> i32;
+    pub(crate) fn wg_d_rmsnorm(
+        x: *const f32,
+        out: *mut f32,
+        w: *const f32,
+        n: i32,
+        rows: i32,
+        stride: i32,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn wg_d_rope(x: *mut f32, nheads: i32, stride: i32, cs: *const f32, half: i32) -> i32;
+    pub(crate) fn wg_d_axpy(y: *mut f32, x: *const f32, a: f32, n: i32) -> i32;
+    pub(crate) fn wg_d_sig_axpy(y: *mut f32, x: *const f32, c: *const f32, n: i32) -> i32;
+    pub(crate) fn wg_d_silu_mul(g: *const f32, u: *const f32, h: *mut f32, n: i32) -> i32;
+    pub(crate) fn wg_d_gather(x: *const f32, perm: *const u16, out: *mut f32, n: i32) -> i32;
+    pub(crate) fn wg_d_gdn_conv(mixed: *mut f32, hist: *mut f32, w: *const f32, conv_dim: i32, taps: i32) -> i32;
+    pub(crate) fn wg_d_gdn_step(
+        mixed: *const f32,
+        z: *const f32,
+        b: *const f32,
+        a: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        normw: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        nkh: i32,
+        dk: i32,
+        nvh: i32,
+        dv: i32,
+        eps: f32,
+    ) -> i32;
+    pub(crate) fn wg_d_attn(
+        q: *const f32,
+        kc: *const u8,
+        vc: *const u8,
+        ks: *const u8,
+        vs: *const u8,
+        width: i32,
+        len: i32,
+        nh: i32,
+        nkv: i32,
+        group: i32,
+        hd: i32,
+        stride: i32,
+        scale: f32,
+        gated: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub(crate) fn wg_d_copy(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_d_h2d(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_d_d2h(host: *mut u8, src: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_d_sync() -> i32;
+    pub(crate) fn wg_d_q4_grouped(
+        qb: *const u64,
+        sb: *const u64,
+        n: i32,
+        rows: i32,
+        cols: i32,
+        log2group: i32,
+        x: *const f32,
+        out: *mut f32,
+    ) -> i32;
+    pub(crate) fn wg_d_q4_grouped_x(
+        qb: *const u64,
+        sb: *const u64,
+        n: i32,
+        rows: i32,
+        cols: i32,
+        log2group: i32,
+        xs: *const f32,
+        out: *mut f32,
+    ) -> i32;
+    pub(crate) fn wg_d_silu_mul_pairs(gu: *const f32, h: *mut f32, n: i32, inter: i32) -> i32;
+    pub(crate) fn wg_d_wsum(x: *mut f32, ys: *const f32, w: *const f32, n: i32, hidden: i32, c_last: *const f32) -> i32;
+    pub(crate) fn wg_d_gdn_step2(
+        mixed: *const f32,
+        b: *const f32,
+        a: *const f32,
+        wb: *const u16,
+        wa: *const u16,
+        xn: *const f32,
+        hidden: i32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        nkh: i32,
+        dk: i32,
+        nvh: i32,
+        dv: i32,
+    ) -> i32;
+    pub(crate) fn wg_d_gated_norm(o: *mut f32, z: *const f32, w: *const f32, nvh: i32, dv: i32, eps: f32) -> i32;
+    pub(crate) fn wg_prof_mark(i: i32) -> i32;
+    pub(crate) fn wg_prof_between(a: i32, b: i32) -> f32;
+    /// Rotate a device query for an 8-bit cache (`attn::rotate_q_i8`).
+    pub(crate) fn wg_d_rotq(q: *mut f32, nh: i32, stride: i32, hd: i32) -> i32;
+    /// Device f32 rows -> the KV cache's width (codes at `dst`, 8-bit scales
+    /// at `sdst`), with the host's own rounding.
+    pub(crate) fn wg_attn_set_fast(on: i32);
+    pub(crate) fn wg_d_kv_store(
+        src: *const f32,
+        dst: *mut u8,
+        sdst: *mut u8,
+        n: usize,
+        width: i32,
+        rotate: i32,
+    ) -> i32;
+    pub(crate) fn wg_kv_store(
+        src: *const f32,
+        dst: *mut u8,
+        sdst: *mut u8,
+        n: usize,
+        width: i32,
+        rotate: i32,
+    ) -> i32;
+    pub(crate) fn wg_attn_decode_bench(
+        kc: *const u8,
+        vc: *const u8,
+        ks: *const u8,
+        vs: *const u8,
+        width: i32,
+        len: i32,
+        nh: i32,
+        nkv: i32,
+        group: i32,
+        hd: i32,
+        reps: i32,
+    ) -> f32;
 }

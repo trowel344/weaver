@@ -9,6 +9,7 @@
 //! * [`moe`] — MoE block: route, group, dispatch through an [`expert::ExpertSource`].
 //! * [`model`] — the decoder stack, prefill and decode.
 //! * [`gen`] — sampling and the generation loop.
+//! * [`spec`] — speculative decode as expert amortization (`DESIGN.md` §5, M7).
 //!
 //! And the pieces they lean on:
 //!
@@ -20,6 +21,7 @@
 //! * [`gptq`] — reading GPTQ-quantized checkpoints.
 //! * [`par`] — the thread pool and the cost-balanced split.
 //! * [`predict`] — the next-layer transition oracle the pager reads ahead with.
+//! * [`chat`] — the terminal setup screens and chat loop behind `weaver`.
 //!
 //! Nothing here is per-family: a family is a set of *flags* in [`mod@cfg`], and the
 //! tensor names are resolved by trying every known spelling.
@@ -29,22 +31,29 @@ pub mod budget;
 pub mod calib;
 pub mod calib_seq;
 pub mod cfg;
+pub mod defer;
 pub mod expert;
 pub mod gen;
 pub mod gptq;
 pub mod gptq_solve;
 pub mod kvtier;
+pub mod devdec;
+pub mod lookahead;
 // Compiles to a no-op unless build.rs found nvcc (`cfg(cuda)`).
 pub mod gpu;
 pub mod math;
 pub mod model;
 pub mod moe;
+pub mod mtp;
 pub mod par;
 pub mod predict;
 pub mod q4file;
+pub mod chat;
+pub mod spec;
 pub mod tokenizer;
 pub mod weights;
 
 pub use cfg::ArchConfig;
 pub use gen::{GenConfig, Generation};
 pub use model::Model;
+pub mod pftrace;

@@ -1,0 +1,4 @@
+# This box only (GOALS.md hard limit 2): compile for the CPU it runs on, so the
+# host kernels get AVX2 and FMA instead of the x86-64 baseline (SSE2).
+[build]
+rustflags = ["-C", "target-cpu=native"]

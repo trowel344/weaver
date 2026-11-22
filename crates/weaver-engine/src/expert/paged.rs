@@ -218,8 +218,34 @@ pub struct Q4Paged {
     /// not a check somebody can forget on a new path.
     stage_start: usize,
     stage_m: usize,
+    /// Per slot: a staged blob that has been used at least once (its bytes paid
+    /// for themselves, so overwriting it is not waste).
     stage_used: Vec<bool>,
+    /// Per slot: whether it is in the staging window. Starts as `[stage_start,
+    /// cap)`; the router path swaps a used staged slot with the coldest cache
+    /// slot (`promote`), so the window is a set rather than a range.
+    is_stage: Vec<bool>,
     n_layers: usize,
+    /// Router-lookahead prefetch (`with_router_prefetch`): the staging window is
+    /// filled from [`ExpertSource::hint_layer`] instead of the transition matrix.
+    router: bool,
+    /// The latest hint, `(layer, experts)`, held until the current layer's own
+    /// demand reads have been queued, so a guess never queues ahead of a blob
+    /// this layer is about to block on.
+    ///
+    /// Up to two: the next layer's and, when the caller looks two layers ahead,
+    /// the one after. Both are queued at `begin_layer`, nearest first.
+    hint: Vec<(usize, Vec<u32>)>,
+    /// The layer `begin_layer` last ran for. A staged blob for a later layer is
+    /// still on its way to being used and must not be overwritten.
+    last_begun: usize,
+    /// Blobs `prefetch_layer` reserved whose layer has not begun yet.
+    spec: std::collections::HashSet<u32>,
+    /// Speculative blobs their layer did not want: still being read, released
+    /// to the cache (unreserved, resident) the moment they land.
+    orphans: std::collections::HashSet<u32>,
+    /// Per layer, what the last chunk's tail routed to: `(expert, rows)`.
+    recent: std::collections::HashMap<usize, Vec<(u32, u32)>>,
 }
 
 impl Q4Paged {
@@ -280,6 +306,10 @@ impl Q4Paged {
                 let out = done_tx.clone();
                 thread::spawn(move || {
                     let mut buf = AlignedBuf::new(blob);
+                    // SAFETY: declared after `buf`, so it is dropped first and
+                    // the pages are unlocked before the buffer is freed, on
+                    // every way out of this thread.
+                    let _pin = unsafe { gpu::HostPin::new(buf.as_mut_ptr(), blob) };
                     while let Ok(job) = rx.recv() {
                         let (idx, ok) = match job {
                             Job::Disk { idx, ram, dst } => {
@@ -353,9 +383,16 @@ impl Q4Paged {
             batch_calls: 0,
             last: None,
             prefetch: None,
+            router: false,
+            hint: Vec::new(),
+            last_begun: usize::MAX,
+            spec: std::collections::HashSet::new(),
+            orphans: std::collections::HashSet::new(),
+            recent: std::collections::HashMap::new(),
             stage_start: cap,
             stage_m: 0,
             stage_used: Vec::new(),
+            is_stage: Vec::new(),
             n_layers,
         }
     }
@@ -375,8 +412,30 @@ impl Q4Paged {
         let m = m.min((self.cap / 8).max(1)).min(self.cap - 1);
         self.stage_start = self.cap - m;
         self.stage_m = m;
-        self.stage_used = vec![false; m];
+        self.stage_used = vec![false; self.cap];
+        self.is_stage = (0..self.cap).map(|s| s >= self.stage_start).collect();
         self.prefetch = Some(Transition::new(self.n_experts));
+        self
+    }
+
+    /// Prefetch from the router lookahead: the model hands the pager its
+    /// prediction of the next layer's experts (layer `L+1`'s router applied to
+    /// the residual after layer `L`'s attention), and the predicted experts that
+    /// are not resident are read into a staging window of `m` slots.
+    ///
+    /// Same window, guardrail and waste accounting as [`Self::with_prefetch`];
+    /// only the predictor differs. `m` should cover two layers' worth of reads,
+    /// because a layer's staged blobs are protected until that layer has run.
+    pub fn with_router_prefetch(mut self, m: usize) -> Self {
+        if m == 0 || self.cap < 4 {
+            return self;
+        }
+        let m = m.min((self.cap / 8).max(1)).min(self.cap - 1);
+        self.stage_start = self.cap - m;
+        self.stage_m = m;
+        self.stage_used = vec![false; self.cap];
+        self.is_stage = (0..self.cap).map(|s| s >= self.stage_start).collect();
+        self.router = true;
         self
     }
 
@@ -615,8 +674,8 @@ impl Q4Paged {
                 r.2 >>= 1;
             }
         }
-        for i in 0..self.stage_start {
-            if self.resident[i].is_none() && !self.reserved[i] {
+        for i in 0..self.cap {
+            if !self.in_stage(i) && self.resident[i].is_none() && !self.reserved[i] {
                 return i;
             }
         }
@@ -631,7 +690,7 @@ impl Q4Paged {
         self.resident
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i < self.stage_start && !self.reserved[*i])
+            .filter(|(i, _)| !self.in_stage(*i) && !self.reserved[*i])
             .min_by_key(|(_, r)| key(r))
             .map(|(i, _)| i)
             .expect("every slot is reserved by this layer")
@@ -706,8 +765,51 @@ impl Q4Paged {
         slot
     }
 
+    /// `layer` is beginning with `wanted`: its speculative reads that it wants
+    /// become ordinary demand reads; the rest are released to the cache, now if
+    /// they have landed and on arrival if not.
+    fn settle_spec(&mut self, layer: usize, wanted: &[u32]) {
+        if self.spec.is_empty() {
+            return;
+        }
+        let mine: Vec<u32> = self
+            .spec
+            .iter()
+            .copied()
+            .filter(|&idx| idx as usize / self.n_experts == layer)
+            .collect();
+        for idx in mine {
+            self.spec.remove(&idx);
+            let e = (idx as usize % self.n_experts) as u32;
+            if wanted.contains(&e) {
+                continue;
+            }
+            match self.pending.get(&idx).map(|p| (p.ready, p.slot)) {
+                Some((true, slot)) => {
+                    self.pending.remove(&idx);
+                    self.reserved[slot] = false;
+                }
+                Some((false, _)) => {
+                    self.orphans.insert(idx);
+                }
+                None => {}
+            }
+        }
+    }
+
     /// A blob arrived: mark it ready and free its RAM slot for reuse.
     fn arrived(&mut self, idx: u32) {
+        if self.orphans.remove(&idx) {
+            if let Some(p) = self.pending.remove(&idx) {
+                self.reserved[p.slot] = false;
+                if let Some(rs) = p.ram {
+                    if let Some(r) = self.ram.as_mut() {
+                        r.release(rs);
+                    }
+                }
+            }
+            return;
+        }
         let ram = match self.pending.get_mut(&idx) {
             Some(p) => {
                 p.ready = true;
@@ -721,7 +823,7 @@ impl Q4Paged {
         // early would turn one miss into two.
         if self.stage_m > 0 {
             if let Some(p) = self.pending.get(&idx) {
-                if p.ready && p.slot >= self.stage_start {
+                if p.ready && self.in_stage(p.slot) {
                     self.reserved[p.slot] = false;
                 }
             }
@@ -858,7 +960,7 @@ impl Q4Paged {
             // this access is a cache hit with no demand read behind it. A slot
             // below it was a demand miss that was already counted when the layer
             // began, and counting a hit here too would inflate the access total.
-            if self.stage_m > 0 && slot >= self.stage_start {
+            if self.in_stage(slot) {
                 self.note_hit(slot);
             }
             return self.dev_base(slot);
@@ -886,12 +988,12 @@ impl Q4Paged {
     /// ordinary resident weights, and its next hit is just a cache hit.
     fn note_hit(&mut self, slot: usize) {
         self.stats.hits += 1;
-        if self.stage_m > 0 && slot >= self.stage_start {
-            let i = slot - self.stage_start;
-            if !self.stage_used[i] {
-                self.stage_used[i] = true;
+        if self.in_stage(slot) {
+            if !self.stage_used[slot] {
+                self.stage_used[slot] = true;
                 self.stats.prefetch_used += 1;
             }
+            self.promote(slot);
         }
     }
 
@@ -921,9 +1023,46 @@ impl Q4Paged {
         if self.stage_m == 0 {
             return None;
         }
-        (self.stage_start..self.cap)
-            .filter(|&s| !self.reserved[s])
+        (0..self.cap)
+            .filter(|&s| self.in_stage(s) && !self.reserved[s] && !self.stage_protected(s))
             .min_by_key(|&s| self.resident[s].map(|(_, _, _, t)| t).unwrap_or(0))
+    }
+
+    fn in_stage(&self, slot: usize) -> bool {
+        self.stage_m > 0 && self.is_stage[slot]
+    }
+
+    /// A staged blob was just used: on the router path, move it into the cache
+    /// proper by swapping roles with the coldest cache slot, so a correct guess
+    /// stays resident like any demand read would. No bytes move: the victim's
+    /// expert stays findable in its slot until the next guess overwrites it,
+    /// which is when demand paging would have evicted it anyway.
+    ///
+    /// Without this a staged expert lives only in the small window and is read
+    /// again on its next use: measured on the 30B, 17.6 reads/token issued for
+    /// 9.8 predicted, MB/token 20.5 -> 48.5, and decode slower than no prefetch.
+    fn promote(&mut self, slot: usize) {
+        if !self.router || !self.in_stage(slot) || self.reserved[slot] {
+            return;
+        }
+        let v = self.victim();
+        self.is_stage[v] = true;
+        self.stage_used[v] = true;
+        self.is_stage[slot] = false;
+        self.stage_used[slot] = false;
+    }
+
+    /// A landed, unused staged blob for a layer that has not run yet: overwriting
+    /// it would throw away a read the next layer is about to use. Only the router
+    /// path stages ahead of `begin_layer`, so only it needs this.
+    fn stage_protected(&self, slot: usize) -> bool {
+        if !self.router || self.stage_used[slot] {
+            return false;
+        }
+        match self.resident[slot] {
+            Some((l, _, _, _)) => self.last_begun == usize::MAX || l > self.last_begun,
+            None => false,
+        }
     }
 
     /// Read ahead the experts the oracle expects at `layer + 1`.
@@ -949,10 +1088,16 @@ impl Q4Paged {
             Some(t) => t.predict(experts, (want * 4).min(self.n_experts)),
             None => return,
         };
+        self.stage_ids(next, &ids, want);
+    }
+
+    /// Read up to `want` of `ids` (layer `next`) into the staging window, skipping
+    /// anything resident or in flight. Stops when no staging slot is free.
+    fn stage_ids(&mut self, next: usize, ids: &[u32], want: usize) {
         let blob = self.layout.blob_bytes() as u64;
         let tick = self.tick;
         let mut issued = 0;
-        for e in ids {
+        for &e in ids {
             if issued == want {
                 break;
             }
@@ -968,7 +1113,7 @@ impl Q4Paged {
             // Whatever was staged here is about to be overwritten. If the model
             // never asked for it, those bytes were a mispredict.
             if let Some((ol, oe, _, _)) = self.resident[slot] {
-                if !self.stage_used[slot - self.stage_start] {
+                if !self.stage_used[slot] {
                     self.stats.prefetch_wasted_bytes += blob;
                 }
                 let old = self.blob_index(ol, oe);
@@ -976,7 +1121,7 @@ impl Q4Paged {
                     self.pending.remove(&old);
                 }
             }
-            self.stage_used[slot - self.stage_start] = false;
+            self.stage_used[slot] = false;
             self.resident[slot] = Some((next, e, 0, tick));
             self.reserved[slot] = true;
             issued += 1;
@@ -1162,6 +1307,7 @@ impl ExpertSource for Q4Paged {
     /// decode thread only ever waits for the *next* expert, not the whole layer.
     fn begin_layer(&mut self, layer: usize, experts: &[u32]) {
         self.tick += 1;
+        self.settle_spec(layer, experts);
         if experts.is_empty() {
             return;
         }
@@ -1169,7 +1315,160 @@ impl ExpertSource for Q4Paged {
         if matches!(self.tier, Tier::Device { .. }) {
             self.demand_layer(layer, experts);
         }
+        self.last_begun = layer;
         self.prefetch_next(layer, experts);
+        // The router's guess for the next layer, queued behind this layer's
+        // demand reads. A hint for any other layer is stale and dropped.
+        let mut hints = std::mem::take(&mut self.hint);
+        hints.sort_by_key(|(l, _)| *l);
+        for (l, ids) in hints {
+            if l == layer + 1 || l == layer + 2 {
+                let n = ids.len();
+                self.stage_ids(l, &ids, n);
+            }
+        }
+    }
+
+    fn prefetch_layer(&mut self, layer: usize, experts: &[u32]) {
+        if !matches!(self.tier, Tier::Device { .. }) || layer >= self.n_layers {
+            return;
+        }
+        // Only what is neither resident nor already on its way, and never more
+        // than half the cache: a speculative read must not push out the slots
+        // the current layer is still computing from.
+        let budget = self.cap / 2;
+        let mut todo = Vec::new();
+        for &e in experts {
+            if todo.len() >= budget {
+                break;
+            }
+            let (le, idx) = (e as usize, self.blob_index(layer, e as usize));
+            if (e as usize) < self.n_experts && self.find(layer, le).is_none() && !self.pending.contains_key(&idx) {
+                todo.push(e);
+            }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        self.demand_layer(layer, &todo);
+        for &e in &todo {
+            self.spec.insert(self.blob_index(layer, e as usize));
+        }
+    }
+
+    fn note_recent(&mut self, layer: usize, experts: &[(u32, u32)]) {
+        if matches!(self.tier, Tier::Device { .. }) && layer < self.n_layers {
+            self.recent.insert(layer, experts.to_vec());
+        }
+    }
+
+    /// Re-warm the cache for decode: every expert the prompt's last rows
+    /// routed to is ranked above everything the sweep left behind, and the
+    /// ones that are not resident are read now, while the drive still has a
+    /// deep queue (a decode miss is one blob at a time, ~1 ms of latency each).
+    /// Bounded to three quarters of the cache, most-chosen first.
+    fn prefill_end(&mut self) {
+        let recent = std::mem::take(&mut self.recent);
+        if recent.is_empty()
+            || !matches!(self.tier, Tier::Device { .. })
+            || std::env::var("WEAVER_PREFILL_REWARM").map(|v| v == "0").unwrap_or(false)
+        {
+            return;
+        }
+        let mut want: Vec<(usize, u32, u32)> = recent
+            .into_iter()
+            .flat_map(|(l, es)| es.into_iter().map(move |(e, c)| (l, e, c)))
+            .collect();
+        want.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        want.truncate(self.cap * 3 / 4);
+        let top = self.resident.iter().flatten().map(|r| r.2).max().unwrap_or(0);
+        self.tick += 1;
+        for &(l, e, c) in &want {
+            let rank = top.saturating_add(c).saturating_add(1);
+            if let Some(slot) = self.find(l, e as usize) {
+                if let Some(r) = self.resident[slot].as_mut() {
+                    r.2 = rank;
+                }
+                self.touch(slot);
+                continue;
+            }
+            let idx = self.blob_index(l, e as usize);
+            if self.pending.contains_key(&idx) {
+                continue;
+            }
+            self.demand_layer(l, &[e]);
+            if let Some(slot) = self.pending.get(&idx).map(|p| p.slot) {
+                if let Some(r) = self.resident[slot].as_mut() {
+                    r.2 = rank;
+                }
+                self.orphans.insert(idx);
+            }
+        }
+        // Wait for them: decode's own misses would otherwise queue behind.
+        while !self.orphans.is_empty() {
+            let msg = match &self.tier {
+                Tier::Device { pool, .. } => pool.done.recv(),
+                Tier::Host => break,
+            };
+            match msg {
+                Ok((i, ok)) => {
+                    assert!(ok, "reader failed for expert blob {i}");
+                    self.arrived(i);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn wants_hints(&self) -> bool {
+        self.router && self.stage_m > 0
+    }
+
+    fn layer_capacity(&self) -> Option<usize> {
+        // The staging window is never a demand victim.
+        Some(self.cap.saturating_sub(self.stage_m))
+    }
+
+    fn hint_layer(&mut self, layer: usize, experts: &[u32]) {
+        if self.wants_hints() && layer < self.n_layers {
+            // A fresher guess for a layer replaces the older one; two layers at most.
+            self.hint.retain(|(l, _)| *l != layer);
+            self.hint.push((layer, experts.to_vec()));
+            if self.hint.len() > 2 {
+                self.hint.remove(0);
+            }
+        }
+    }
+
+    /// Everything that has landed, without blocking: drain the readers' finished
+    /// reads, then hand over every pending expert whose blob is in its slot.
+    fn ready_now(&mut self, layer: usize, pending: &mut Vec<u32>) -> Vec<u32> {
+        if !matches!(self.tier, Tier::Device { .. }) {
+            return std::mem::take(pending);
+        }
+        loop {
+            let msg = match &self.tier {
+                Tier::Device { pool, .. } => pool.done.try_recv(),
+                Tier::Host => break,
+            };
+            match msg {
+                Ok((i, ok)) => {
+                    assert!(ok, "reader failed for expert blob {i}");
+                    self.arrived(i);
+                }
+                Err(_) => break,
+            }
+        }
+        let mut out = Vec::new();
+        pending.retain(|&e| {
+            let idx = self.blob_index(layer, e as usize);
+            let ready = self.pending.get(&idx).map(|p| p.ready).unwrap_or(true);
+            if ready {
+                out.push(e);
+            }
+            !ready
+        });
+        out
     }
 
     /// Arrival order on the VRAM tier: compute each expert as its blob lands.
@@ -1206,6 +1505,10 @@ impl ExpertSource for Q4Paged {
 
     fn stats(&self) -> PagingStats {
         self.stats
+    }
+
+    fn is_resident(&self, layer: usize, expert: usize) -> Option<bool> {
+        Some(self.find(layer, expert).is_some())
     }
 }
 
@@ -1271,6 +1574,111 @@ mod tests {
 
     /// A predicted expert is served from the staging window with no demand read,
     /// and the bytes staged are the right blob — not just some blob.
+    /// The post-prefill re-warm: what the prompt's last rows routed to is made
+    /// resident (read now if it had been evicted), ranked above everything the
+    /// sweep left behind, and nothing stays reserved or in flight afterwards.
+    #[test]
+    fn a_prefill_rewarms_what_its_last_rows_chose() {
+        if !gpu::init() {
+            return;
+        }
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-rewarm-{}.bin", std::process::id()));
+        let (hidden, inter, ne, nl) = (32usize, 32usize, 8usize, 4usize);
+        let layout = Layout::new(hidden, inter, 32);
+        write_q4_container(&tmp, &fixture(hidden, inter, ne, nl), 32).unwrap();
+        let cap = 12;
+        let mut paged = Q4Paged::new(Container::open(&tmp, layout.blob_bytes()).unwrap(), layout, ne, cap, true);
+        assert!(paged.on_gpu(), "device tier expected");
+        // A sweep through every layer: more blobs than slots, so the early
+        // layers are evicted by the late ones.
+        for l in 0..nl {
+            let all: Vec<u32> = (0..ne as u32).collect();
+            paged.begin_layer(l, &all);
+            let mut rem = all.clone();
+            while let Some(e) = paged.next_ready(l, &mut rem) {
+                let _ = paged.expert(l, e as usize);
+            }
+        }
+        let recent = [(0usize, vec![(1u32, 5u32), (2, 1)]), (1, vec![(3, 4)]), (3, vec![(7, 2)])];
+        let gone = recent.iter().filter(|(l, es)| es.iter().any(|(e, _)| paged.find(*l, *e as usize).is_none())).count();
+        assert!(gone > 0, "the sweep should have evicted some of the recent set");
+        for (l, es) in &recent {
+            paged.note_recent(*l, es);
+        }
+        paged.prefill_end();
+        let ranks: Vec<u32> = recent
+            .iter()
+            .flat_map(|(l, es)| es.iter().map(move |(e, _)| (*l, *e as usize)))
+            .map(|(l, e)| {
+                let slot = paged.find(l, e).unwrap_or_else(|| panic!("({l},{e}) not re-warmed"));
+                paged.resident[slot].unwrap().2
+            })
+            .collect();
+        let others = paged
+            .resident
+            .iter()
+            .flatten()
+            .filter(|r| !recent.iter().any(|(l, es)| *l == r.0 && es.iter().any(|(e, _)| *e as usize == r.1)))
+            .map(|r| r.2)
+            .max()
+            .unwrap_or(0);
+        assert!(ranks.iter().all(|&h| h > others), "re-warmed {ranks:?} not ranked above the rest ({others})");
+        assert!(paged.orphans.is_empty() && paged.pending.is_empty(), "reads left in flight");
+        assert!(paged.reserved.iter().all(|r| !r), "a slot is still reserved");
+        assert!(paged.recent.is_empty(), "the recent set should be consumed");
+        drop(paged);
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    /// A whole next layer read ahead (the prefill lookahead): the experts the
+    /// layer then wants are consumed as ordinary demand reads with no second
+    /// read, and the ones it did not want end up cached and unreserved rather
+    /// than pinned forever, whether they had landed by then or not.
+    #[test]
+    fn a_prefetched_layer_keeps_what_it_wanted_and_releases_the_rest() {
+        if !gpu::init() {
+            return;
+        }
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-lookahead-{}.bin", std::process::id()));
+        let (hidden, inter, ne, nl) = (32usize, 32usize, 6usize, 3usize);
+        let layout = Layout::new(hidden, inter, 32);
+        write_q4_container(&tmp, &fixture(hidden, inter, ne, nl), 32).unwrap();
+        let mut paged = Q4Paged::new(Container::open(&tmp, layout.blob_bytes()).unwrap(), layout, ne, 32, true);
+        assert!(paged.on_gpu(), "device tier expected");
+        paged.begin_layer(0, &[0, 1]);
+        let all: Vec<u32> = (0..ne as u32).collect();
+        paged.prefetch_layer(1, &all);
+        let after_prefetch = paged.stats();
+        assert_eq!(paged.spec.len(), ne, "every layer-1 expert should be in flight");
+        let mut rem = vec![0u32, 1];
+        while paged.next_ready(0, &mut rem).is_some() {}
+        let _ = paged.expert(0, 0);
+        let _ = paged.expert(0, 1);
+
+        paged.begin_layer(1, &[2, 4]);
+        assert!(paged.spec.is_empty(), "layer 1 began; nothing may stay speculative");
+        let mut rem = vec![2u32, 4];
+        while let Some(e) = paged.next_ready(1, &mut rem) {
+            let _ = paged.expert(1, e as usize);
+        }
+        assert_eq!(paged.stats().misses, after_prefetch.misses, "a prefetched expert was read twice");
+        // Drain the orphans' arrivals.
+        let t0 = std::time::Instant::now();
+        while !paged.orphans.is_empty() && t0.elapsed().as_secs() < 10 {
+            let _ = paged.ready_now(1, &mut Vec::new());
+        }
+        assert!(paged.orphans.is_empty(), "orphaned reads never settled");
+        for e in 0..ne {
+            assert!(paged.find(1, e).is_some(), "layer-1 expert {e} is not cached");
+            assert!(!paged.pending.contains_key(&paged.blob_index(1, e)), "expert {e} still pending");
+        }
+        assert!(paged.reserved.iter().all(|r| !r), "a slot is still reserved");
+        drop(paged);
+        std::fs::remove_file(&tmp).ok();
+    }
+
     #[test]
     fn a_predicted_expert_arrives_before_it_is_asked_for() {
         let mut tmp = std::env::temp_dir();

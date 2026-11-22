@@ -28,9 +28,12 @@ mod fixtures;
 mod gdn;
 mod gqa;
 mod mla;
+#[cfg(test)]
+mod scanprobe;
 
-pub use cache::{KvBuf, KvCache, KvReader, KvRows, KvWidth, LayerCache, ATTN_GPU_MIN};
+pub use cache::{hadamard32, quantize_i8_block, rotate_k_i8, rotate_q_i8, KvBuf, KvCache, KvReader, KvRows, KvWidth, LayerCache, ATTN_GPU_MIN, I8_BLOCK};
 pub use gdn::Gdn;
+pub use gdn::{checkpoints as gdn_checkpoints, restore as gdn_restore};
 pub use gqa::Gqa;
 pub use mla::Mla;
 pub(crate) use cache::next_epoch;

@@ -72,6 +72,15 @@ impl Shards {
         })
     }
 
+    /// Open `dir` but resolve layer names under `prefix` instead of the detected
+    /// one. The multi-token-prediction module ships as `mtp.layers.0.*`, the
+    /// same suffixes as a decoder layer, so the layer loader reads it unchanged.
+    pub fn open_dir_with_prefix(dir: impl AsRef<Path>, prefix: &str) -> io::Result<Self> {
+        let mut sh = Self::open_dir(dir)?;
+        sh.prefix = prefix.to_string();
+        Ok(sh)
+    }
+
     /// Tensor-name prefix of the text stack (`model.` or `model.language_model.`).
     pub fn prefix(&self) -> &str {
         &self.prefix

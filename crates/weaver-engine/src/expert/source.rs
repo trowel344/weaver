@@ -68,6 +68,30 @@ pub trait ExpertSource {
     /// so a source that pages can return them in *arrival* order and let compute
     /// overlap the remaining reads instead of waiting for expert 0, then 1, then 2
     /// in index order. Sources that hold everything return any order.
+    /// Start reading `experts` of `layer` ahead of time, before its routing is
+    /// known. A prefill chunk needs nearly every expert of every layer, so the
+    /// next layer's reads can overlap this layer's compute instead of waiting
+    /// for its router. Whatever the layer turns out not to want stays cached.
+    /// Sources that do not page ignore it.
+    fn prefetch_layer(&mut self, _layer: usize, _experts: &[u32]) {}
+
+    /// The experts the last rows of a prefill chunk routed to at `layer`, with
+    /// how many of those rows chose each: the best guess there is at what the
+    /// decode that follows the prompt will ask for. Each chunk replaces the last.
+    fn note_recent(&mut self, _layer: usize, _experts: &[(u32, u32)]) {}
+
+    /// A prefill is over. A paging source re-admits what [`note_recent`]
+    /// recorded, so the first decoded tokens do not start from the cache a
+    /// whole-model sweep left behind.
+    fn prefill_end(&mut self) {}
+
+    /// Every expert of `pending` that can be computed *now*, without waiting,
+    /// removed from `pending`. A prefill batches them into one launch; a source
+    /// that holds everything returns all of them.
+    fn ready_now(&mut self, _layer: usize, pending: &mut Vec<u32>) -> Vec<u32> {
+        std::mem::take(pending)
+    }
+
     fn next_ready(&mut self, _layer: usize, pending: &mut Vec<u32>) -> Option<u32> {
         pending.pop()
     }
@@ -75,6 +99,31 @@ pub trait ExpertSource {
     fn stats(&self) -> PagingStats {
         PagingStats::default()
     }
+
+    /// Whether `(layer, expert)` is resident in the fast tier right now, for
+    /// instruments that ask "would this have been a miss". `None` when the
+    /// source has no notion of residency (everything resident, or not paged).
+    fn is_resident(&self, _layer: usize, _expert: usize) -> Option<bool> {
+        None
+    }
+
+    /// How many distinct experts one `begin_layer` may announce at once (the
+    /// slots demand reads can use), or `None` when there is no limit. A layer
+    /// that wants more is consumed in chunks of at most this many.
+    fn layer_capacity(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether this source acts on [`Self::hint_layer`]. When false the model
+    /// skips computing the hint at all. Default: no.
+    fn wants_hints(&self) -> bool {
+        false
+    }
+
+    /// A prediction of the experts `layer` will ask for, best first, made before
+    /// that layer's input exists. A paging source may read ahead on it; the
+    /// layer's own `begin_layer` still names what is actually needed.
+    fn hint_layer(&mut self, _layer: usize, _experts: &[u32]) {}
 
     /// Compute a whole layer's experts against one input row, in as few launches
     /// as the source can manage. `ys[e * hidden .. (e + 1) * hidden]` receives

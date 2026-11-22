@@ -1,0 +1,1018 @@
+//! `weaver`: an interactive terminal chat loop over the engine.
+//!
+//! ```text
+//! weaver
+//! weaver --model target/hf/Qwen2.5-0.5B
+//! weaver --dense target/qwen30b/dense --experts target/qwen30b/experts.q4
+//! weaver --prompt "Why is the sky blue?" --max 128
+//! ```
+//!
+//! On a terminal, the first three forms open the start-up screens in
+//! `tui`, then load the selected checkpoint and continue into the full-screen
+//! chat view. `--prompt`, redirected stdin/stdout, and `WEAVER_NO_TUI=1` go
+//! straight to the line-oriented loop.
+//!
+//! The loop keeps the conversation's token ids and KV cache, so a follow-up
+//! turn prefills only the tokens added since the last reply. In the line loop,
+//! answers stream to stdout and the model banner and per-turn numbers go to
+//! stderr, which keeps `weaver --prompt ...` usable in a pipe.
+//!
+//! ChatML (`<|im_start|>role ... <|im_end|>`) is hard-coded because that is what
+//! the checkpoints this engine targets use. The tokenizer matches those special
+//! tokens atomically, so building ids one turn at a time is exact.
+
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+mod serve;
+mod tui;
+
+use crate::attn::KvCache;
+use crate::cfg::AttnKind;
+use crate::expert::{ExpertSource, NoExperts, PagingStats, Q4Paged};
+use crate::gen::{resume_prefix, sample, GenConfig, Rng};
+use crate::gpu;
+use crate::model::Model;
+use crate::tokenizer::Tokenizer;
+use weaver_pager::q4;
+use weaver_pager::store::Container;
+
+const DEFAULT_CTX: usize = 4096;
+const DEFAULT_MAX_NEW: usize = 512;
+
+// Written with escapes so this file never contains a bare delimiter that a
+// chat template parser or a wrapping editor could mistake for markup.
+const THINK_OPEN: &str = "\u{3c}think\u{3e}";
+const THINK_CLOSE: &str = "\u{3c}/think\u{3e}";
+
+#[derive(Clone)]
+struct Opts {
+    model: Option<PathBuf>,
+    dense: Option<PathBuf>,
+    experts: Option<PathBuf>,
+    tokenizer: Option<PathBuf>,
+    system: String,
+    prompt: Option<String>,
+    no_think: bool,
+    no_gpu: bool,
+    ctx: usize,
+    slots: Option<usize>,
+    temperature: f32,
+    top_p: f32,
+    max_new: usize,
+    seed: u64,
+    /// TUI mode: the screens own stderr, so loading reports are suppressed.
+    quiet: bool,
+    /// `serve`: bind address and port for the OpenAI-compatible endpoint.
+    host: String,
+    port: u16,
+    serving: bool,
+    /// `--ctx` (or `WEAVER_CTX`) was given, so the context is fixed rather than
+    /// sized per checkpoint by `serve`.
+    ctx_set: bool,
+}
+
+fn usage() -> String {
+    "\
+weaver — a local chat CLI
+
+USAGE
+  weaver [OPTIONS]                 setup screens, then interactive chat
+  weaver --prompt TEXT [OPTIONS]   one answer, then exit
+  weaver chat [OPTIONS]            explicit subcommand
+  weaver serve [OPTIONS]           OpenAI-compatible HTTP endpoint
+
+SERVE
+  --host ADDR        bind address (default 127.0.0.1)
+  --port N           port (default 8080)
+
+MODEL
+  --model DIR        dense HuggingFace checkpoint
+  --dense DIR        dense half of a packed checkpoint
+  --experts FILE     expert container written by pack_q4
+  --tokenizer DIR    tokenizer.json directory (defaults to the checkpoint)
+  --slots N          expert cache slots (packed checkpoints)
+  --no-gpu           force the CPU path
+
+CHAT
+  --system TEXT      system prompt
+  --temp F           temperature (default 0.7; 0 is greedy)
+  --top-p F          nucleus sampling (default 0.9)
+  --max N            max new tokens per turn (default 512)
+  --seed N           sampling seed
+  --ctx N            context budget (default 4096, or WEAVER_CTX)
+  --no-think         close an empty reasoning block
+  -h, --help         this text
+
+START / CHAT SCREENS (interactive terminal only)
+  tab / shift-tab    switch Model / Settings / Advanced
+  up / down          move in setup; scroll the transcript in chat
+  left / right       adjust a setting
+  enter              select a model, start, or send a message
+  p                  custom checkpoint path
+  r                  rescan checkpoints
+  s                  start chat
+  /clear             forget the conversation and its KV cache
+  /help              chat commands
+  /quit              exit (also Ctrl-D)
+  ctrl-t             show or hide the model's reasoning
+  ctrl-c             quit
+  q                  quit from setup
+  WEAVER_NO_BOOT=1   skip the splash
+  WEAVER_NO_TUI=1    skip the screens, use the plain loop
+
+With no checkpoint flags it tries $WEAVER_MODEL, then
+target/hf/Qwen2.5-0.5B and target/hf/SmolLM2-135M.
+
+REPL
+  /clear             forget the conversation and its KV cache
+  /quit              exit (also Ctrl-D)
+  /help              commands
+"
+    .to_string()
+}
+
+pub fn run(args: Vec<String>) -> Result<(), String> {
+    let opts = parse(&args)?;
+
+    // The KV width is chosen while the model loads, so the budget has to be in
+    // the environment before that happens. No other thread exists here.
+    std::env::set_var("WEAVER_CTX", opts.ctx.to_string());
+
+    // A terminal session gets the setup and chat screens. `--prompt`, pipes
+    // and `WEAVER_NO_TUI=1` keep the original line-oriented path.
+    if opts.prompt.is_none()
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && !env_flag("WEAVER_NO_TUI")
+    {
+        return tui::run(opts);
+    }
+
+    let one_shot = opts.prompt.clone();
+    let mut chat = Session::load(&opts)?;
+    match one_shot {
+        Some(prompt) => chat.turn(&prompt, false),
+        None => repl(&mut chat),
+    }
+}
+
+/// `weaver serve`: the OpenAI-compatible endpoint agent harnesses talk to.
+/// Same checkpoint options as the chat loop, plus `--host` and `--port`.
+pub fn serve(args: Vec<String>) -> Result<(), String> {
+    let mut opts = parse(&args)?;
+    opts.serving = true;
+    // The KV width is chosen while the model loads, so the budget has to be in
+    // the environment before that happens. No other thread exists yet.
+    std::env::set_var("WEAVER_CTX", opts.ctx.to_string());
+    serve::run(opts)
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let env_ctx = std::env::var("WEAVER_CTX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0);
+    let mut o = Opts {
+        model: None,
+        dense: None,
+        experts: None,
+        tokenizer: None,
+        system: String::new(),
+        prompt: None,
+        no_think: false,
+        no_gpu: false,
+        ctx: env_ctx.unwrap_or(DEFAULT_CTX),
+        slots: None,
+        temperature: 0.7,
+        top_p: 0.9,
+        max_new: DEFAULT_MAX_NEW,
+        seed: 0x9E37_79B9_7F4A_7C15,
+        quiet: false,
+        host: "127.0.0.1".to_string(),
+        port: 8080,
+        serving: false,
+        ctx_set: env_ctx.is_some(),
+    };
+
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print!("{}", usage());
+                std::process::exit(0);
+            }
+            "--model" => {
+                o.model = Some(PathBuf::from(value(args, i, "--model")?));
+                i += 1;
+            }
+            "--dense" => {
+                o.dense = Some(PathBuf::from(value(args, i, "--dense")?));
+                i += 1;
+            }
+            "--experts" => {
+                o.experts = Some(PathBuf::from(value(args, i, "--experts")?));
+                i += 1;
+            }
+            "--tokenizer" => {
+                o.tokenizer = Some(PathBuf::from(value(args, i, "--tokenizer")?));
+                i += 1;
+            }
+            "--system" => {
+                o.system = value(args, i, "--system")?;
+                i += 1;
+            }
+            "--prompt" => {
+                o.prompt = Some(value(args, i, "--prompt")?);
+                i += 1;
+            }
+            "--temp" => {
+                o.temperature = number(&value(args, i, "--temp")?, "--temp")?;
+                i += 1;
+            }
+            "--top-p" => {
+                o.top_p = number(&value(args, i, "--top-p")?, "--top-p")?;
+                i += 1;
+            }
+            "--max" => {
+                o.max_new = number(&value(args, i, "--max")?, "--max")?;
+                i += 1;
+            }
+            "--seed" => {
+                o.seed = number(&value(args, i, "--seed")?, "--seed")?;
+                i += 1;
+            }
+            "--ctx" => {
+                o.ctx = number(&value(args, i, "--ctx")?, "--ctx")?;
+                o.ctx_set = true;
+                i += 1;
+            }
+            "--slots" => {
+                o.slots = Some(number(&value(args, i, "--slots")?, "--slots")?);
+                i += 1;
+            }
+            "--host" => {
+                o.host = value(args, i, "--host")?;
+                i += 1;
+            }
+            "--port" => {
+                o.port = number(&value(args, i, "--port")?, "--port")?;
+                i += 1;
+            }
+            "--no-think" => o.no_think = true,
+            "--no-gpu" => o.no_gpu = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag {other}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    if o.max_new == 0 {
+        return Err("--max must be at least 1".into());
+    }
+    if o.ctx == 0 {
+        return Err("--ctx must be at least 1".into());
+    }
+    if positional.len() > 1 {
+        return Err(format!("unexpected argument {:?}", positional[1]));
+    }
+    if let Some(p) = positional.pop() {
+        if o.model.is_some() || o.dense.is_some() {
+            return Err(format!("unexpected argument {p:?} (already have a checkpoint)"));
+        }
+        o.model = Some(PathBuf::from(p));
+    }
+    match (&o.dense, &o.experts) {
+        (Some(_), None) => return Err("--dense needs --experts".into()),
+        (None, Some(_)) => return Err("--experts needs --dense".into()),
+        (Some(_), Some(_)) if o.model.is_some() => {
+            return Err("choose either --model or --dense/--experts".into());
+        }
+        _ => {}
+    }
+    Ok(o)
+}
+
+fn value(args: &[String], i: usize, flag: &str) -> Result<String, String> {
+    args.get(i + 1)
+        .cloned()
+        .ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn number<T: std::str::FromStr>(s: &str, flag: &str) -> Result<T, String> {
+    s.parse().map_err(|_| format!("{flag} needs a number, got {s:?}"))
+}
+
+struct Session {
+    model: Model,
+    experts: Box<dyn ExpertSource>,
+    tk: Tokenizer,
+    name: String,
+    on_gpu: bool,
+    system: String,
+    /// The model has a reasoning template and the user left it enabled. The
+    /// terminal renders reasoning separately from the final answer.
+    thinking: bool,
+    eos: Option<u32>,
+    /// The whole conversation as ids, ending after the newline that follows the
+    /// last assistant turn. Empty until the first turn.
+    history: Vec<u32>,
+    /// A parked cache plus the exact ids it covers.
+    cache: Option<(KvCache, Vec<u32>)>,
+    last_stats: PagingStats,
+    max_ctx: usize,
+    temperature: f32,
+    top_p: f32,
+    max_new: usize,
+    seed: u64,
+}
+
+struct TurnReport {
+    n: usize,
+    tok_per_s: f64,
+    ttft_ms: f64,
+    context: usize,
+    resumed: usize,
+    prompt_tokens: usize,
+    stats: PagingStats,
+    total_s: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    Thinking,
+    Answer,
+}
+
+/// Split a generated stream into the reasoning block and the answer. The model
+/// can close the block in a later token, so a short suffix is held back until
+/// the tag is either completed or ruled out.
+struct ThinkSplitter {
+    state: StreamKind,
+    buf: String,
+    at_start: bool,
+}
+
+impl ThinkSplitter {
+    fn new(thinking: bool) -> ThinkSplitter {
+        ThinkSplitter {
+            state: if thinking {
+                StreamKind::Thinking
+            } else {
+                StreamKind::Answer
+            },
+            buf: String::new(),
+            at_start: true,
+        }
+    }
+
+    fn feed<F>(&mut self, chunk: &str, on_text: &mut F)
+    where
+        F: FnMut(StreamKind, &str),
+    {
+        self.buf.push_str(chunk);
+        self.drain(false, on_text);
+    }
+
+    fn finish<F>(&mut self, on_text: &mut F)
+    where
+        F: FnMut(StreamKind, &str),
+    {
+        self.drain(true, on_text);
+    }
+
+    fn drain<F>(&mut self, final_chunk: bool, on_text: &mut F)
+    where
+        F: FnMut(StreamKind, &str),
+    {
+        loop {
+            match self.state {
+                StreamKind::Thinking => {
+                    if self.at_start {
+                        // The prompt normally opens the block, but accept a
+                        // model that emits the opening tag itself as well.
+                        if !final_chunk
+                            && self.buf.len() < THINK_OPEN.len()
+                            && THINK_OPEN.starts_with(&self.buf)
+                        {
+                            return;
+                        }
+                        if self.buf.starts_with(THINK_OPEN) {
+                            self.buf.drain(..THINK_OPEN.len());
+                            self.at_start = false;
+                            continue;
+                        }
+                        self.at_start = false;
+                    }
+
+                    if let Some(pos) = self.buf.find(THINK_CLOSE) {
+                        if pos > 0 {
+                            on_text(StreamKind::Thinking, &self.buf[..pos]);
+                        }
+                        self.buf.drain(..pos + THINK_CLOSE.len());
+                        self.state = StreamKind::Answer;
+                        continue;
+                    }
+
+                    // Hold a full tag's worth: a prefix can begin as early as
+                    // the last seven bytes, so a shorter suffix would drop its
+                    // first byte and the real closing tag would never match.
+                    let keep = if final_chunk { 0 } else { THINK_CLOSE.len() };
+                    if self.buf.len() > keep {
+                        let mut n = self.buf.len() - keep;
+                        while n > 0 && !self.buf.is_char_boundary(n) {
+                            n -= 1;
+                        }
+                        if n > 0 {
+                            on_text(StreamKind::Thinking, &self.buf[..n]);
+                            self.buf.drain(..n);
+                        }
+                    }
+                    return;
+                }
+                StreamKind::Answer => {
+                    self.at_start = false;
+                    if !self.buf.is_empty() {
+                        on_text(StreamKind::Answer, &self.buf);
+                        self.buf.clear();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl TurnReport {
+    fn summary(&self) -> String {
+        let mut line = format!(
+            "{} tokens · {:.1} tok/s · ttft {:.0} ms · ctx {} · resumed {}/{}",
+            self.n,
+            self.tok_per_s,
+            self.ttft_ms,
+            self.context,
+            self.resumed,
+            self.prompt_tokens
+        );
+        if self.stats.accesses() > 0 {
+            line.push_str(&format!(
+                " · cache {:.0}% · {:.1} MB read",
+                self.stats.cache_hit_rate() * 100.0,
+                self.stats.bytes_read as f64 / 1e6
+            ));
+        }
+        line.push_str(&format!(" · {:.2}s", self.total_s));
+        line
+    }
+}
+
+impl Session {
+    fn load(opts: &Opts) -> Result<Session, String> {
+        macro_rules! note {
+            ($($arg:tt)*) => {
+                if !opts.quiet {
+                    eprintln!($($arg)*);
+                }
+            };
+        }
+
+        let use_gpu = !opts.no_gpu
+            && std::env::var("WEAVER_GPU")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+
+        let (model, experts, name, slots) =
+            if let (Some(dense), Some(container)) = (&opts.dense, &opts.experts) {
+                note!("loading {}…", dense.display());
+                let loaded = Model::load_dense(dense)
+                    .map_err(|e| format!("load {}: {e}", dense.display()))?;
+                let mut model = loaded.model;
+                let c = model.cfg.clone();
+                if use_gpu {
+                    let n = model.upload_to_gpu();
+                    note!("  uploaded {n} tensors to the GPU");
+                }
+                if env_flag("WEAVER_DENSE_Q4") {
+                    let (n, before) = model.shed_dense_to_q4();
+                    note!(
+                        "  dense half at 4 bits: {n} tensors, {:.0} -> {:.0} MiB vram",
+                        before as f64 / (1u64 << 20) as f64,
+                        gpu::resident_bytes() as f64 / (1u64 << 20) as f64
+                    );
+                }
+                if use_gpu {
+                    // The device decode's buffers, then the planned context's KV
+                    // mirror, both before the expert cache is sized: neither may
+                    // be the allocation that finds the card full.
+                    if model.prepare_device_decode() {
+                        note!("  device decode: engine ready");
+                    }
+                    let r = model.reserve_kv_mirrors();
+                    if r > 0 {
+                        note!("  kv mirror reserved: {:.0} MiB", r as f64 / (1u64 << 20) as f64);
+                    }
+                }
+                let (layout, blobs) = q4::layout_of_file(container)
+                    .map_err(|e| format!("container {}: {e}", container.display()))?;
+                if (layout.hidden, layout.inter) != (c.hidden, c.moe_intermediate) {
+                    return Err(format!(
+                        "container is {}x{}, model is {}x{}",
+                        layout.hidden, layout.inter, c.hidden, c.moe_intermediate
+                    ));
+                }
+                if blobs as usize != c.n_layers * c.n_experts {
+                    return Err(format!(
+                        "container has {blobs} blobs, model needs {}",
+                        c.n_layers * c.n_experts
+                    ));
+                }
+                let slots = opts
+                    .slots
+                    .unwrap_or_else(|| match gpu::mem_info() {
+                        Some((free, _)) if use_gpu => crate::budget::expert_vram_bytes(
+                            free as i64,
+                            &c,
+                            gpu::kv_plan_tokens(),
+                            model.cache_width(),
+                            gpu::attn_bytes() as u64,
+                        ) / layout.blob_bytes(),
+                        _ => 64,
+                    })
+                    .max(1);
+                let cont = Container::open(container, layout.blob_bytes())
+                    .map_err(|e| format!("open {}: {e}", container.display()))?;
+                let paged = Q4Paged::new(cont, layout, c.n_experts, slots, use_gpu);
+                let name = dense
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("packed model")
+                    .to_string();
+                (
+                    model,
+                    Box::new(paged) as Box<dyn ExpertSource>,
+                    name,
+                    slots,
+                )
+            } else {
+                let dir = opts
+                    .model
+                    .clone()
+                    .or_else(detect_model)
+                    .ok_or_else(|| {
+                        "no checkpoint found; pass --model DIR or --dense DIR --experts FILE".to_string()
+                    })?;
+                note!("loading {}…", dir.display());
+                let loaded =
+                    Model::load(&dir).map_err(|e| format!("load {}: {e}", dir.display()))?;
+                if !loaded.unused.is_empty() {
+                    note!(
+                        "  warning: {} checkpoint tensors were not consumed",
+                        loaded.unused.len()
+                    );
+                }
+                let mut model = loaded.model;
+                if use_gpu {
+                    let n = model.upload_to_gpu();
+                    note!("  uploaded {n} tensors to the GPU");
+                }
+                if env_flag("WEAVER_DENSE_Q4") {
+                    let _ = model.shed_dense_to_q4();
+                }
+                let experts = match loaded.experts {
+                    Some(r) => Box::new(r) as Box<dyn ExpertSource>,
+                    None => Box::new(NoExperts) as Box<dyn ExpertSource>,
+                };
+                let name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model")
+                    .to_string();
+                (model, experts, name, 0)
+            };
+
+        let c = model.cfg.clone();
+        let tokenizer_dir = opts.tokenizer.as_deref().or_else(|| {
+            if let Some(d) = &opts.dense {
+                Some(d.as_path())
+            } else {
+                opts.model.as_deref()
+            }
+        });
+        let tk = Tokenizer::open(tokenizer_dir.unwrap_or(Path::new(".")))
+            .map_err(|e| format!("tokenizer: {e}"))?;
+
+        // Thinking is a property of the tokenizer/template, not the attention
+        // mixer. Linear-attention checkpoints can reason too; forcing the empty
+        // block here made the setting look broken on the hybrid model.
+        let thinking = !opts.no_think && tk.supports_thinking();
+        let eos = tk.eos.first().copied();
+        let params = model.n_params();
+        let kv_width = model.cache_width().name();
+        let on_gpu = use_gpu && gpu::resident() > 0;
+
+        note!(
+            "weaver {} · {} · {} parameters",
+            env!("CARGO_PKG_VERSION"),
+            name,
+            human_params(params)
+        );
+        note!(
+            "  {} · {} layers · ctx {} · kv {}{}",
+            match c.kind {
+                AttnKind::Gqa => "GQA",
+                AttnKind::Mla => "MLA",
+            },
+            c.n_layers,
+            opts.ctx,
+            kv_width,
+            if on_gpu { " · GPU" } else { " · CPU" }
+        );
+        if slots > 0 {
+            note!("  experts: {slots} cache slots");
+        }
+        if opts.prompt.is_none() && !opts.serving {
+            note!("  /help for commands; /quit or Ctrl-D to exit");
+        }
+
+        Ok(Session {
+            model,
+            experts,
+            tk,
+            name: name.clone(),
+            on_gpu,
+            system: opts.system.clone(),
+            thinking,
+            eos,
+            history: Vec::new(),
+            cache: None,
+            last_stats: PagingStats::default(),
+            max_ctx: opts.ctx,
+            temperature: opts.temperature,
+            top_p: opts.top_p,
+            max_new: opts.max_new,
+            seed: opts.seed,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.history.clear();
+        self.cache = None;
+        self.model.reset();
+    }
+
+    /// Park the conversation's cache and leave a usable empty one in its place.
+    /// `std::mem::take` would leave a zero-layer cache, and the next forward
+    /// pass indexes `cache.layers[i]`.
+    fn take_cache(&mut self) -> KvCache {
+        self.model.take_cache()
+    }
+
+    fn append_turn(&self, ids: &mut Vec<u32>, role: &str, content: &str) {
+        ids.extend(
+            self.tk
+                .encode(&format!("<|im_start|>{role}\n{content}<|im_end|>\n")),
+        );
+    }
+
+    fn turn(&mut self, input: &str, announce: bool) -> Result<(), String> {
+        let mut in_think = false;
+        let mut answered = false;
+        let result = self.turn_impl(input, &mut |kind, text| match kind {
+            StreamKind::Thinking => {
+                // Reasoning is diagnostic output, so it stays on stderr and
+                // `--prompt` keeps a clean answer on stdout.
+                if !in_think {
+                    eprint!("thinking> ");
+                    in_think = true;
+                }
+                eprint!("{text}");
+                let _ = io::stderr().flush();
+            }
+            StreamKind::Answer => {
+                if in_think {
+                    eprintln!();
+                    in_think = false;
+                }
+                if announce && !answered {
+                    print!("weaver> ");
+                    answered = true;
+                }
+                print!("{text}");
+                let _ = io::stdout().flush();
+            }
+        });
+        if in_think {
+            eprintln!();
+        }
+        let report = result?;
+        let Some(report) = report else {
+            return Ok(());
+        };
+        println!();
+        eprintln!("  {}", report.summary());
+        Ok(())
+    }
+
+    /// Run one turn, handing typed UTF-8 chunks to `on_text` as they decode.
+    /// The terminal chat view uses this to stream into its transcript; the
+    /// line-oriented [`turn`](Self::turn) wrapper supplies printing callbacks.
+    fn turn_impl<F>(&mut self, input: &str, on_text: &mut F) -> Result<Option<TurnReport>, String>
+    where
+        F: FnMut(StreamKind, &str),
+    {
+        let input = input.trim();
+        if input.is_empty() {
+            return Ok(None);
+        }
+
+        let mut ids = self.history.clone();
+        if ids.is_empty() && !self.system.is_empty() {
+            self.append_turn(&mut ids, "system", &self.system);
+        }
+        self.append_turn(&mut ids, "user", input);
+        ids.extend(self.tk.encode("<|im_start|>assistant\n"));
+        if self.thinking {
+            ids.extend(self.tk.encode(&format!("{THINK_OPEN}\n")));
+        } else if self.tk.supports_thinking() {
+            ids.extend(self.tk.encode(&format!("{THINK_OPEN}\n\n{THINK_CLOSE}\n\n")));
+        }
+
+        if ids.len() + self.max_new > self.max_ctx {
+            return Err(format!(
+                "conversation is {} tokens and the budget is {}; use /clear or raise --ctx",
+                ids.len(),
+                self.max_ctx
+            ));
+        }
+        if ids.len() > 4096 * 32 {
+            return Err("prompt is implausibly large".into());
+        }
+
+        let resume = self.cache.take();
+        let resumed = resume_prefix(&mut self.model, &ids, resume);
+        let t0 = Instant::now();
+        let mut logits = self
+            .model
+            .forward(&ids[resumed..], self.experts.as_mut());
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_first = Instant::now();
+
+        let cfg = GenConfig {
+            max_new: self.max_new,
+            temperature: self.temperature,
+            top_p: self.top_p,
+            seed: self.seed,
+        };
+        let mut rng = Rng::new(self.seed);
+        let mut gen_ids: Vec<u32> = Vec::with_capacity(self.max_new);
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut shown = 0usize;
+        let mut splitter = ThinkSplitter::new(self.thinking);
+
+        for step in 0..self.max_new {
+            let tok = sample(&logits, &cfg, &mut rng);
+            gen_ids.push(tok);
+            if self.tk.eos.contains(&tok) {
+                break;
+            }
+
+            bytes.extend_from_slice(&self.tk.decode_bytes(&[tok]));
+            // A multi-byte character can straddle two tokens; emit only whole ones.
+            loop {
+                match std::str::from_utf8(&bytes[shown..]) {
+                    Ok(s) => {
+                        if !s.is_empty() {
+                            splitter.feed(s, on_text);
+                        }
+                        shown = bytes.len();
+                        break;
+                    }
+                    Err(e) => {
+                        let good = e.valid_up_to();
+                        if good == 0 {
+                            break;
+                        }
+                        splitter.feed(
+                            std::str::from_utf8(&bytes[shown..shown + good]).unwrap(),
+                            on_text,
+                        );
+                        shown += good;
+                    }
+                }
+            }
+
+            if step + 1 == self.max_new {
+                break;
+            }
+            logits = self.model.forward(&[tok], self.experts.as_mut());
+        }
+        splitter.finish(on_text);
+
+        let decode_s = t_first.elapsed().as_secs_f64();
+        let total_s = t0.elapsed().as_secs_f64();
+
+        let now = self.experts.stats();
+        let stats = PagingStats {
+            hits: now.hits.saturating_sub(self.last_stats.hits),
+            ram_hits: now.ram_hits.saturating_sub(self.last_stats.ram_hits),
+            misses: now.misses.saturating_sub(self.last_stats.misses),
+            bytes_read: now.bytes_read.saturating_sub(self.last_stats.bytes_read),
+            wait_ns: now.wait_ns.saturating_sub(self.last_stats.wait_ns),
+            prefetch_issued: now
+                .prefetch_issued
+                .saturating_sub(self.last_stats.prefetch_issued),
+            prefetch_used: now
+                .prefetch_used
+                .saturating_sub(self.last_stats.prefetch_used),
+            prefetch_wasted_bytes: now
+                .prefetch_wasted_bytes
+                .saturating_sub(self.last_stats.prefetch_wasted_bytes),
+        };
+        self.last_stats = now;
+
+        // The cache covers everything emitted except the last sampled token,
+        // which is only fed if another step runs.
+        let context = self.model.cache_len();
+        let prompt_tokens = ids.len();
+        let mut ctx_ids = ids.clone();
+        if !gen_ids.is_empty() {
+            ctx_ids.extend_from_slice(&gen_ids[..gen_ids.len() - 1]);
+        }
+        debug_assert_eq!(ctx_ids.len(), context, "cache and stored context disagree");
+        let parked = self.take_cache();
+
+        let mut next = ids;
+        next.extend_from_slice(&gen_ids);
+        // Close the assistant turn even if it hit --max. If it already emitted
+        // any stop token, do not add a second one.
+        if !next
+            .last()
+            .is_some_and(|t| self.tk.eos.contains(t))
+        {
+            if let Some(eos) = self.eos {
+                next.push(eos);
+            }
+        }
+        next.extend(self.tk.encode("\n"));
+        self.history = next;
+        self.cache = Some((parked, ctx_ids));
+
+        let n = gen_ids
+            .iter()
+            .filter(|t| !self.tk.eos.contains(t))
+            .count();
+        let tok_per_s = if decode_s > 0.0 && n > 1 {
+            (n - 1) as f64 / decode_s
+        } else {
+            0.0
+        };
+
+        Ok(Some(TurnReport {
+            n,
+            tok_per_s,
+            ttft_ms,
+            context,
+            resumed,
+            prompt_tokens,
+            stats,
+            total_s,
+        }))
+    }
+}
+
+fn repl(chat: &mut Session) -> Result<(), String> {
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let mut line = String::new();
+
+    loop {
+        if interactive {
+            print!("you> ");
+            let _ = io::stdout().flush();
+        }
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("read stdin: {e}")),
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match text {
+            "/quit" | "/exit" | "/q" => break,
+            "/clear" | "/new" => {
+                chat.clear();
+                println!("conversation cleared");
+            }
+            "/help" | "/?" => {
+                println!(
+                    "commands:\n  /clear  forget the conversation and its KV cache\n  /quit   exit (also Ctrl-D)\n  /help   this text"
+                );
+            }
+            _ if text.starts_with('/') => {
+                eprintln!("weaver: unknown command {text}; try /help");
+            }
+            _ => {
+                if let Err(e) = chat.turn(text, interactive) {
+                    eprintln!("weaver: {e}");
+                }
+            }
+        }
+    }
+    if interactive {
+        println!();
+    }
+    Ok(())
+}
+
+fn detect_model() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("WEAVER_MODEL") {
+        let p = PathBuf::from(p);
+        if p.join("config.json").exists() {
+            return Some(p);
+        }
+    }
+    ["target/hf/Qwen2.5-0.5B", "target/hf/SmolLM2-135M"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.join("config.json").exists())
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
+}
+
+fn human_params(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1e9)
+    } else {
+        format!("{:.0}M", n as f64 / 1e6)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect(splitter: &mut ThinkSplitter, chunks: &[&str]) -> (String, String) {
+        let mut thinking = String::new();
+        let mut answer = String::new();
+        let mut take = |kind: StreamKind, text: &str| match kind {
+            StreamKind::Thinking => thinking.push_str(text),
+            StreamKind::Answer => answer.push_str(text),
+        };
+        for chunk in chunks {
+            splitter.feed(chunk, &mut take);
+        }
+        splitter.finish(&mut take);
+        (thinking, answer)
+    }
+
+    #[test]
+    fn reasoning_is_split_from_the_answer_even_when_the_tag_is_chunked() {
+        let split = THINK_CLOSE.len() / 2;
+        let before = format!("Let me think{}", &THINK_CLOSE[..split]);
+        let after = format!("{}\n\nThe sky is blue.", &THINK_CLOSE[split..]);
+        let mut splitter = ThinkSplitter::new(true);
+        let (thinking, answer) = collect(&mut splitter, &[&before, &after]);
+        assert_eq!(thinking, "Let me think");
+        assert_eq!(answer, "\n\nThe sky is blue.");
+    }
+
+    #[test]
+    fn an_unclosed_reasoning_block_survives_to_the_end() {
+        let mut splitter = ThinkSplitter::new(true);
+        let (thinking, answer) = collect(&mut splitter, &["still ", "thinking"]);
+        assert_eq!(thinking, "still thinking");
+        assert!(answer.is_empty());
+    }
+
+    #[test]
+    fn a_model_that_emits_its_own_opening_tag_does_not_show_the_tag() {
+        let mut splitter = ThinkSplitter::new(true);
+        let (thinking, answer) = collect(
+            &mut splitter,
+            &[THINK_OPEN, "inside", THINK_CLOSE, "outside"],
+        );
+        assert_eq!(thinking, "inside");
+        assert_eq!(answer, "outside");
+    }
+
+    #[test]
+    fn answer_only_models_do_not_enter_the_reasoning_state() {
+        let mut splitter = ThinkSplitter::new(false);
+        let (thinking, answer) = collect(&mut splitter, &["Just ", "an answer"]);
+        assert!(thinking.is_empty());
+        assert_eq!(answer, "Just an answer");
+    }
+}

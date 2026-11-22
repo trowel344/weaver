@@ -59,6 +59,13 @@ const VERSION_F32: u32 = 1;
 const VERSION_F16: u32 = 2;
 /// Half width, bfloat16.
 const VERSION_BF16: u32 = 3;
+/// 8-bit records: each per-position buffer is its `i8` codes followed by its
+/// bf16 scales, one per `attn::I8_BLOCK` codes.
+const VERSION_I8: u32 = 4;
+/// Keys at 8 bits, values at 4 (each buffer: codes, then scales).
+const VERSION_K8V4: u32 = 5;
+/// Keys and values at 4 bits.
+const VERSION_I4: u32 = 6;
 const HEADER_BYTES: usize = 32;
 /// 16 GiB: a guard against a torn header asking for an absurd allocation, not a
 /// limit anyone should reach (16k tokens of this model is 640 MiB of KV plus
@@ -163,6 +170,9 @@ fn version_of(width: KvWidth) -> u32 {
         KvWidth::F32 => VERSION_F32,
         KvWidth::F16 => VERSION_F16,
         KvWidth::BF16 => VERSION_BF16,
+        KvWidth::I8 => VERSION_I8,
+        KvWidth::K8V4 => VERSION_K8V4,
+        KvWidth::I4 => VERSION_I4,
     }
 }
 
@@ -172,6 +182,9 @@ fn width_of(version: u32) -> Option<KvWidth> {
         VERSION_F32 => Some(KvWidth::F32),
         VERSION_F16 => Some(KvWidth::F16),
         VERSION_BF16 => Some(KvWidth::BF16),
+        VERSION_I8 => Some(KvWidth::I8),
+        VERSION_K8V4 => Some(KvWidth::K8V4),
+        VERSION_I4 => Some(KvWidth::I4),
         _ => None,
     }
 }
@@ -194,10 +207,8 @@ fn payload_bytes(cache: &KvCache) -> u64 {
         .layers
         .iter()
         .map(|l| {
-            (l.k.len() * l.k.width().bytes()
-                + l.v.len() * l.v.width().bytes()
-                + l.pe.len() * l.pe.width().bytes()
-                + (l.conv.len() + l.state.len()) * 4) as u64
+            (l.k.bytes() + l.v.bytes() + l.pe.bytes() + (l.conv.len() + l.state.len()) * 4)
+                as u64
         })
         .sum()
 }
@@ -291,6 +302,11 @@ fn write_buf<W: Write + ?Sized>(w: &mut W, buf: &KvBuf) -> io::Result<()> {
     match buf {
         KvBuf::F32(v) => write_f32s(w, v),
         KvBuf::F16(v) | KvBuf::BF16(v) => write_u16s(w, v),
+        KvBuf::I8 { .. } | KvBuf::I4 { .. } => {
+            let (codes, scales) = buf.raw();
+            w.write_all(codes)?;
+            w.write_all(scales)
+        }
     }
 }
 
@@ -300,6 +316,35 @@ fn read_buf<R: Read + ?Sized>(r: &mut R, n: u64, width: KvWidth) -> io::Result<K
         KvWidth::F32 => KvBuf::F32(read_f32s(r, n as usize)?),
         KvWidth::F16 => KvBuf::F16(read_u16s(r, n as usize)?),
         KvWidth::BF16 => KvBuf::BF16(read_u16s(r, n as usize)?),
+        KvWidth::I8 => {
+            let n = n as usize;
+            if n % crate::attn::I8_BLOCK != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("an 8-bit buffer of {n} elements is not whole blocks"),
+                ));
+            }
+            let mut q = vec![0u8; n];
+            r.read_exact(&mut q)?;
+            let s = read_u16s(r, n / crate::attn::I8_BLOCK)?;
+            KvBuf::I8 { q: q.into_iter().map(|b| b as i8).collect(), s }
+        }
+        KvWidth::I4 => {
+            let n = n as usize;
+            if n % crate::attn::I8_BLOCK != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a 4-bit buffer of {n} elements is not whole blocks"),
+                ));
+            }
+            let mut q = vec![0u8; n / 2];
+            r.read_exact(&mut q)?;
+            let s = read_u16s(r, n / crate::attn::I8_BLOCK)?;
+            KvBuf::I4 { q, s }
+        }
+        KvWidth::K8V4 => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "k8v4 is not a buffer width"));
+        }
     })
 }
 
@@ -320,7 +365,7 @@ fn check_cache(cache: &KvCache, shape: &KvShape) -> io::Result<usize> {
     for (i, (l, s)) in cache.layers.iter().zip(&shape.layers).enumerate() {
         // Every layer of a record is at the record's width: the version in the
         // header is the width, so a mixed record could not be read back.
-        if l.k.width() != width || l.v.width() != width || l.pe.width() != width {
+        if l.k.width() != width.k_buf() || l.v.width() != width.v_buf() || l.pe.width() != width.k_buf() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("layer {i} is not at the cache's width"),
@@ -417,7 +462,7 @@ fn read_blob<R: Read + ?Sized>(r: &mut R, shape: &KvShape) -> io::Result<(KvCach
     let Some(width) = width_of(version) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("kv record version {version}, expected {VERSION_F32}..{VERSION_BF16}"),
+            format!("kv record version {version}, expected {VERSION_F32}..{VERSION_I4}"),
         ));
     };
     let hash = u32at(12);
@@ -462,12 +507,12 @@ fn read_blob<R: Read + ?Sized>(r: &mut R, shape: &KvShape) -> io::Result<(KvCach
         // and those positions must be the token count in the header; the state
         // buffers are constant. This is what stops a corrupt count from making
         // attention read past the end later.
-        for (got, want, per_pos) in [
-            (c[0], s.k, true),
-            (c[1], s.v, true),
-            (c[2], s.pe, true),
-            (c[3], s.conv, false),
-            (c[4], s.state, false),
+        for (got, want, per_pos, bw) in [
+            (c[0], s.k, true, width.k_buf()),
+            (c[1], s.v, true, width.v_buf()),
+            (c[2], s.pe, true, width.k_buf()),
+            (c[3], s.conv, false, width),
+            (c[4], s.state, false, width),
         ] {
             if want == 0 {
                 if got != 0 {
@@ -491,8 +536,7 @@ fn read_blob<R: Read + ?Sized>(r: &mut R, shape: &KvShape) -> io::Result<(KvCach
             }
             // The per-position buffers are at the record's width; the recurrent
             // state is always `f32`.
-            let bytes_per = if per_pos { width.bytes() } else { 4 };
-            seen += got * bytes_per as u64;
+            seen += if per_pos { bw.bytes_for(got) } else { got * 4 };
         }
     }
     if seen != payload {
@@ -507,12 +551,13 @@ fn read_blob<R: Read + ?Sized>(r: &mut R, shape: &KvShape) -> io::Result<(KvCach
             // A restored record is a conversation the device KV mirror has
             // never seen, even when the length matches.
             epoch: crate::attn::next_epoch(),
-            k: read_buf(r, c[0], width)?,
-            v: read_buf(r, c[1], width)?,
-            pe: read_buf(r, c[2], width)?,
+            k: read_buf(r, c[0], width.k_buf())?,
+            v: read_buf(r, c[1], width.v_buf())?,
+            pe: read_buf(r, c[2], width.k_buf())?,
             conv: read_f32s(r, c[3] as usize)?,
             state: read_f32s(r, c[4] as usize)?,
             len: n_tokens,
+            stable: 0,
         };
         *l = lc;
     }
@@ -647,6 +692,41 @@ impl KvTier {
             clock: 0,
             stats: Stats::default(),
         };
+        // Recovery runs as its own pass, before any record is registered. It
+        // renames files into the live namespace, and a file created while
+        // `read_dir` is iterating may or may not be returned by that same
+        // iteration — so a restored record could silently go unregistered.
+        let mut recovered = false;
+        for ent in fs::read_dir(&tier.dir)? {
+            let path = ent?.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // Stale temporaries from a write that was killed part-way. The
+            // rename never happened, so this file was never a record; it is
+            // safe to remove and must not be mistaken for one.
+            if name.ends_with(".kv.tmp") {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            // A held copy is the last durable version of a record that was
+            // taken (or replaced) and whose newer version never reached the
+            // disk. A live record of the same id can only exist if a newer
+            // version *was* made durable, and then the held copy is stale.
+            // Otherwise the held copy is the newest version there is, so it is
+            // restored rather than dropped.
+            if let Some(id) = name.strip_suffix(".kv.held") {
+                let live = tier.dir.join(format!("{id}.kv"));
+                if live.exists() {
+                    let _ = fs::remove_file(&path);
+                } else if fs::rename(&path, &live).is_ok() {
+                    recovered = true;
+                }
+            }
+        }
+        if recovered {
+            tier.sync_dir();
+        }
         let mut found: Vec<(String, Vec<u32>, usize)> = Vec::new();
         for ent in fs::read_dir(&tier.dir)? {
             let ent = ent?;
@@ -671,6 +751,12 @@ impl KvTier {
     }
 
     /// Header plus token ids, without touching the buffers.
+    ///
+    /// The file length is checked against the header, because a record can be
+    /// **truncated**: a write that is killed part-way leaves the header intact
+    /// and the payload short. A header-only check would register that as a
+    /// valid record and the corruption would surface much later, as a panic on
+    /// the first read — after the file had already been taken and deleted.
     fn peek(&self, path: &Path) -> io::Result<(Vec<u32>, usize)> {
         let f = File::open(path)?;
         let meta = f.metadata()?;
@@ -681,6 +767,11 @@ impl KvTier {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a kv record"));
         }
         let u32at = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
+        let u64at = |o: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&head[o..o + 8]);
+            u64::from_le_bytes(b)
+        };
         if u32at(12) != self.shape.hash {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "other shape"));
         }
@@ -690,8 +781,28 @@ impl KvTier {
         }
         let n_layers = u32at(16) as usize;
         let n_tokens = u32at(20) as usize;
+        let payload = u64at(24);
         if n_layers != self.shape.n_layers() || n_tokens == 0 || n_tokens > (1 << 26) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad header"));
+        }
+        if payload > MAX_BLOB_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "payload implausible"));
+        }
+        // Header + per-layer counts + token ids + payload. The counts and the
+        // token ids are read below, so this is the length the file must have
+        // once it is whole.
+        let expect = HEADER_BYTES as u64
+            + n_layers as u64 * 5 * 8
+            + n_tokens as u64 * 4
+            + payload;
+        if meta.len() != expect {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "truncated record: {} bytes on disk, {expect} expected",
+                    meta.len()
+                ),
+            ));
         }
         let skip = (n_layers * 5 * 8) as u64;
         io::copy(&mut (&mut r).take(skip), &mut io::sink())?;
@@ -706,6 +817,30 @@ impl KvTier {
 
     fn path_of(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.kv"))
+    }
+
+    /// Where a record lives between `take` and the next `put`.
+    ///
+    /// `take` used to *delete* the file, which meant the record's only copy was
+    /// gone for the whole time the caller held it, and a crash in between lost
+    /// the conversation outright. A rename keeps the bytes on disk without
+    /// making them visible to the tier's scan, so an interrupted `take` is
+    /// recoverable instead of destructive.
+    fn held_path_of(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.kv.held"))
+    }
+
+    /// Where a record is written before it is renamed into place.
+    fn temp_path_of(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.kv.tmp"))
+    }
+
+    /// Make the directory's entries durable. A rename is atomic, but until the
+    /// directory itself is synced a power loss can undo it.
+    fn sync_dir(&self) {
+        if let Ok(d) = File::open(&self.dir) {
+            let _ = d.sync_all();
+        }
     }
 
     fn id_ok(id: &str) -> bool {
@@ -794,9 +929,13 @@ impl KvTier {
                 self.stats.ssd_hits += 1;
                 self.stats.bytes_moved += e.bytes as u64;
                 let (cache, tokens) = got?;
-                // The caller will `put` it back; leaving the file would store it
-                // three times over during a demote-to-VRAM round trip.
-                let _ = fs::remove_file(&path);
+                // Rename rather than delete. The caller holds the record now,
+                // but the file is still the only copy on disk: if this process
+                // dies before the next `put`, the conversation is still there
+                // to recover. Deleting it made an interrupted `take` lose the
+                // record outright. The `.held` suffix keeps it out of the
+                // tier's scan, so it is not counted twice.
+                let _ = fs::rename(&path, self.held_path_of(&id));
                 Ok(Some((cache, tokens, Tier::Ssd)))
             }
         }
@@ -812,9 +951,20 @@ impl KvTier {
             ));
         }
         let bytes = blob_bytes(&cache, tokens.len());
-        // Replace in place, so a re-`put` of the same id does not leak a file or
-        // leave a stale token list behind.
-        self.remove(id, true);
+        // Replace in place, so a re-`put` of the same id does not leave a stale
+        // token list behind. An older version on the disk is *not* deleted
+        // here: the new one lands in RAM, which does not survive the process,
+        // so the old file is moved aside as the held copy and only removed
+        // once the new version is itself on the disk (`demote`).
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+            let e = self.entries.remove(pos);
+            if matches!(e.loc, Loc::Ssd) {
+                let _ = fs::rename(self.path_of(id), self.held_path_of(id));
+            }
+            self.release(e, false);
+        }
+        // A held copy left by `take` is likewise kept until then: deleting it
+        // now would leave the conversation with no durable copy at all.
         self.clock += 1;
         let last = self.clock;
         self.entries.push(Entry { id: id.to_string(), tokens, bytes, loc: Loc::Ram(cache), last });
@@ -823,12 +973,6 @@ impl KvTier {
         Ok(self.tier_of(id).unwrap_or(Tier::Ssd))
     }
 
-    fn remove(&mut self, id: &str, drop_file: bool) {
-        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
-            let e = self.entries.remove(pos);
-            self.release(e, drop_file);
-        }
-    }
 
     fn release(&mut self, e: Entry, drop_file: bool) {
         match e.loc {
@@ -842,6 +986,13 @@ impl KvTier {
                     let _ = fs::remove_file(self.path_of(&e.id));
                 }
             }
+        }
+        // A deliberate drop (eviction past `max_records`) drops every copy,
+        // whichever tier the record was in: a held copy left behind would
+        // resurrect the record on the next `open`.
+        if drop_file {
+            let _ = fs::remove_file(self.held_path_of(&e.id));
+            let _ = fs::remove_file(self.temp_path_of(&e.id));
         }
     }
 
@@ -895,19 +1046,45 @@ impl KvTier {
             }
         }
         let path = self.path_of(&id);
-        let written = File::create(&path).and_then(|f| {
+        // Write to a temporary name and rename it into place. A rename is
+        // atomic within a directory, so the record at `path` is either the old
+        // one or the complete new one — never a half-written file with a valid
+        // header and a truncated payload. Writing in place (File::create +
+        // write) is what let a killed process leave a corrupt record behind:
+        // the header landed first, and the payload was cut short.
+        let tmp = self.temp_path_of(&id);
+        let written = File::create(&tmp).and_then(|f| {
             let mut w = BufWriter::with_capacity(1 << 20, f);
             let n = write_blob(&mut w, &cache, &tokens, &self.shape)?;
             w.flush()?;
+            // fsync before the rename: without it the rename can land before
+            // the data does, which is the same torn-file problem one level down.
+            w.get_ref().sync_all()?;
             Ok(n)
         });
         match written {
             Ok(_) => {
-                self.entries[pos].loc = Loc::Ssd;
-                self.stats.demoted_ssd += 1;
-                self.stats.bytes_moved += bytes as u64;
+                match fs::rename(&tmp, &path) {
+                    Ok(()) => {
+                        // Sync the rename, then retire the older durable copy:
+                        // in that order, there is no instant at which the disk
+                        // holds neither version.
+                        self.sync_dir();
+                        let _ = fs::remove_file(self.held_path_of(&id));
+                        self.entries[pos].loc = Loc::Ssd;
+                        self.stats.demoted_ssd += 1;
+                        self.stats.bytes_moved += bytes as u64;
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        eprintln!("weaver: kv demote {id} failed: {e}; record dropped");
+                        let e = self.entries.remove(pos);
+                        self.release(e, false);
+                    }
+                }
             }
             Err(e) => {
+                let _ = fs::remove_file(&tmp);
                 // Nowhere to put it. Keeping it in RAM past the budget is worse
                 // than dropping the record, and the caller still holds nothing.
                 eprintln!("weaver: kv demote {id} failed: {e}; record dropped");
@@ -1033,7 +1210,11 @@ mod tests {
         assert_eq!(tier, Tier::Ssd);
         assert_eq!(toks, tokens(7));
         same(&got, &want);
-        assert!(!dir.join("chat.kv").exists());
+        // `take` renames the record aside rather than deleting it: the bytes
+        // stay on disk until the caller puts the record back, so an
+        // interrupted take is recoverable instead of losing the conversation.
+        assert!(!dir.join("chat.kv").exists(), "the live name is free while held");
+        assert!(dir.join("chat.kv.held").exists(), "the bytes are still on disk");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1071,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_record_errors_instead_of_panicking() {
+    fn a_truncated_record_is_skipped_not_registered() {
         let dir = tmp("truncated");
         {
             let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
@@ -1080,8 +1261,181 @@ mod tests {
         let p = dir.join("chat.kv");
         let bytes = fs::read(&p).unwrap();
         fs::write(&p, &bytes[..bytes.len() - 7]).unwrap();
+        // The header is intact and only the payload is short, which is exactly
+        // what a write killed part-way leaves behind. A header-only check would
+        // register this as a valid record and the corruption would surface
+        // later, as a failed read of a file that had already been taken.
         let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
-        assert!(t.take("chat").is_err(), "short file must be an error");
+        assert_eq!(t.tier_of("chat"), None, "a truncated record must not be registered");
+        assert!(t.take("chat").unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_that_goes_bad_after_open_errors_instead_of_panicking() {
+        let dir = tmp("corrupt");
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("chat", cache(4), tokens(4)).unwrap();
+        }
+        let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        // Corrupted after the tier registered it: the read must be an error,
+        // not a panic, and the caller must be able to carry on.
+        fs::write(dir.join("chat.kv"), b"not a kv record at all").unwrap();
+        assert!(t.take("chat").is_err(), "a corrupt record must be an error");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_interrupted_by_a_take_is_recovered_on_reopen() {
+        let dir = tmp("interrupted");
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("chat", cache(6), tokens(6)).unwrap();
+            // Take it and never put it back: the process died here.
+            let (got, toks, _) = t.take("chat").unwrap().expect("on disk");
+            same(&got, &cache(6));
+            assert_eq!(toks, tokens(6));
+        }
+        // The conversation is still on disk and comes back.
+        let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        assert_eq!(t.tier_of("chat"), Some(Tier::Ssd), "an interrupted take must not lose the record");
+        let (got, toks, _) = t.take("chat").unwrap().expect("recovered");
+        same(&got, &cache(6));
+        assert_eq!(toks, tokens(6));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The on-disk state a crash between `take` and `put` leaves, built by
+    /// hand: no live file, only the held copy. It must be registered on open
+    /// (this is what a rename made during the `read_dir` scan could miss).
+    #[test]
+    fn a_lone_held_copy_is_restored_and_registered() {
+        let dir = tmp("lone-held");
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("a", cache(3), tokens(3)).unwrap();
+            t.put("b", cache(5), tokens(5)).unwrap();
+        }
+        fs::rename(dir.join("b.kv"), dir.join("b.kv.held")).unwrap();
+        let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        assert_eq!(t.tier_of("a"), Some(Tier::Ssd));
+        assert_eq!(t.tier_of("b"), Some(Tier::Ssd), "the held copy must be registered");
+        assert!(dir.join("b.kv").exists() && !dir.join("b.kv.held").exists());
+        let (got, toks, _) = t.take("b").unwrap().expect("restored");
+        same(&got, &cache(5));
+        assert_eq!(toks, tokens(5));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A crash after the newer version's rename but before the held copy was
+    /// removed: the live file is the newer one and must win.
+    #[test]
+    fn a_live_record_wins_over_a_stale_held_copy() {
+        let dir = tmp("live-wins");
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("chat", cache(3), tokens(3)).unwrap();
+        }
+        let old = fs::read(dir.join("chat.kv")).unwrap();
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("chat", cache(6), tokens(6)).unwrap();
+        }
+        fs::write(dir.join("chat.kv.held"), &old).unwrap();
+        let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        assert!(!dir.join("chat.kv.held").exists(), "the stale held copy is removed");
+        assert_eq!(t.tokens("chat"), Some(tokens(6).as_slice()));
+        let (got, _, _) = t.take("chat").unwrap().expect("live");
+        same(&got, &cache(6));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// take, then put back into RAM (which does not survive the process),
+    /// then die: the durable copy from before the take must still be there.
+    #[test]
+    fn a_put_into_ram_keeps_the_durable_copy_until_it_is_replaced_on_disk() {
+        let dir = tmp("put-ram");
+        let big = 64 << 20;
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("chat", cache(4), tokens(4)).unwrap();
+        }
+        {
+            let mut t = KvTier::open(&dir, shape(), big, 0, 8).unwrap();
+            let (c, toks, _) = t.take("chat").unwrap().expect("on disk");
+            assert_eq!(t.put("chat", c, toks).unwrap(), Tier::Ram);
+            assert!(dir.join("chat.kv.held").exists(), "the only durable copy is kept");
+        }
+        let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        assert_eq!(t.tier_of("chat"), Some(Tier::Ssd), "the record survived the crash");
+        // Once a newer version reaches the disk, the held copy is retired.
+        let (_, toks, _) = t.take("chat").unwrap().expect("recovered");
+        assert_eq!(toks, tokens(4));
+        assert_eq!(t.put("chat", cache(7), tokens(7)).unwrap(), Tier::Ssd);
+        assert!(dir.join("chat.kv").exists());
+        assert!(!dir.join("chat.kv.held").exists(), "superseded by a durable version");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Overwriting a record that is on the disk with a version that lands in
+    /// RAM must not delete the disk copy before the new one is durable.
+    #[test]
+    fn overwriting_an_ssd_record_keeps_it_until_the_new_one_is_durable() {
+        let dir = tmp("overwrite");
+        let one = blob_bytes(&cache(4), 4);
+        {
+            let mut t = KvTier::open(&dir, shape(), one, 0, 8).unwrap();
+            t.put("chat", cache(4), tokens(4)).unwrap();
+            t.put("other", cache(4), tokens(4)).unwrap(); // pushes "chat" to disk
+            assert_eq!(t.tier_of("chat"), Some(Tier::Ssd));
+            t.put("chat", cache(2), tokens(2)).unwrap(); // the new version is in RAM
+            assert_eq!(t.tier_of("chat"), Some(Tier::Ram));
+        }
+        let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        assert_eq!(t.tokens("chat"), Some(tokens(4).as_slice()), "the durable version survives");
+        let (got, _, _) = t.take("chat").unwrap().expect("recovered");
+        same(&got, &cache(4));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Eviction past `max_records` is deliberate: it must not leave a held
+    /// copy behind to resurrect the record on the next open.
+    #[test]
+    fn eviction_drops_the_held_copy_too() {
+        let dir = tmp("evict-held");
+        let big = 64 << 20;
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("old", cache(3), tokens(3)).unwrap();
+        }
+        {
+            let mut t = KvTier::open(&dir, shape(), big, 0, 1).unwrap();
+            let (c, toks, _) = t.take("old").unwrap().expect("on disk");
+            t.put("old", c, toks).unwrap();
+            t.put("new", cache(2), tokens(2)).unwrap(); // evicts "old"
+            assert_eq!(t.tier_of("old"), None);
+            assert!(!dir.join("old.kv.held").exists());
+        }
+        let t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        assert_eq!(t.tier_of("old"), None, "an evicted record stays evicted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_temporary_is_removed_and_never_read_as_a_record() {
+        let dir = tmp("stale-tmp");
+        {
+            let mut t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+            t.put("chat", cache(4), tokens(4)).unwrap();
+        }
+        // A write that was killed before its rename leaves this behind.
+        let mut junk = fs::read(dir.join("chat.kv")).unwrap();
+        junk.truncate(junk.len() / 2);
+        fs::write(dir.join("chat.kv.tmp"), &junk).unwrap();
+        let t = KvTier::open(&dir, shape(), 0, 0, 8).unwrap();
+        assert!(!dir.join("chat.kv.tmp").exists(), "a stale temporary must be cleaned up");
+        assert_eq!(t.tier_of("chat"), Some(Tier::Ssd), "the real record is untouched");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -303,6 +303,16 @@ impl Tokenizer {
         self.id_bytes.len()
     }
 
+    /// True when the tokenizer has both reasoning delimiters as atomic
+    /// tokens. Qwen3-family checkpoints advertise thinking this way, and the
+    /// chat template opens the block for them; other families do not have it.
+    pub fn supports_thinking(&self) -> bool {
+        ["\u{3c}think\u{3e}", "\u{3c}/think\u{3e}"].iter().all(|want| {
+            self.special.iter().any(|(content, _)| content == want)
+                || self.vocab.contains_key(*want)
+        })
+    }
+
     pub fn encode(&self, s: &str) -> Vec<u32> {
         let mut out = Vec::new();
         let mut rest = s;
@@ -416,6 +426,17 @@ mod tests {
         assert_eq!(tk.encode("<|im_end|>"), vec![6]);
         assert_eq!(tk.encode("a<|im_end|>b"), vec![0, 6, 1]);
         assert!(tk.eos.contains(&6));
+    }
+
+    #[test]
+    fn reasoning_tokens_are_recognised() {
+        let json = format!(
+            r#"{{"model":{{"type":"BPE","vocab":{{"a":0}},"merges":[]}},"added_tokens":[{{"id":1,"content":"{}"}},{{"id":2,"content":"{}"}}]}}"#,
+            "\u{3c}think\u{3e}",
+            "\u{3c}/think\u{3e}"
+        );
+        assert!(Tokenizer::from_json(&json).unwrap().supports_thinking());
+        assert!(!tiny().supports_thinking());
     }
 
     #[test]

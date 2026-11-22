@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::attn::{Attn, KvCache};
+use crate::attn::{Attn, KvBuf, KvCache};
 use crate::calib::{self, Role};
 use crate::cfg::ArchConfig;
 use crate::expert::{ExpertSource, ResidentExperts};
@@ -93,7 +93,15 @@ pub struct Model {
     /// The checkpoint has no `lm_head.weight`, so `lm_head` is a copy of
     /// `embed`. It is one tensor of parameters, not two.
     pub tied: bool,
-    pub cache: KvCache,
+    /// Private because the device-resident decode can hold the only current
+    /// copy of the recurrent state: every way in goes through [`Model::cache`],
+    /// [`Model::cache_mut`], [`Model::take_cache`] or [`Model::set_cache`],
+    /// which bring it home first.
+    cache: KvCache,
+    dev: crate::devdec::DevDecode,
+    /// The last [`Model::verify_rows`] ran on the device, so its rollback is
+    /// the device's (no recurrent state crosses the bus).
+    vdev: bool,
 }
 
 pub struct Loaded {
@@ -103,6 +111,59 @@ pub struct Loaded {
     /// the architecture was detected differently from how the file was written.
     pub unused: Vec<String>,
     pub params: u64,
+}
+
+/// What a forward pass should produce besides the last position's logits.
+///
+/// The defaults are the ordinary decode: one row of logits, every layer run.
+pub struct ForwardOpts {
+    /// Compute the head for every position, not just the last. The speculative
+    /// verifier needs one distribution per drafted position, and one pass over
+    /// the block is what it gets them for.
+    pub all_logits: bool,
+    /// Also apply the head to the residual stream at this depth, for the last
+    /// position. The shallow exit.
+    pub exit_head: Option<usize>,
+    /// Stop after this many layers. The layers below run; the rest do not, and
+    /// their caches do not move.
+    pub stop_layers: Option<usize>,
+    /// Also return the residual stream after the last layer that ran, for
+    /// every row (before the final norm). A multi-token-prediction head reads
+    /// the target's hidden state, so the verifier hands it over.
+    pub want_hidden: bool,
+    /// Skip the head entirely: `last` and `rows` come back empty. For a stack
+    /// whose head lives elsewhere (the MTP module shares the target's).
+    pub no_head: bool,
+}
+
+impl Default for ForwardOpts {
+    fn default() -> Self {
+        Self { all_logits: false, exit_head: None, stop_layers: None, want_hidden: false, no_head: false }
+    }
+}
+
+/// What a forward pass produced.
+pub struct ForwardOut {
+    /// The logits of the last position.
+    pub last: Vec<f32>,
+    /// The logits of every position, when they were asked for.
+    pub rows: Vec<Vec<f32>>,
+    /// The logits from a head applied at an intermediate depth.
+    pub exit: Option<Vec<f32>>,
+    /// `[n x hidden]`, the residual stream after the last layer, when
+    /// [`ForwardOpts::want_hidden`] asked for it; empty otherwise.
+    pub hidden: Vec<f32>,
+}
+
+/// Whether the device KV mirror for `ctx` tokens at `width` fits under its
+/// VRAM ceiling: only then is it worth reserving at that size.
+fn width_fits_plan(cfg: &ArchConfig, ctx: usize, width: crate::attn::KvWidth) -> bool {
+    crate::budget::mirror_bytes(cfg, ctx, width) <= crate::budget::mirror_cap_bytes()
+}
+
+/// Cut a KV buffer to `n` elements, keeping its width.
+fn trim(buf: &mut KvBuf, n: usize) {
+    buf.truncate(n);
 }
 
 impl Model {
@@ -239,7 +300,9 @@ impl Model {
                     n += 1;
                 }
             }
-            eprintln!("dense: {} payloads from {}", n, payload_file.display());
+            if std::env::var_os("WEAVER_TUI").is_none() {
+                eprintln!("dense: {} payloads from {}", n, payload_file.display());
+            }
         }
 
         let experts = if any_moe {
@@ -282,34 +345,59 @@ impl Model {
         });
         let width = match crate::budget::width_from_env() {
             Some(w) => {
-                eprintln!(
-                    "kv: {} context, {} wide (WEAVER_KV_WIDTH)",
-                    ctx_hint,
-                    w.name()
-                );
+                if std::env::var_os("WEAVER_TUI").is_none() {
+                    eprintln!(
+                        "kv: {} context, {} wide (WEAVER_KV_WIDTH)",
+                        ctx_hint,
+                        w.name()
+                    );
+                }
                 w
             }
-            None => match crate::budget::choose_width_with(&cfg, ctx_hint, &mem) {
-                Ok(w) => {
-                    eprintln!(
-                        "kv: {} context, {} wide ({}, {} resident, {} free)",
-                        ctx_hint,
-                        w.name(),
-                        crate::budget::human_bytes(
-                            crate::budget::KvGeometry::of(&cfg).kv_bytes(ctx_hint, w)
-                        ),
-                        crate::budget::human_bytes(resident),
-                        crate::budget::human_bytes(mem.available_bytes),
-                    );
+            None => match crate::budget::choose_width_dual(
+                &cfg,
+                ctx_hint,
+                &mem,
+                // With a card, the width must also leave the device mirror
+                // under its VRAM ceiling, or a long context decodes on the host.
+                (std::env::var("WEAVER_GPU").map(|v| v != "0").unwrap_or(true)
+                    && crate::gpu::init())
+                .then(crate::budget::mirror_cap_bytes),
+            ) {
+                Ok(d) => {
+                    let w = d.width;
+                    if std::env::var_os("WEAVER_TUI").is_none() {
+                        eprintln!(
+                            "kv: {} context, {} wide ({} host, {} resident, {} free; mirror {}{})",
+                            ctx_hint,
+                            w.name(),
+                            crate::budget::human_bytes(
+                                crate::budget::KvGeometry::of(&cfg).kv_bytes(ctx_hint, w)
+                            ),
+                            crate::budget::human_bytes(resident),
+                            crate::budget::human_bytes(mem.available_bytes),
+                            crate::budget::human_bytes(d.mirror_bytes),
+                            if d.mirror_fits { "" } else { ", over the VRAM ceiling: host scan" },
+                        );
+                    }
                     w
                 }
                 Err(e) => return Err(io::Error::new(io::ErrorKind::Other, e.to_string())),
             },
         };
 
+        // The device KV mirror is sized for the planned context on first use,
+        // and the expert cache is sized after this with the mirror subtracted
+        // (`budget::expert_vram_bytes`), so neither starves the other.
+        if width_fits_plan(&cfg, ctx_hint, width) {
+            crate::gpu::kv_plan(ctx_hint);
+        }
+
         Ok(Loaded {
             model: Model {
                 cache: KvCache::new_with_width(cfg.n_layers, 0, width),
+                dev: Default::default(),
+                vdev: false,
                 cfg,
                 prefix: prefix.clone(),
                 embed,
@@ -448,6 +536,30 @@ impl Model {
     /// expert cache is short of. A projection whose shape does not divide into
     /// 128-wide groups is left at its current width rather than guessed at.
     /// Returns `(tensors converted, device bytes before)`.
+/// Reserve every GQA layer's device KV mirror at the planned context
+    /// (`gpu::kv_plan`), now: call it after the dense half is on the card and
+    /// before the expert cache is sized, so the mirror is never the allocation
+    /// that finds the card full. Returns the bytes reserved (0 with no plan, no
+    /// card, or a mirror over its VRAM ceiling).
+    pub fn reserve_kv_mirrors(&self) -> usize {
+        let plan = crate::gpu::kv_plan_tokens();
+        if plan == 0 {
+            return 0;
+        }
+        let width = self.cache.width();
+        let (nkv, hd) = (self.cfg.n_kv_heads, self.cfg.head_dim);
+        let mut bytes = 0;
+        for l in &self.layers {
+            if let Attn::Gqa(g) = &l.attn {
+                let key = g as *const crate::attn::Gqa as usize;
+                if crate::gpu::kv_reserve(key, nkv, hd, width, plan) {
+                    bytes += crate::gpu::mirror_bytes(width, plan, nkv, hd);
+                }
+            }
+        }
+        bytes
+    }
+
     pub fn shed_dense_to_q4(&mut self) -> (usize, usize) {
         let before = crate::gpu::resident_bytes();
         let hidden = self.cfg.hidden;
@@ -523,7 +635,11 @@ impl Model {
                 put(&g.q, qd, hidden);
                 put(&g.k, kd, hidden);
                 put(&g.v, kd, hidden);
-                put(&g.o, hidden, qd);
+                // o_proj's own width, not q's: a gated layer's q rows carry the
+                // gate too (`[q | gate]` per head), so q is twice as wide as
+                // o's input, and sizing o from q made `put` see a length
+                // mismatch and quietly leave o_proj at full width.
+                put(&g.o, hidden, g.o.len() / hidden);
                 }
             }
             match &l.mlp {
@@ -837,14 +953,120 @@ impl Model {
     }
 
     pub fn reset(&mut self) {
+        // Nothing of the old conversation survives, so nothing comes home.
+        self.dev.discard();
         self.cache.reset();
+    }
+
+    /// Build the device-resident decode's engine now (see
+    /// [`crate::devdec::DevDecode::prepare`]). Call after the weights are on the
+    /// card and before sizing the expert cache. False when it cannot run here.
+    pub fn prepare_device_decode(&mut self) -> bool {
+        let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+        let parts = crate::devdec::Parts {
+            cfg: &self.cfg,
+            layers: &self.layers,
+            embed: &self.embed,
+            head,
+            norm: &self.norm,
+            cache: &mut self.cache,
+        };
+        self.dev.prepare(parts)
+    }
+
+    /// Allow (the default) or forbid the device-resident decode for this model.
+    /// Forbidding it brings the recurrent state home first.
+    pub fn set_device_decode(&mut self, on: bool) {
+        if !on {
+            self.dev.sync_host(&mut self.cache);
+            self.dev.invalidate();
+        }
+        self.dev.set_enabled(on);
+    }
+
+    /// The KV cache, with the recurrent state brought home from the device if
+    /// decode left it there.
+    pub fn cache(&mut self) -> &KvCache {
+        self.dev.sync_host(&mut self.cache);
+        &self.cache
+    }
+
+    /// The KV cache, for a caller that may change it. The device's copy of the
+    /// recurrent state is dropped: the next decode re-reads the host's.
+    pub fn cache_mut(&mut self) -> &mut KvCache {
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        &mut self.cache
+    }
+
+    /// Take the cache out (parking a conversation), leaving an empty one at the
+    /// same width.
+    pub fn take_cache(&mut self) -> KvCache {
+        let n = self.cache.layers.len();
+        let w = self.cache.width();
+        std::mem::replace(self.cache_mut(), KvCache::new_with_width(n, 0, w))
+    }
+
+    /// Install a cache (resuming a conversation).
+    pub fn set_cache(&mut self, cache: KvCache) {
+        self.dev.discard();
+        self.cache = cache;
+    }
+
+    /// Positions in the cache, without bringing anything home: the length is
+    /// the host's even while decode holds the recurrent state.
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// The width the cache is stored at.
+    pub fn cache_width(&self) -> crate::attn::KvWidth {
+        self.cache.width()
     }
 
     /// Run `tokens` through the stack and return the logits of the **last**
     /// token. The KV cache holds every token passed so far, so successive calls
     /// are a prefill followed by decode steps.
+    ///
+    /// A long prompt runs in chunks of [`prefill_chunk`] tokens. The result is
+    /// the same (attention is causal, and every chunk sees the cache the
+    /// previous ones wrote), but the activations a chunk holds are bounded by
+    /// the chunk rather than by the prompt, which at 120k tokens is the
+    /// difference between ~1 GiB and ~15 GiB of host memory. Within a chunk each
+    /// expert a layer needs is read once and runs over all of its rows.
     pub fn forward(&mut self, tokens: &[u32], experts: &mut dyn ExpertSource) -> Vec<f32> {
-        self.forward_impl(tokens, experts, None)
+        let chunk = prefill_chunk();
+        let last = if tokens.len() <= chunk {
+            self.forward_impl(tokens, experts, None).last
+        } else {
+            let mut last = Vec::new();
+            // `WEAVER_PREFILL_PROGRESS=1`: a line per chunk, for prompts long
+            // enough that the only other sign of life is the fan.
+            let progress = std::env::var_os("WEAVER_PREFILL_PROGRESS").is_some();
+            let t0 = std::time::Instant::now();
+            let mut done = 0usize;
+            for c in tokens.chunks(chunk) {
+                last = self.forward_impl(c, experts, None).last;
+                done += c.len();
+                if progress {
+                    let secs = t0.elapsed().as_secs_f64();
+                    eprintln!(
+                        "  prefill: {done}/{} tokens, {secs:.0} s, {:.0} tok/s",
+                        tokens.len(),
+                        done as f64 / secs.max(1e-9)
+                    );
+                }
+            }
+            last
+        };
+        // A prefill borrowed staging VRAM; decode wants it back for the KV
+        // mirror. Decode steps themselves never take it.
+        if tokens.len() >= crate::gpu::prefill_min_rows() {
+            experts.prefill_end();
+            crate::gpu::prefill_release();
+            crate::pftrace::dump();
+        }
+        last
     }
 
     /// Diagnostic: identical to `forward`, but also returns the hidden state
@@ -856,20 +1078,110 @@ impl Model {
         experts: &mut dyn ExpertSource,
     ) -> (Vec<f32>, Vec<Vec<f32>>) {
         let mut trace = Vec::new();
-        let logits = self.forward_impl(tokens, experts, Some(&mut trace));
-        (logits, trace)
+        let out = self.forward_impl(tokens, experts, Some(&mut trace));
+        (out.last, trace)
+    }
+
+    /// The logits of **every** position, not just the last.
+    ///
+    /// The speculative verifier needs each drafted position's distribution: it
+    /// compares the draft's token with the target's own choice at that
+    /// position, so one distribution per position is the whole job. One forward
+    /// pass over the block gives all of them, which is what makes the block
+    /// worth having.
+    pub fn forward_all(
+        &mut self,
+        tokens: &[u32],
+        experts: &mut dyn ExpertSource,
+    ) -> Vec<Vec<f32>> {
+        let opts = ForwardOpts { all_logits: true, ..Default::default() };
+        self.forward_inner(tokens, experts, None, opts).rows
+    }
+
+    /// The model's own head applied to the stack `layers` layers deep.
+    ///
+    /// This is the shallow exit: the same weights, a prefix of the layers, and
+    /// the logit lens on top. The layers below `layers` are the only ones that
+    /// run, so the rest of the stack's cache does not move and the experts the
+    /// deeper layers would have wanted are never asked for.
+    pub fn forward_exit(
+        &mut self,
+        tokens: &[u32],
+        experts: &mut dyn ExpertSource,
+        layers: usize,
+    ) -> Vec<f32> {
+        let opts = ForwardOpts { stop_layers: Some(layers), ..Default::default() };
+        self.forward_inner(tokens, experts, None, opts).last
+    }
+
+    /// The full stack's logits and the shallow exit's logits, in one pass.
+    ///
+    /// The exit's logits are what the model predicts with its own first
+    /// `layers` layers; the full stack's are what the answer has to agree
+    /// with. Getting both from one pass is what keeps the shallow exit's
+    /// overhead to a second head projection.
+    pub fn forward_with_exit(
+        &mut self,
+        tokens: &[u32],
+        experts: &mut dyn ExpertSource,
+        layers: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let opts = ForwardOpts { exit_head: Some(layers), ..Default::default() };
+        let out = self.forward_inner(tokens, experts, None, opts);
+        (out.last, out.exit.unwrap_or_default())
     }
 
     fn forward_impl(
         &mut self,
         tokens: &[u32],
         experts: &mut dyn ExpertSource,
-        mut trace: Option<&mut Vec<Vec<f32>>>,
-    ) -> Vec<f32> {
+        trace: Option<&mut Vec<Vec<f32>>>,
+    ) -> ForwardOut {
+        self.forward_inner(tokens, experts, trace, ForwardOpts::default())
+    }
+
+    fn forward_inner(
+        &mut self,
+        tokens: &[u32],
+        experts: &mut dyn ExpertSource,
+        trace: Option<&mut Vec<Vec<f32>>>,
+        opts: ForwardOpts,
+    ) -> ForwardOut {
         let n = tokens.len();
         assert!(n > 0, "need at least one token");
         let hidden = self.cfg.hidden;
-        let eps = self.cfg.rms_eps;
+
+        // Decode on the device when everything it needs is there. Anything that
+        // wants to look inside the step (a trace, a calibration pass, the probe,
+        // a shallow exit) keeps the host path.
+        let plain = trace.is_none()
+            && opts.exit_head.is_none()
+            && opts.stop_layers.is_none()
+            && calib::capture(|_| ()).is_none()
+            && !crate::lookahead::enabled();
+        // Expert deferral (`defer.rs`, opt-in): one-row forwards only, and the
+        // last layer this forward runs never defers. Re-armed below for the host
+        // path, which drops anything an abandoned device step left queued.
+        let defer_layers = opts.stop_layers.unwrap_or(self.layers.len()).min(self.layers.len());
+        crate::defer::begin_forward(n, defer_layers);
+        if n == 1 && plain && crate::devdec::enabled() {
+            let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+            let parts = crate::devdec::Parts {
+                cfg: &self.cfg,
+                layers: &self.layers,
+                embed: &self.embed,
+                head,
+                norm: &self.norm,
+                cache: &mut self.cache,
+            };
+            if let Some(last) = self.dev.step(parts, tokens[0], experts) {
+                return ForwardOut { rows: vec![last.clone()], last, exit: None, hidden: Vec::new() };
+            }
+        }
+        // The host path reads and advances the recurrent state.
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        crate::defer::begin_forward(n, defer_layers);
 
         let mut x = vec![0.0f32; n * hidden];
         let s0 = std::time::Instant::now();
@@ -879,12 +1191,45 @@ impl Model {
             self.embed.row_into(t, hidden, &mut x[r * hidden..(r + 1) * hidden]);
         }
         stage_add(0, s0);
+        self.run_rows(x, n, experts, trace, opts)
+    }
 
+    /// Run the stack over `n` rows that are already vectors, not tokens.
+    ///
+    /// The multi-token-prediction head's input is a projection of the target's
+    /// hidden state and the next token's embedding, so it enters its own
+    /// one-layer stack here rather than through the embedding table. Always the
+    /// host path.
+    pub fn forward_rows(
+        &mut self,
+        x: Vec<f32>,
+        n: usize,
+        experts: &mut dyn ExpertSource,
+        opts: ForwardOpts,
+    ) -> ForwardOut {
+        assert!(n > 0 && x.len() == n * self.cfg.hidden, "forward_rows shape");
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        self.run_rows(x, n, experts, None, opts)
+    }
+
+    fn run_rows(
+        &mut self,
+        mut x: Vec<f32>,
+        n: usize,
+        experts: &mut dyn ExpertSource,
+        mut trace: Option<&mut Vec<Vec<f32>>>,
+        opts: ForwardOpts,
+    ) -> ForwardOut {
+        let hidden = self.cfg.hidden;
+        let eps = self.cfg.rms_eps;
         if let Some(t) = trace.as_deref_mut() {
             t.push(x.clone());
         }
 
         let mut normed = vec![0.0f32; n * hidden];
+        // The residual stream at an intermediate depth, for the shallow exit.
+        let mut exit_snap: Option<Vec<f32>> = None;
         for i in 0..self.layers.len() {
             let cfg = &self.cfg;
             let layer = &self.layers[i];
@@ -909,6 +1254,9 @@ impl Model {
             for (xv, av) in x.iter_mut().zip(&a) {
                 *xv += av;
             }
+            if n == 1 {
+                crate::lookahead::after_attn(i, &x, eps, &self.layers, &mut *experts);
+            }
 
             let s0 = std::time::Instant::now();
             for r in 0..n {
@@ -917,6 +1265,9 @@ impl Model {
                 math::rmsnorm(d, &layer.post_norm, eps);
             }
             stage_add(1, s0);
+            if n == 1 {
+                crate::lookahead::before_moe(i, &layer.mlp, &normed, &*experts);
+            }
             // The input of `gate_proj` and `up_proj`.
             calib::capture(|s| s.mlp_in(&normed, n));
             let s0 = std::time::Instant::now();
@@ -933,41 +1284,16 @@ impl Model {
                         // accumulated per batch, and a capture per row would
                         // mean a thread spawn per row per layer.
                         let mut inter_buf = vec![0.0f32; n * inter];
-                        for r in 0..n {
-                            let x = &normed[r * hidden..(r + 1) * hidden];
-                            let mut g = vec![0.0f32; inter];
-                            let mut u = vec![0.0f32; inter];
-                            math::matvec_w(&d.gate, inter, hidden, x, None, &mut g);
-                            math::matvec_w(&d.up, inter, hidden, x, None, &mut u);
-                            for j in 0..inter {
-                                inter_buf[r * inter + j] = math::silu(g[j]) * u[j];
-                            }
+                        let mut u = vec![0.0f32; n * inter];
+                        math::matmul_w(&d.gate, inter, hidden, &normed, n, None, &mut inter_buf);
+                        math::matmul_w(&d.up, inter, hidden, &normed, n, None, &mut u);
+                        for (gv, uv) in inter_buf.iter_mut().zip(&u) {
+                            *gv = math::silu(*gv) * uv;
                         }
                         calib::capture(|s| s.mlp_down(&inter_buf, n));
-                        for r in 0..n {
-                            let mut y = vec![0.0f32; hidden];
-                            math::matvec_w(
-                                &d.down,
-                                hidden,
-                                inter,
-                                &inter_buf[r * inter..(r + 1) * inter],
-                                None,
-                                &mut y,
-                            );
-                            out[r * hidden..(r + 1) * hidden].copy_from_slice(&y);
-                        }
+                        math::matmul_w(&d.down, hidden, inter, &inter_buf, n, None, &mut out);
                     } else {
-                        for r in 0..n {
-                            let y = moe::expert_mlp(
-                                &normed[r * hidden..(r + 1) * hidden],
-                                &d.gate,
-                                &d.up,
-                                &d.down,
-                                hidden,
-                                inter,
-                            );
-                            out[r * hidden..(r + 1) * hidden].copy_from_slice(&y);
-                        }
+                        out = moe::expert_mlp_rows(&normed, n, &d.gate, &d.up, &d.down, hidden, inter);
                     }
                     out
                 }
@@ -977,21 +1303,284 @@ impl Model {
             for (xv, mv) in x.iter_mut().zip(&m) {
                 *xv += mv;
             }
+            if n == 1 {
+                crate::lookahead::after_moe(i, &x, eps, &self.layers, &*experts);
+            }
             if let Some(t) = trace.as_deref_mut() {
                 t.push(x.clone());
             }
+            // The shallow exit reads the residual stream here: the model's own
+            // head, applied to the stack's output at this depth.
+            if opts.exit_head == Some(i + 1) {
+                exit_snap = Some(x.clone());
+            }
+            if opts.stop_layers == Some(i + 1) {
+                break;
+            }
         }
 
+        if n == 1 && crate::lookahead::enabled() {
+            crate::lookahead::token();
+        }
+        if opts.no_head {
+            let hidden_out = if opts.want_hidden { x } else { Vec::new() };
+            return ForwardOut { last: Vec::new(), rows: Vec::new(), exit: None, hidden: hidden_out };
+        }
         let s0 = std::time::Instant::now();
-        let mut last = x[(n - 1) * hidden..].to_vec();
-        math::rmsnorm(&mut last, &self.norm, eps);
-        // The input of the logits projection.
-        calib::capture(|s| s.head_in(&last, 1));
-        let mut logits = vec![0.0f32; self.cfg.vocab];
         let head = self.head();
-        math::matvec_w(head, self.cfg.vocab, hidden, &last, None, &mut logits);
+        // One projection per row the caller asked for: the last one normally,
+        // every one when the verifier needs each position's distribution.
+        let mut rows: Vec<Vec<f32>> = Vec::with_capacity(if opts.all_logits { n } else { 1 });
+        let want: Box<dyn Iterator<Item = usize>> = if opts.all_logits {
+            Box::new(0..n)
+        } else {
+            Box::new(n - 1..n)
+        };
+        for r in want {
+            let mut h = x[r * hidden..(r + 1) * hidden].to_vec();
+            math::rmsnorm(&mut h, &self.norm, eps);
+            if r == n - 1 {
+                // The input of the logits projection.
+                calib::capture(|s| s.head_in(&h, 1));
+            }
+            let mut logits = vec![0.0f32; self.cfg.vocab];
+            math::matvec_w(head, self.cfg.vocab, hidden, &h, None, &mut logits);
+            rows.push(logits);
+        }
+        // The shallow exit: the same head, applied to the residual stream at an
+        // intermediate depth. It is the logit lens, and it is what lets a model
+        // propose tokens for itself without a second set of weights.
+        let exit = opts.exit_head.and_then(|_| {
+            let snap = exit_snap.as_ref()?;
+            let mut h = snap[(n - 1) * hidden..].to_vec();
+            math::rmsnorm(&mut h, &self.norm, eps);
+            let mut logits = vec![0.0f32; self.cfg.vocab];
+            math::matvec_w(head, self.cfg.vocab, hidden, &h, None, &mut logits);
+            Some(logits)
+        });
         stage_add(4, s0);
-        logits
+        let last = rows.last().cloned().unwrap_or_default();
+        let hidden_out = if opts.want_hidden { x } else { Vec::new() };
+        ForwardOut { last, rows, exit, hidden: hidden_out }
+    }
+
+    /// A forward pass with explicit [`ForwardOpts`].
+    pub fn forward_opts(&mut self, tokens: &[u32], experts: &mut dyn ExpertSource, opts: ForwardOpts) -> ForwardOut {
+        self.forward_inner(tokens, experts, None, opts)
+    }
+
+    /// Every row's logits and the residual stream after the last layer
+    /// (`[n x hidden]`, before the final norm), in one pass.
+    pub fn forward_all_hidden(
+        &mut self,
+        tokens: &[u32],
+        experts: &mut dyn ExpertSource,
+    ) -> ForwardOut {
+        let opts = ForwardOpts { all_logits: true, want_hidden: true, ..Default::default() };
+        self.forward_inner(tokens, experts, None, opts)
+    }
+
+    /// A stack with no embedding table and no head of its own: the
+    /// multi-token-prediction module, whose input is a projection and whose
+    /// head is the target's. Its cache is plain GQA, so it truncates.
+    pub fn from_layers(cfg: ArchConfig, layers: Vec<Layer>, norm: Vec<f32>, width: crate::attn::KvWidth) -> Model {
+        let n = layers.len();
+        Model {
+            cache: KvCache::new_with_width(n, 0, width),
+            dev: Default::default(),
+            vdev: false,
+            prefix: String::new(),
+            embed: W::F32(Vec::new()),
+            layers,
+            norm,
+            lm_head: W::F32(Vec::new()),
+            tied: false,
+            cfg,
+        }
+    }
+
+    /// Cut the KV cache back to `len` positions.
+    ///
+    /// Speculative decoding needs this: a block of `k` drafted tokens is
+    /// verified in one forward pass, and only the accepted prefix may stay in
+    /// the context. Cutting the cache is not the same as never having written
+    /// the rejected tokens — the layers' own attention has to see exactly the
+    /// accepted context, or the next token is conditioned on words the answer
+    /// never used.
+    ///
+    /// A GatedDeltaNet layer cannot be rolled back: its recurrent state has
+    /// already advanced over the rejected tokens, and there is no closed form
+    /// for undoing that. A model with one refuses, and the caller is expected
+    /// to fall back to one token at a time.
+    pub fn truncate_cache(&mut self, upto: usize, len: usize) -> bool {
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        if self.cache.len() <= len {
+            return true;
+        }
+        // Refuse before touching anything: a half-truncated cache is worse
+        // than a full one.
+        for layer in self.layers.iter().take(upto) {
+            if matches!(layer.attn, Attn::Gdn(_)) {
+                return false;
+            }
+        }
+        for (i, layer) in self.layers.iter().enumerate().take(upto) {
+            let c = &mut self.cache.layers[i];
+            match &layer.attn {
+                Attn::Gqa(_) => {
+                    let per = self.cfg.n_kv_heads * self.cfg.head_dim;
+                    trim(&mut c.k, len * per);
+                    trim(&mut c.v, len * per);
+                    trim(&mut c.pe, 0);
+                }
+                Attn::Mla(_) => {
+                    let kper = self.cfg.n_heads * self.cfg.qk_nope;
+                    let vper = self.cfg.n_heads * self.cfg.v_head;
+                    trim(&mut c.k, len * kper);
+                    trim(&mut c.v, len * vper);
+                    trim(&mut c.pe, len * self.cfg.qk_rope);
+                }
+                Attn::Gdn(_) => return false,
+            }
+            c.len = len;
+            c.stable = c.stable.min(len);
+        }
+        true
+    }
+
+    /// Undo the tail of a checkpointed verification pass, hybrid models included.
+    ///
+    /// The last host forward ran `rows` rows with GDN checkpoints on
+    /// ([`crate::attn::gdn_checkpoints`]); keep rows `0..=keep` and drop the
+    /// rest. Attention layers are cut by length, GatedDeltaNet layers get the
+    /// recurrent state they had after row `keep`. Returns `false` (and changes
+    /// nothing) when a GDN layer has no checkpoint for that row.
+    pub fn rollback_rows(&mut self, rows: usize, keep: usize) -> bool {
+        assert!(keep < rows, "keep {keep} of {rows} rows");
+        let on_dev = std::mem::take(&mut self.vdev);
+        let ok = self.rollback_inner(rows, keep, on_dev);
+        if !on_dev {
+            crate::attn::gdn_checkpoints(false);
+        }
+        ok
+    }
+
+    fn rollback_inner(&mut self, rows: usize, keep: usize, on_dev: bool) -> bool {
+        if !on_dev {
+            self.dev.sync_host(&mut self.cache);
+            self.dev.invalidate();
+        }
+        // `KvCache::len` reads layer 0, and a GatedDeltaNet layer does not
+        // count positions: the attention layers are the ones that do.
+        let end = self.cache.layers.iter().map(|c| c.len).max().unwrap_or(0);
+        assert!(end >= rows, "cache shorter than the verified block");
+        let len = end - rows + keep + 1;
+        if keep + 1 == rows {
+            return true;
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            let c = &mut self.cache.layers[i];
+            match &layer.attn {
+                Attn::Gqa(_) => {
+                    let per = self.cfg.n_kv_heads * self.cfg.head_dim;
+                    trim(&mut c.k, len * per);
+                    trim(&mut c.v, len * per);
+                    trim(&mut c.pe, 0);
+                    c.len = len;
+                    c.stable = c.stable.min(len);
+                }
+                Attn::Mla(_) => {
+                    let kper = self.cfg.n_heads * self.cfg.qk_nope;
+                    let vper = self.cfg.n_heads * self.cfg.v_head;
+                    trim(&mut c.k, len * kper);
+                    trim(&mut c.v, len * vper);
+                    trim(&mut c.pe, len * self.cfg.qk_rope);
+                    c.len = len;
+                    c.stable = c.stable.min(len);
+                }
+                Attn::Gdn(_) => {
+                    if !on_dev && !crate::attn::gdn_restore(c, keep) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // The device verifier keeps its own per-row snapshots.
+        if on_dev && !self.dev.rollback(keep) {
+            return false;
+        }
+        true
+    }
+
+    /// Verify a speculative block: every row's logits and residual stream
+    /// (`hidden`, before the final norm) in one pass, on the device when it can
+    /// run there (`1..=VERIFY_MAX` rows), on the host with GatedDeltaNet
+    /// checkpoints otherwise. Follow with [`Model::rollback_rows`].
+    pub fn verify_rows(&mut self, tokens: &[u32], experts: &mut dyn ExpertSource) -> ForwardOut {
+        self.vdev = false;
+        let plain = calib::capture(|_| ()).is_none() && !crate::lookahead::enabled();
+        if plain && crate::devdec::enabled() && tokens.len() <= crate::devdec::VERIFY_MAX {
+            let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+            let parts = crate::devdec::Parts {
+                cfg: &self.cfg,
+                layers: &self.layers,
+                embed: &self.embed,
+                head,
+                norm: &self.norm,
+                cache: &mut self.cache,
+            };
+            if let Some((rows, hidden)) =
+                self.dev.verify_rows(parts, crate::devdec::VerifyInput::Tokens(tokens), true, experts)
+            {
+                self.vdev = true;
+                let last = rows.last().cloned().unwrap_or_default();
+                return ForwardOut { last, rows, exit: None, hidden };
+            }
+        }
+        crate::attn::gdn_checkpoints(true);
+        let opts = ForwardOpts { all_logits: true, want_hidden: true, ..Default::default() };
+        self.forward_inner(tokens, experts, None, opts)
+    }
+
+    /// Run `n` vector rows through this stack on the device, with `head` as
+    /// its head (the MTP stack shares the target's). `(per-row logits when
+    /// asked for, per-row residual before the final norm)`; `None` when the
+    /// device cannot run it.
+    pub fn forward_vecs_dev(
+        &mut self,
+        x: &[f32],
+        head: &W,
+        want_logits: bool,
+        experts: &mut dyn ExpertSource,
+    ) -> Option<(Vec<Vec<f32>>, Vec<f32>)> {
+        if !crate::devdec::enabled() || x.len() / self.cfg.hidden > crate::devdec::VERIFY_MAX {
+            return None;
+        }
+        let parts = crate::devdec::Parts {
+            cfg: &self.cfg,
+            layers: &self.layers,
+            embed: &self.embed,
+            head,
+            norm: &self.norm,
+            cache: &mut self.cache,
+        };
+        self.dev.verify_rows(parts, crate::devdec::VerifyInput::Vecs(x), want_logits, experts)
+    }
+
+    /// Build the device engine and the verifier's buffers now, with `head` (or
+    /// this model's own head), before the expert cache is sized.
+    pub fn prepare_device_verify(&mut self, head: Option<&W>) -> bool {
+        let own = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+        let parts = crate::devdec::Parts {
+            cfg: &self.cfg,
+            layers: &self.layers,
+            embed: &self.embed,
+            head: head.unwrap_or(own),
+            norm: &self.norm,
+            cache: &mut self.cache,
+        };
+        self.dev.prepare_with_verify(parts)
     }
 
     /// Total parameters actually resident in this `Model`.
@@ -1007,6 +1596,18 @@ impl Model {
 ///
 /// On by default: it is the reference implementation's own setting, and the
 /// anchor in `bench/QUALITY.md` was measured with it.
+/// Tokens per prefill chunk: `WEAVER_PREFILL_CHUNK`, default 4096.
+///
+/// Larger chunks read each expert fewer times per prompt (a chunk touches
+/// nearly every expert of every layer, so the disk cost of a prefill is about
+/// one model's worth of misses per chunk); smaller ones hold less host memory.
+pub fn prefill_chunk() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("WEAVER_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(4096)
+    })
+}
+
 fn act_order() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WEAVER_ACT_ORDER").map(|v| v != "0").unwrap_or(true))
@@ -1277,6 +1878,87 @@ fn apply_payloads(sh: &Shards, cfg: &ArchConfig, i: usize, layer: &mut Layer) {
                 }
                 if let Some(w) = load_payload(sh, &format!("{pre}mlp.shared_expert.down_proj"), hidden, inter) {
                     s.down = w;
+                }
+            }
+        }
+    }
+}
+
+/// A dropped model takes its device mirror entries with it.
+///
+/// The mirror is keyed by host address; an entry left behind would serve the
+/// dead tensor's weights to whatever the allocator puts at that address next
+/// (found as a nondeterministic logit mismatch when a test dropped one model and
+/// loaded another: the new model's bf16 `in_b` matched the old model's 4-bit
+/// registration and was multiplied by it).
+impl Drop for Model {
+    fn drop(&mut self) {
+        if crate::gpu::resident() == 0 {
+            return;
+        }
+        fn w(t: &W, f: &mut impl FnMut(usize, usize)) {
+            match t {
+                W::F32(v) => f(v.as_ptr() as usize, v.len()),
+                W::Bf16(v) => f(v.as_ptr() as usize, v.len()),
+                // A 4-bit payload owns its device copy; it is not in the maps.
+                W::Q4(_) => {}
+            }
+        }
+        fn v(t: &[f32], f: &mut impl FnMut(usize, usize)) {
+            f(t.as_ptr() as usize, t.len())
+        }
+        fn o(t: &Option<Vec<f32>>, f: &mut impl FnMut(usize, usize)) {
+            if let Some(t) = t {
+                v(t, f)
+            }
+        }
+        let mut f = |p: usize, n: usize| crate::gpu::forget(p, n);
+        w(&self.embed, &mut f);
+        w(&self.lm_head, &mut f);
+        v(&self.norm, &mut f);
+        for l in &self.layers {
+            v(&l.input_norm, &mut f);
+            v(&l.post_norm, &mut f);
+            match &l.attn {
+                Attn::Gqa(g) => {
+                    for t in [&g.q, &g.k, &g.v, &g.o] {
+                        w(t, &mut f);
+                    }
+                    for t in [&g.q_b, &g.k_b, &g.v_b, &g.q_norm, &g.k_norm] {
+                        o(t, &mut f);
+                    }
+                }
+                Attn::Mla(m) => {
+                    for t in [&m.q_a, &m.q_b, &m.kv_a, &m.kv_b, &m.o] {
+                        w(t, &mut f);
+                    }
+                    v(&m.q_a_norm, &mut f);
+                    v(&m.kv_a_norm, &mut f);
+                }
+                Attn::Gdn(d) => {
+                    for t in [&d.in_qkv, &d.in_z, &d.in_b, &d.in_a, &d.out_proj] {
+                        w(t, &mut f);
+                    }
+                    for t in [&d.conv, &d.dt_bias, &d.a_log, &d.norm] {
+                        v(t, &mut f);
+                    }
+                }
+            }
+            match &l.mlp {
+                Mlp::Dense(d) => {
+                    for t in [&d.gate, &d.up, &d.down] {
+                        w(t, &mut f);
+                    }
+                }
+                Mlp::Moe(p) => {
+                    v(&p.gate, &mut f);
+                    o(&p.gate_bias, &mut f);
+                    o(&p.shared_gate, &mut f);
+                    if let Some(s) = &p.shared {
+                        for t in [&s.gate, &s.up, &s.down] {
+                            w(t, &mut f);
+                        }
+                    }
                 }
             }
         }

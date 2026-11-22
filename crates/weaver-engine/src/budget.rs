@@ -130,7 +130,7 @@ impl KvGeometry {
 
     /// Bytes one token of the whole stack costs.
     pub fn bytes_per_token(&self, width: CacheWidth) -> u64 {
-        self.elements_per_token * width.bytes() as u64
+        width.bytes_for(self.elements_per_token)
     }
 
     /// Bytes that do not scale with the context.
@@ -508,6 +508,9 @@ pub fn width_from_env() -> Option<CacheWidth> {
         "f32" | "float32" | "wide" => Some(CacheWidth::F32),
         "f16" | "float16" | "half" => Some(CacheWidth::F16),
         "bf16" | "bfloat16" => Some(CacheWidth::BF16),
+        "i8" | "int8" | "q8" | "8bit" => Some(CacheWidth::I8),
+        "i4" | "int4" | "4bit" => Some(CacheWidth::I4),
+        "k8v4" => Some(CacheWidth::K8V4),
         _ => None,
     }
 }
@@ -559,6 +562,135 @@ pub fn choose_width_with(
 }
 
 /// A size in bytes, in the unit a human reads.
+// --- the card's share --------------------------------------------------------
+//
+// At a long context the KV is decoded on the card, from a device mirror held
+// at the cache's own width (`gpu::kv`). On an 8 GiB card that mirror competes
+// with the expert cache for the same bytes, so the width has to fit *two*
+// budgets: the host RAM (which holds the authoritative copy) and the VRAM set
+// aside for the mirror. The 35B at 128k: 5.0 GiB of f32, 2.5 of f16, 1.33 at
+// 8 bits -- only the last leaves the expert cache most of the card.
+
+/// VRAM the device KV mirror needs for `ctx` tokens at `width`: K and V of
+/// every full-attention GQA layer (MLA decodes on the host and has no mirror).
+pub fn mirror_bytes(cfg: &ArchConfig, ctx: usize, width: CacheWidth) -> u64 {
+    if cfg.kind != AttnKind::Gqa {
+        return 0;
+    }
+    let full = (0..cfg.n_layers).filter(|&i| cfg.layer_kind(i) == LayerKind::Full).count() as u64;
+    let per_tensor = (ctx as u64) * (cfg.n_kv_heads as u64) * (cfg.head_dim as u64);
+    2 * full * width.bytes_for(per_tensor)
+}
+
+/// Whether the model's KV rows can be stored at `width` (an 8-bit cache needs
+/// whole 32-element scale blocks in every row it stores).
+pub fn width_fits_model(cfg: &ArchConfig, width: CacheWidth) -> bool {
+    match cfg.kind {
+        AttnKind::Gqa => width.fits_rows(cfg.head_dim),
+        AttnKind::Mla => {
+            width.fits_rows(cfg.qk_nope) && width.fits_rows(cfg.v_head) && width.fits_rows(cfg.qk_rope)
+        }
+    }
+}
+
+/// The default ceiling on the device KV mirror: 1.5 GiB, or
+/// `WEAVER_KV_VRAM_MAX_MIB`. It is a trade against the expert cache's hit
+/// rate, measured on the 35B (GOALS / the v2 KV report): the 8-bit mirror at
+/// 128k is 1.33 GiB and fits under it; f16 at 128k (2.5 GiB) does not.
+pub fn mirror_cap_bytes() -> u64 {
+    std::env::var("WEAVER_KV_VRAM_MAX_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|m| m << 20)
+        .unwrap_or(1536 << 20)
+}
+
+/// A width chosen against both budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DualChoice {
+    pub width: CacheWidth,
+    /// Whether the mirror at this width fits under the VRAM ceiling; when it
+    /// does not, a long context decodes on the host scan (slow, not fatal).
+    pub mirror_fits: bool,
+    /// The mirror's VRAM at this width and context.
+    pub mirror_bytes: u64,
+}
+
+/// The widest width at which `ctx` fits in host RAM *and* (with a card) its
+/// device mirror fits under `vram_cap`.
+///
+/// With no width meeting both, the widest one that fits the host is returned
+/// with `mirror_fits = false` rather than an error: the host scan still works,
+/// it is only slow. Only a cache that does not fit the host at any width is a
+/// refusal, because that is the one that ends in the OOM killer.
+pub fn choose_width_dual(
+    cfg: &ArchConfig,
+    ctx: usize,
+    mem: &Memory,
+    vram_cap: Option<u64>,
+) -> Result<DualChoice, BudgetError> {
+    let geometry = KvGeometry::of(cfg);
+    let host_ok = |w: CacheWidth| width_fits_model(cfg, w) && geometry.total_bytes(ctx, w) <= mem.free_for_kv();
+    if let Some(cap) = vram_cap {
+        for w in CacheWidth::WIDEST_FIRST {
+            let mb = mirror_bytes(cfg, ctx, w);
+            if host_ok(w) && mb <= cap {
+                return Ok(DualChoice { width: w, mirror_fits: true, mirror_bytes: mb });
+            }
+        }
+    }
+    for w in CacheWidth::WIDEST_FIRST {
+        if host_ok(w) {
+            let mb = mirror_bytes(cfg, ctx, w);
+            return Ok(DualChoice {
+                width: w,
+                mirror_fits: vram_cap.map_or(false, |c| mb <= c),
+                mirror_bytes: mb,
+            });
+        }
+    }
+    choose_width_with(cfg, ctx, mem).map(|w| DualChoice {
+        width: w,
+        mirror_fits: false,
+        mirror_bytes: mirror_bytes(cfg, ctx, w),
+    })
+}
+
+/// Bytes of VRAM left for the expert cache: what the card has free, minus the
+/// driver slack, minus whatever of the planned context's device KV mirror is
+/// not already allocated (`reserved`: what `Model::reserve_kv_mirrors` took,
+/// which `free` no longer contains).
+pub fn expert_vram_bytes(
+    free: i64,
+    cfg: &ArchConfig,
+    plan_ctx: usize,
+    width: CacheWidth,
+    reserved: u64,
+) -> usize {
+    let mirror = if plan_ctx > 0 {
+        mirror_bytes(cfg, plan_ctx, width).saturating_sub(reserved) as i64
+    } else {
+        0
+    };
+    // The device-resident decode's own buffers, unless an engine already holds
+    // them (`Model::prepare_device_decode`): a caller that sizes the cache first
+    // and builds the engine on the first step must not find the card full, or
+    // decode silently falls back to the host path.
+    let engine = engine_reserve(cfg) as i64;
+    (free - (256 << 20) - mirror - engine).max(0) as usize
+}
+
+/// VRAM held back from the expert cache for the device-resident decode's own
+/// buffers ([`crate::devdec::vram_bytes`]): zero once an engine exists (its
+/// memory is already out of `free`) or when the device decode is off.
+pub fn engine_reserve(cfg: &ArchConfig) -> u64 {
+    if crate::devdec::enabled() && crate::devdec::live_engines() == 0 {
+        crate::devdec::vram_bytes(cfg)
+    } else {
+        0
+    }
+}
+
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [(u64, &str); 4] = [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB"), (1, "B")];
     for (scale, name) in UNITS {
@@ -765,13 +897,30 @@ mod tests {
     fn mem_available_is_read_from_proc_meminfo() {
         // The box this runs on is Linux; the read has to work, because the
         // refusal is measured against it.
+        // MemAvailable moves between two reads on a live box, so the engine's
+        // read is bracketed by direct reads taken before and after it rather
+        // than compared to one of them exactly.
+        let direct = || {
+            let text = std::fs::read_to_string("/proc/meminfo").unwrap();
+            let line = text.lines().find(|l| l.starts_with("MemAvailable:")).unwrap();
+            let kb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            kb * 1024
+        };
+        let before = direct();
         let avail = mem_available_bytes().expect("/proc/meminfo");
+        let after = direct();
         assert!(avail > 0);
         assert!(avail < 1 << 50, "not plausible: {avail}");
-        let text = std::fs::read_to_string("/proc/meminfo").unwrap();
-        let line = text.lines().find(|l| l.starts_with("MemAvailable:")).unwrap();
-        let kb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-        assert_eq!(avail, kb * 1024);
+        assert_eq!(avail % 1024, 0, "MemAvailable is reported in kB");
+        // Allow a little slack beyond the bracket: memory can move away and
+        // back between the three reads. 64 MiB is far below anything the
+        // budget decides on.
+        let slack = 64 << 20;
+        let (lo, hi) = (before.min(after), before.max(after));
+        assert!(
+            avail + slack >= lo && avail <= hi + slack,
+            "engine read {avail} outside direct reads [{lo}, {hi}]"
+        );
     }
 
     // --- the two checkpoints on this box -----------------------------------
@@ -902,6 +1051,55 @@ mod tests {
         let plan = check(&cfg, 32_768, CacheWidth::F16, &mem).expect("f16 fits at 32k");
         assert_eq!(plan.total_bytes, 3 * GIB);
         assert!(plan.total_bytes <= mem.free_for_kv());
+    }
+
+    #[test]
+    fn the_35b_at_128k_picks_8_bits_to_fit_the_card() {
+        let c = ornith35b_cfg();
+        let mem = Memory { available_bytes: 12 << 30, pending_bytes: 0, safety_bytes: 1 << 30 };
+        // The mirror at each width, 128k: 5.0 / 2.5 / 2.5 / 1.33 GiB.
+        assert_eq!(mirror_bytes(&c, 131072, CacheWidth::F32), 5 << 30);
+        assert_eq!(mirror_bytes(&c, 131072, CacheWidth::F16), 5 << 29);
+        assert_eq!(mirror_bytes(&c, 131072, CacheWidth::I8), (5u64 << 28) + (5u64 << 28) / 16);
+        let d = choose_width_dual(&c, 131072, &mem, Some(1536 << 20)).unwrap();
+        assert_eq!(d.width, CacheWidth::I8);
+        assert!(d.mirror_fits);
+        // 32k keeps f32: 1.25 GiB of mirror is under the ceiling.
+        let d = choose_width_dual(&c, 32768, &mem, Some(1536 << 20)).unwrap();
+        assert_eq!(d.width, CacheWidth::F32);
+        // 64k: f32 is 2.5 GiB, f16 1.25 -- f16.
+        let d = choose_width_dual(&c, 65536, &mem, Some(1536 << 20)).unwrap();
+        assert_eq!(d.width, CacheWidth::F16);
+        // No card: the widest that fits the host.
+        let d = choose_width_dual(&c, 131072, &mem, None).unwrap();
+        assert_eq!(d.width, CacheWidth::F32);
+        assert!(!d.mirror_fits);
+        // The expert cache gives up exactly the mirror (and the device
+        // decode's own buffers, when no engine holds them yet).
+        let free = 7i64 << 30;
+        let engine = engine_reserve(&c);
+        assert_eq!(
+            expert_vram_bytes(free, &c, 131072, CacheWidth::I8, 0) as u64,
+            (7u64 << 30) - (256 << 20) - mirror_bytes(&c, 131072, CacheWidth::I8) - engine
+        );
+        // Once the mirror is reserved it is out of `free` already: no second
+        // subtraction.
+        let m = mirror_bytes(&c, 131072, CacheWidth::I8);
+        assert_eq!(
+            expert_vram_bytes(free - m as i64, &c, 131072, CacheWidth::I8, m) as u64,
+            (7u64 << 30) - (256 << 20) - m - engine
+        );
+    }
+
+    #[test]
+    fn a_head_width_that_is_not_whole_blocks_never_gets_8_bits() {
+        let c = p(r#"{"hidden_size":2560,"intermediate_size":10240,"num_hidden_layers":32,
+            "num_attention_heads":32,"num_key_value_heads":32,"head_dim":80,"vocab_size":51200}"#);
+        assert!(!width_fits_model(&c, CacheWidth::I8));
+        let mem = Memory { available_bytes: 1 << 30, pending_bytes: 0, safety_bytes: 0 };
+        // Too long for anything but 8 bits on the host -- and 8 bits is not allowed.
+        let d = choose_width_dual(&c, 32768, &mem, Some(1 << 30));
+        assert!(d.is_err() || d.unwrap().width != CacheWidth::I8);
     }
 
     #[test]

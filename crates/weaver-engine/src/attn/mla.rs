@@ -52,22 +52,32 @@ impl Mla {
         let mut ao = vec![0.0f32; n * vdim];
         let mut scores = vec![0.0f32; base + n];
 
+        // Every projection reads only `x` (through a per-row norm), never the
+        // cache, so they run for the whole batch up front: each weight is read
+        // once per block of rows instead of once per row.
+        let kva_w = kvl + rope;
+        let mut qa_all = vec![0.0f32; n * ql];
+        math::matmul_w(&self.q_a, ql, hidden, x, n, None, &mut qa_all);
+        for qa in qa_all.chunks_exact_mut(ql) {
+            math::rmsnorm(qa, &self.q_a_norm, cfg.rms_eps);
+        }
+        let mut q_all = vec![0.0f32; n * qd];
+        math::matmul_w(&self.q_b, qd, ql, &qa_all, n, None, &mut q_all);
+        let mut kva_all = vec![0.0f32; n * kva_w];
+        math::matmul_w(&self.kv_a, kva_w, hidden, x, n, None, &mut kva_all);
+        let mut ckv_all = vec![0.0f32; n * kvl];
         for r in 0..n {
-            let xr = &x[r * hidden..(r + 1) * hidden];
+            let ckv = &mut ckv_all[r * kvl..(r + 1) * kvl];
+            ckv.copy_from_slice(&kva_all[r * kva_w..r * kva_w + kvl]);
+            math::rmsnorm(ckv, &self.kv_a_norm, cfg.rms_eps);
+        }
+        let mut kvb_all = vec![0.0f32; n * kvd];
+        math::matmul_w(&self.kv_b, kvd, kvl, &ckv_all, n, None, &mut kvb_all);
 
-            let mut qa = vec![0.0f32; ql];
-            math::matvec_w(&self.q_a, ql, hidden, xr, None, &mut qa);
-            math::rmsnorm(&mut qa, &self.q_a_norm, cfg.rms_eps);
-            let mut q = vec![0.0f32; qd];
-            math::matvec_w(&self.q_b, qd, ql, &qa, None, &mut q);
-
-            let mut kva = vec![0.0f32; kvl + rope];
-            math::matvec_w(&self.kv_a, kvl + rope, hidden, xr, None, &mut kva);
-            let mut ckv = kva[..kvl].to_vec();
-            math::rmsnorm(&mut ckv, &self.kv_a_norm, cfg.rms_eps);
-            let mut kpe = kva[kvl..].to_vec();
-            let mut kvb = vec![0.0f32; kvd];
-            math::matvec_w(&self.kv_b, kvd, kvl, &ckv, None, &mut kvb);
+        for r in 0..n {
+            let q = &mut q_all[r * qd..(r + 1) * qd];
+            let mut kpe = kva_all[r * kva_w + kvl..(r + 1) * kva_w].to_vec();
+            let kvb = &kvb_all[r * kvd..(r + 1) * kvd];
 
             let pos = base + r;
             for h in 0..nh {
@@ -122,9 +132,7 @@ impl Mla {
         cache.len = base + n;
 
         let mut res = vec![0.0f32; n * hidden];
-        for r in 0..n {
-            math::matvec_w(&self.o, hidden, vdim, &ao[r * vdim..(r + 1) * vdim], None, &mut res[r * hidden..(r + 1) * hidden]);
-        }
+        math::matmul_w(&self.o, hidden, vdim, &ao, n, None, &mut res);
         res
     }
 }

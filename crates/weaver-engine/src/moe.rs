@@ -105,6 +105,53 @@ pub fn expert_mlp(x: &[f32], gate: &W, up: &W, down: &W, hidden: usize, inter: u
     y
 }
 
+/// [`expert_mlp`] over `n` input rows (`xs` is `n * hidden`), returning
+/// `n * hidden`. Each projection is one [`math::matmul_w`], so prefill reads
+/// each weight once per block of rows rather than once per row; the values are
+/// the per-row values exactly.
+pub fn expert_mlp_rows(
+    xs: &[f32],
+    n: usize,
+    gate: &W,
+    up: &W,
+    down: &W,
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let mut g = vec![0.0f32; n * inter];
+    math::matmul_w(gate, inter, hidden, xs, n, None, &mut g);
+    let mut u = vec![0.0f32; n * inter];
+    math::matmul_w(up, inter, hidden, xs, n, None, &mut u);
+    for (gv, uv) in g.iter_mut().zip(&u) {
+        *gv = math::silu(*gv) * uv;
+    }
+    let mut y = vec![0.0f32; n * hidden];
+    math::matmul_w(down, hidden, inter, &g, n, None, &mut y);
+    y
+}
+
+/// [`expert_mlp_f32`] over `n` input rows, through [`math::matmul`].
+pub fn expert_mlp_f32_rows(
+    xs: &[f32],
+    n: usize,
+    gate: &[f32],
+    up: &[f32],
+    down: &[f32],
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let mut g = vec![0.0f32; n * inter];
+    math::matmul(gate, inter, hidden, xs, n, None, &mut g);
+    let mut u = vec![0.0f32; n * inter];
+    math::matmul(up, inter, hidden, xs, n, None, &mut u);
+    for (gv, uv) in g.iter_mut().zip(&u) {
+        *gv = math::silu(*gv) * uv;
+    }
+    let mut y = vec![0.0f32; n * hidden];
+    math::matmul(down, hidden, inter, &g, n, None, &mut y);
+    y
+}
+
 /// [`expert_mlp`] for a paged f32 blob, which arrives as one packed slice rather
 /// than a `W`. Cloning it into a `W` per expert would cost 4 MB of copy per
 /// route; the pager's bytes are already exact f32.
@@ -200,10 +247,285 @@ pub fn expert_mlp_q4(x: &[f32], w: &Q4Expert, hidden: usize, inter: usize) -> Ve
     y
 }
 
+/// The three projections of a card-resident expert as tensor-core GEMMs over
+/// all `n` rows, or `None` if the batch is too short for the GEMM or the card
+/// refused — the caller then runs its per-row launches.
+fn expert_mlp_q4_dev_rows(xs: &[f32], n: usize, w: &Q4Expert, hidden: usize, inter: usize) -> Option<Vec<f32>> {
+    let (Q4Mat::Dev { q: gq, s: gs }, Q4Mat::Dev { q: uq, s: us }, Q4Mat::Dev { q: dq, s: ds }) =
+        (&w.gate, &w.up, &w.down)
+    else {
+        return None;
+    };
+    let group = w.layout.group;
+    // Several rows: the whole MLP in one device call (prefill, and a verified
+    // speculative block). One row stays on the decode path's launches.
+    if n >= 2 {
+        let mut y = vec![0.0f32; n * hidden];
+        if gpu::expert_mlp_q4_dev((*gq, *gs), (*uq, *us), (*dq, *ds), hidden, inter, group, xs, n, &mut y) {
+            return Some(y);
+        }
+    }
+    if n < gpu::gemm_min_rows() {
+        return None;
+    }
+    let mut g = vec![0.0f32; n * inter];
+    let mut u = vec![0.0f32; n * inter];
+    if !gpu::q4_gemm_expert(*gq, *gs, inter, hidden, group, xs, n, &mut g)
+        || !gpu::q4_gemm_expert(*uq, *us, inter, hidden, group, xs, n, &mut u)
+    {
+        return None;
+    }
+    for (gv, uv) in g.iter_mut().zip(&u) {
+        *gv = math::silu(*gv) * uv;
+    }
+    let mut y = vec![0.0f32; n * hidden];
+    gpu::q4_gemm_expert(*dq, *ds, hidden, inter, group, &g, n, &mut y).then_some(y)
+}
+
+/// [`expert_mlp_q4`] over `n` input rows. A host-resident expert is decoded
+/// once per block of rows ([`weaver_pager::q4::gemm`]); one on the card runs
+/// as three tensor-core GEMMs when the batch is long enough, and as per-row
+/// launches otherwise.
+pub fn expert_mlp_q4_rows(xs: &[f32], n: usize, w: &Q4Expert, hidden: usize, inter: usize) -> Vec<f32> {
+    let (group, l) = (w.layout.group, &w.layout);
+    assert_eq!((l.hidden, l.inter), (hidden, inter), "q4 expert layout");
+    if let Some(y) = expert_mlp_q4_dev_rows(xs, n, w, hidden, inter) {
+        return y;
+    }
+    let (Q4Mat::Host { q: gq, s: gs }, Q4Mat::Host { q: uq, s: us }, Q4Mat::Host { q: dq, s: ds }) =
+        (&w.gate, &w.up, &w.down)
+    else {
+        let mut y = vec![0.0f32; n * hidden];
+        for r in 0..n {
+            y[r * hidden..(r + 1) * hidden]
+                .copy_from_slice(&expert_mlp_q4(&xs[r * hidden..(r + 1) * hidden], w, hidden, inter));
+        }
+        return y;
+    };
+    let t = math::threads();
+    let mut g = vec![0.0f32; n * inter];
+    weaver_pager::q4::gemm(gq, gs, inter, hidden, group, xs, n, &mut g, t);
+    let mut u = vec![0.0f32; n * inter];
+    weaver_pager::q4::gemm(uq, us, inter, hidden, group, xs, n, &mut u, t);
+    for (gv, uv) in g.iter_mut().zip(&u) {
+        *gv = math::silu(*gv) * uv;
+    }
+    let mut y = vec![0.0f32; n * hidden];
+    weaver_pager::q4::gemm(dq, ds, hidden, inter, group, &g, n, &mut y, t);
+    y
+}
+
 pub fn dense_forward(m: &DenseMlp, x: &[f32]) -> Vec<f32> {
     let hidden = x.len();
     let inter = m.down.len() / hidden;
     expert_mlp(x, &m.gate, &m.up, &m.down, hidden, inter)
+}
+
+/// Rows at the end of a prefill chunk whose routing seeds the post-prefill
+/// re-warm ([`ExpertSource::note_recent`]).
+const REWARM_TAIL: usize = 32;
+
+/// Rows from which a MoE layer prefetches the next layer's experts whole:
+/// `WEAVER_PREFILL_LOOKAHEAD_MIN`, default 1024 (0 turns it off). At 1024 rows
+/// and top-8 of 256 a layer wants ~98% of its experts.
+fn prefill_lookahead_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        match std::env::var("WEAVER_PREFILL_LOOKAHEAD_MIN").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => usize::MAX,
+            Some(n) => n,
+            None => 1024,
+        }
+    })
+}
+
+/// The shared expert as a grouped launch over the rows [`crate::gpu::moe_begin`]
+/// staged: every token is a row, the weight is its shared gate (or 1). False,
+/// with nothing added, unless all three matrices are 4-bit on the card in
+/// their natural column order with one group size.
+fn shared_on_device(p: &MoEParams, sh: &DenseMlp, x: &[f32], n: usize, hidden: usize) -> bool {
+    let inter = sh.inter(hidden);
+    if inter == 0 || hidden % 32 != 0 || inter % 32 != 0 {
+        return false;
+    }
+    let (Some((gq, gs, gg)), Some((uq, us, ug)), Some((dq, ds, dg))) = (
+        crate::gpu::q4_device_of(&sh.gate, inter, hidden),
+        crate::gpu::q4_device_of(&sh.up, inter, hidden),
+        crate::gpu::q4_device_of(&sh.down, hidden, inter),
+    ) else {
+        return false;
+    };
+    if gg != ug || gg != dg {
+        return false;
+    }
+    let wts: Vec<f32> = (0..n)
+        .map(|r| {
+            let xr = &x[r * hidden..(r + 1) * hidden];
+            p.shared_gate.as_ref().map_or(1.0, |sg| math::sigmoid(math::dot(sg, xr)))
+        })
+        .collect();
+    let cap = group_rows();
+    let mut r0 = 0;
+    while r0 < n {
+        let m = cap.min(n - r0);
+        let rowidx: Vec<i32> = (r0 as i32..(r0 + m) as i32).collect();
+        // A refusal part-way would leave some rows' shared output on the card
+        // and some not; the callers' host path cannot tell which, so only the
+        // first launch may decline.
+        let ok = crate::gpu::experts_mlp_q4_acc(
+            &[[gq, gs, uq, us, dq, ds]], &[m], &rowidx, &wts[r0..r0 + m], hidden, inter, gg,
+        );
+        if !ok {
+            assert!(r0 == 0, "shared expert refused part-way: {}", crate::gpu::last_error());
+            return false;
+        }
+        r0 += m;
+    }
+    SHARED_DEV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+static SHARED_DEV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Shared-expert passes that ran on the card's staged rows. For tests.
+pub fn shared_device_runs() -> u64 {
+    SHARED_DEV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Rows per grouped launch: bounds the staging VRAM (rows x hidden twice, plus
+/// rows x inter twice). `WEAVER_EXPERT_GROUP_ROWS` overrides.
+fn group_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("WEAVER_EXPERT_GROUP_ROWS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(4096)
+    })
+}
+
+/// One expert's routed rows, on whatever path its weights allow.
+fn run_one(w: ExpertWeights<'_>, x: &[f32], bucket: &[(usize, f32)], hidden: usize, inter: usize, out: &mut [f32]) {
+    let per = inter * hidden;
+    let xs = gather_rows(x, bucket, hidden);
+    let ys = match w {
+        ExpertWeights::F32(packed) => {
+            assert_eq!(packed.len(), 3 * per, "expert packed size");
+            expert_mlp_f32_rows(&xs, bucket.len(), &packed[..per], &packed[per..2 * per], &packed[2 * per..], hidden, inter)
+        }
+        ExpertWeights::Q4(qw) => expert_mlp_q4_rows(&xs, bucket.len(), &qw, hidden, inter),
+    };
+    scatter_rows(out, bucket, &ys, hidden);
+}
+
+/// A group of landed experts: those whose three matrices are in VRAM run as
+/// grouped launches of up to [`group_rows`] rows; anything else (host tier,
+/// f32 experts, a refused launch) runs one expert at a time.
+#[allow(clippy::too_many_arguments)]
+fn run_group(
+    group: &[u32],
+    layer: usize,
+    x: &[f32],
+    buckets: &[Vec<(usize, f32)>],
+    hidden: usize,
+    inter: usize,
+    experts: &mut dyn ExpertSource,
+    out: &mut [f32],
+    staged: bool,
+) {
+    let mut dev: Vec<(u32, [u64; 6], usize)> = Vec::new();
+    for &e in group {
+        let w = experts.expert(layer, e as usize);
+        if let ExpertWeights::Q4(qw) = &w {
+            if let (Q4Mat::Dev { q: gq, s: gs }, Q4Mat::Dev { q: uq, s: us }, Q4Mat::Dev { q: dq, s: ds }) =
+                (&qw.gate, &qw.up, &qw.down)
+            {
+                if (qw.layout.hidden, qw.layout.inter) == (hidden, inter) {
+                    dev.push((e, [*gq, *gs, *uq, *us, *dq, *ds], qw.layout.group));
+                    continue;
+                }
+            }
+        }
+        run_one(w, x, &buckets[e as usize], hidden, inter, out);
+    }
+    // Launches of up to `group_rows` rows, experts in arrival order.
+    let cap = group_rows();
+    let mut i = 0;
+    while i < dev.len() {
+        // One launch shares one quantization group size: a run is the experts
+        // that agree with its first one.
+        let ggroup = dev[i].2;
+        let mut j = i;
+        let mut rows = 0;
+        while j < dev.len()
+            && (j == i || (rows + buckets[dev[j].0 as usize].len() <= cap && dev[j].2 == ggroup && j - i < 1024))
+        {
+            rows += buckets[dev[j].0 as usize].len();
+            j += 1;
+        }
+        let part = &dev[i..j];
+        let ptrs: Vec<[u64; 6]> = part.iter().map(|d| d.1).collect();
+        let counts: Vec<usize> = part.iter().map(|d| buckets[d.0 as usize].len()).collect();
+        if staged {
+            let td = std::time::Instant::now();
+            let mut rowidx = Vec::with_capacity(rows);
+            let mut wts = Vec::with_capacity(rows);
+            for (e, _, _) in part {
+                for &(r, w) in &buckets[*e as usize] {
+                    rowidx.push(r as i32);
+                    wts.push(w);
+                }
+            }
+            let ok = crate::gpu::experts_mlp_q4_acc(&ptrs, &counts, &rowidx, &wts, hidden, inter, ggroup);
+            crate::pftrace::add(11, td);
+            if ok {
+                i = j;
+                continue;
+            }
+        }
+        let tg = std::time::Instant::now();
+        let mut xs = Vec::with_capacity(rows * hidden);
+        for (e, _, _) in part {
+            xs.extend(gather_rows(x, &buckets[*e as usize], hidden));
+        }
+        crate::pftrace::add(10, tg);
+        let mut ys = vec![0.0f32; rows * hidden];
+        let td = std::time::Instant::now();
+        let ok = crate::gpu::experts_mlp_q4(&ptrs, &counts, hidden, inter, ggroup, &xs, &mut ys);
+        crate::pftrace::add(11, td);
+        if ok {
+            let ts = std::time::Instant::now();
+            let mut at = 0;
+            for (e, _, _) in part {
+                let b = &buckets[*e as usize];
+                scatter_rows(out, b, &ys[at * hidden..(at + b.len()) * hidden], hidden);
+                at += b.len();
+            }
+            crate::pftrace::add(12, ts);
+        } else {
+            for (e, _, _) in part {
+                let w = experts.expert(layer, *e as usize);
+                run_one(w, x, &buckets[*e as usize], hidden, inter, out);
+            }
+        }
+        i = j;
+    }
+}
+
+/// The rows a bucket routes to one expert, packed contiguously.
+fn gather_rows(x: &[f32], bucket: &[(usize, f32)], hidden: usize) -> Vec<f32> {
+    let mut xs = Vec::with_capacity(bucket.len() * hidden);
+    for &(r, _) in bucket {
+        xs.extend_from_slice(&x[r * hidden..(r + 1) * hidden]);
+    }
+    xs
+}
+
+/// Add each expert output back into its row, scaled by its routing weight.
+fn scatter_rows(out: &mut [f32], bucket: &[(usize, f32)], ys: &[f32], hidden: usize) {
+    for (i, &(r, w)) in bucket.iter().enumerate() {
+        let o = &mut out[r * hidden..(r + 1) * hidden];
+        for (ov, yv) in o.iter_mut().zip(&ys[i * hidden..(i + 1) * hidden]) {
+            *ov += w * yv;
+        }
+    }
 }
 
 /// One row's routing decision.
@@ -216,13 +538,92 @@ pub fn route_row(p: &MoEParams, x: &[f32]) -> (Vec<u32>, Vec<f32>) {
     out
 }
 
+/// Every expert, best first, by the router's raw score (logit plus bias).
+///
+/// The ranking softmax and sigmoid scoring both preserve, so it is the order
+/// `route_row` picks from — except under group routing, which this ignores.
+/// Used by the lookahead probe, which wants the top `m` for `m > top_k`.
+pub fn rank_experts(p: &MoEParams, x: &[f32]) -> Vec<u32> {
+    let hidden = x.len();
+    let logits: Vec<f32> = (0..p.n_experts)
+        .map(|i| math::dot(&p.gate[i * hidden..(i + 1) * hidden], x))
+        .collect();
+    rank_from_logits(p, &logits)
+}
+
+/// [`rank_experts`] from the router's raw logits (no bias).
+pub fn rank_from_logits(p: &MoEParams, logits: &[f32]) -> Vec<u32> {
+    let scores: Vec<f32> = (0..p.n_experts)
+        .map(|i| logits[i] + p.gate_bias.as_ref().map_or(0.0, |b| b[i]))
+        .collect();
+    let mut order: Vec<u32> = (0..p.n_experts as u32).collect();
+    order.sort_by(|&a, &b| {
+        scores[b as usize]
+            .partial_cmp(&scores[a as usize])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    order
+}
+
+/// [`route_row`] without the profiling counter, for instruments.
+pub(crate) fn route_row_quiet(p: &MoEParams, x: &[f32]) -> (Vec<u32>, Vec<f32>) {
+    route_row_inner(p, x)
+}
+
 fn route_row_inner(p: &MoEParams, x: &[f32]) -> (Vec<u32>, Vec<f32>) {
     let e = p.n_experts;
     let hidden = x.len();
     let mut scores = vec![0.0f32; e];
     for i in 0..e {
         scores[i] = math::dot(&p.gate[i * hidden..(i + 1) * hidden], x);
-        if let Some(b) = &p.gate_bias {
+    }
+    route_from_logits(p, scores)
+}
+
+/// Route `n` rows at once. Long batches score every row with one device GEMM
+/// (f32, so the top-k is decided at full width); anything the device declines
+/// falls back to [`route_row`] row by row.
+fn route_rows(p: &MoEParams, x: &[f32], n: usize, hidden: usize) -> Vec<(Vec<u32>, Vec<f32>)> {
+    let e = p.n_experts;
+    let t0 = std::time::Instant::now();
+    let mut logits = vec![0.0f32; n * e];
+    if n >= crate::gpu::prefill_min_rows()
+        && crate::gpu::router_gemm(&p.gate, e, hidden, &x[..n * hidden], n, &mut logits)
+    {
+        // The selection stays `route_from_logits`, the one copy decode uses
+        // too; only the rows are spread over the cores. Rows are independent,
+        // so the result is the serial loop's, in order. At 131k tokens x 40
+        // layers this loop was ~18 s on one core.
+        let threads = math::threads().max(1).min(n.div_ceil(256).max(1));
+        let per = n.div_ceil(threads);
+        let mut out: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(n);
+        std::thread::scope(|s| {
+            let parts: Vec<_> = logits
+                .chunks(per * e)
+                .map(|block| s.spawn(move || block.chunks_exact(e).map(|row| route_from_logits(p, row.to_vec())).collect::<Vec<_>>()))
+                .collect();
+            for h in parts {
+                out.extend(h.join().expect("router selection thread"));
+            }
+        });
+        use std::sync::atomic::Ordering::Relaxed;
+        ROUTE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        ROUTE_N.fetch_add(n as u64, Relaxed);
+        return out;
+    }
+    (0..n).map(|r| route_row(p, &x[r * hidden..(r + 1) * hidden])).collect()
+}
+
+/// The routing decision from the router's raw logits (`gate . x`, no bias), as
+/// [`route_row`] makes it. The device-resident decode computes the logits on the
+/// card and hands them here, so the selection, the tie order and the weights
+/// are this code's and not a second copy of it.
+pub fn route_from_logits(p: &MoEParams, mut scores: Vec<f32>) -> (Vec<u32>, Vec<f32>) {
+    let e = p.n_experts;
+    assert_eq!(scores.len(), e, "router logits");
+    if let Some(b) = &p.gate_bias {
+        for i in 0..e {
             scores[i] += b[i];
         }
     }
@@ -265,13 +666,31 @@ fn route_row_inner(p: &MoEParams, x: &[f32]) -> (Vec<u32>, Vec<f32>) {
     }
 
     let k = p.top_k.min(candidates.len());
-    candidates.sort_by(|&a, &b| {
-        scores[b as usize]
-            .partial_cmp(&scores[a as usize])
+    let order = |a: &u32, b: &u32| {
+        scores[*b as usize]
+            .partial_cmp(&scores[*a as usize])
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    candidates.truncate(k);
+            .then(a.cmp(b))
+    };
+    if k > 0 && candidates.len() > 4 * k {
+        // The best k by insertion: the same total order the sort below uses
+        // (score descending, ties to the lower index), without sorting 256
+        // candidates to keep 8. A prefill routes every row of every layer, so
+        // this is ~80k sorts per 2k-token chunk on the 35B.
+        let mut top: Vec<u32> = Vec::with_capacity(k + 1);
+        for &c in &candidates {
+            if top.len() == k && order(&c, &top[k - 1]) != std::cmp::Ordering::Less {
+                continue;
+            }
+            let at = top.partition_point(|t| order(t, &c) == std::cmp::Ordering::Less);
+            top.insert(at, c);
+            top.truncate(k);
+        }
+        candidates = top;
+    } else {
+        candidates.sort_by(order);
+        candidates.truncate(k);
+    }
 
     let mut weights: Vec<f32> = candidates.iter().map(|&i| scores[i as usize]).collect();
     if p.norm_topk {
@@ -300,17 +719,18 @@ pub fn moe_block(
     experts: &mut dyn ExpertSource,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; n * hidden];
+    // Expert deferral (`defer.rs`): the previous layer's late experts, if any.
+    let deferred_in = if n == 1 { crate::defer::take(layer) } else { None };
 
     // Route every row, then bucket by expert.
-    let mut routes: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(n);
-    let mut counts = vec![0u32; p.n_experts];
-    for r in 0..n {
-        let (sel, w) = route_row(p, &x[r * hidden..(r + 1) * hidden]);
-        for &e in &sel {
-            counts[e as usize] += 1;
-        }
-        routes.push((sel, w));
-    }
+    let tp = std::time::Instant::now();
+    let routes = route_rows(p, x, n, hidden);
+    crate::pftrace::add(6, tp);
+
+    // Deferral is decided before `begin_layer`, which would make every selected
+    // expert look resident. A deferred expert is still announced (its read must
+    // be issued now) but is not computed in this layer.
+    let (late_ids, late_w) = if n == 1 { deferred_of(layer, &routes[0], experts) } else { (Vec::new(), Vec::new()) };
 
     let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); p.n_experts];
     for (r, (sel, w)) in routes.iter().enumerate() {
@@ -321,11 +741,39 @@ pub fn moe_block(
 
     // Every distinct expert this layer needs, announced before the first ask so
     // the pager can have all of the reads in flight at once.
-    let wanted: Vec<u32> = (0..p.n_experts)
+    let mut wanted: Vec<u32> = (0..p.n_experts)
         .filter(|e| !buckets[*e].is_empty())
         .map(|e| e as u32)
         .collect();
     experts.begin_layer(layer, &wanted);
+    // The tail of a prefill chunk: what its last rows chose is what decode, which
+    // continues from them, is most likely to choose next.
+    if n >= crate::gpu::prefill_min_rows() {
+        let tail = REWARM_TAIL.min(n);
+        let mut counts = vec![0u32; p.n_experts];
+        for (sel, _) in &routes[n - tail..] {
+            for &e in sel {
+                counts[e as usize] += 1;
+            }
+        }
+        let recent: Vec<(u32, u32)> =
+            counts.iter().enumerate().filter(|(_, c)| **c > 0).map(|(e, c)| (e as u32, *c)).collect();
+        experts.note_recent(layer, &recent);
+    }
+    if !late_ids.is_empty() {
+        wanted.retain(|e| !late_ids.contains(e));
+        for &e in &late_ids {
+            buckets[e as usize].clear();
+        }
+    }
+    // A long chunk needs nearly every expert of the next layer too: start
+    // reading it now, behind this layer's own reads, so the drive works through
+    // this layer's compute and the next layer's attention instead of waiting for
+    // its router.
+    if n >= prefill_lookahead_min() {
+        let all: Vec<u32> = (0..p.n_experts as u32).collect();
+        experts.prefetch_layer(layer + 1, &all);
+    }
 
     // Decode against a 4-bit pager: hand the whole layer over at once, so its
     // experts cost two launches (gate/up, down) instead of two each — 96 per token
@@ -358,10 +806,45 @@ pub fn moe_block(
     // order-independent, so this changes the schedule and not the arithmetic —
     // `q4_experts_match_their_dequantized_f32_equivalents` still pins the values.
     let mut remaining = wanted.clone();
-    while !batched {
+    // A prefill-sized batch: everything that has landed goes to the card as one
+    // grouped launch, then whatever landed meanwhile, until the layer is done.
+    let grouped = n >= crate::gpu::prefill_min_rows();
+    // The layer's rows go to the card once; groups gather from them there.
+    let staged = grouped && !batched && crate::gpu::moe_begin(&x[..n * hidden], n, hidden);
+    while !batched && grouped {
+        let tw = std::time::Instant::now();
+        let Some(first) = experts.next_ready(layer, &mut remaining) else {
+            break;
+        };
+        let mut group = vec![first];
+        group.extend(experts.ready_now(layer, &mut remaining));
+        crate::pftrace::add(7, tw);
+        let te = std::time::Instant::now();
+        run_group(&group, layer, x, &buckets, hidden, p.inter, experts, &mut out, staged);
+        crate::pftrace::add(8, te);
+    }
+    // The shared expert over the same staged rows: one more "expert" whose
+    // rows are every token and whose weight is the shared gate, added into the
+    // same accumulator. Its rows never cross the bus again.
+    let ts = std::time::Instant::now();
+    let shared_done = staged && p.shared.as_ref().is_some_and(|sh| shared_on_device(p, sh, x, n, hidden));
+    crate::pftrace::add(9, ts);
+    if staged {
+        let mut acc = vec![0.0f32; n * hidden];
+        // Groups that ran on the card left their sums there; losing them would
+        // silently drop experts from the output, so a failed copy is fatal.
+        assert!(crate::gpu::moe_end(&mut acc), "MoE accumulator copy failed: {}", crate::gpu::last_error());
+        for (o, a) in out.iter_mut().zip(&acc) {
+            *o += a;
+        }
+    }
+    while !batched && !grouped {
+        let tw = std::time::Instant::now();
         let Some(e) = experts.next_ready(layer, &mut remaining) else {
             break;
         };
+        crate::pftrace::add(7, tw);
+        let te = std::time::Instant::now();
         let e = e as usize;
         let inter = p.inter;
         let per = inter * hidden;
@@ -371,46 +854,106 @@ pub fn moe_block(
                 let gate = &packed[..per];
                 let up = &packed[per..2 * per];
                 let down = &packed[2 * per..];
-                for &(r, w) in &buckets[e] {
-                    let y =
-                        expert_mlp_f32(&x[r * hidden..(r + 1) * hidden], gate, up, down, hidden, inter);
-                    let o = &mut out[r * hidden..(r + 1) * hidden];
-                    for (ov, yv) in o.iter_mut().zip(&y) {
-                        *ov += w * yv;
-                    }
-                }
+                let xs = gather_rows(x, &buckets[e], hidden);
+                let ys = expert_mlp_f32_rows(&xs, buckets[e].len(), gate, up, down, hidden, inter);
+                scatter_rows(&mut out, &buckets[e], &ys, hidden);
             }
             ExpertWeights::Q4(qw) => {
-                for &(r, w) in &buckets[e] {
-                    let y = expert_mlp_q4(&x[r * hidden..(r + 1) * hidden], &qw, hidden, inter);
-                    let o = &mut out[r * hidden..(r + 1) * hidden];
-                    for (ov, yv) in o.iter_mut().zip(&y) {
-                        *ov += w * yv;
-                    }
-                }
+                let xs = gather_rows(x, &buckets[e], hidden);
+                let ys = expert_mlp_q4_rows(&xs, buckets[e].len(), &qw, hidden, inter);
+                scatter_rows(&mut out, &buckets[e], &ys, hidden);
+            }
+        }
+        crate::pftrace::add(8, te);
+    }
+    let ts = std::time::Instant::now();
+
+    // Shared expert: always on, not routed.
+    if let Some(s) = p.shared.as_ref().filter(|_| !shared_done) {
+        let inter = s.down.len() / hidden;
+        let ys = expert_mlp_rows(&x[..n * hidden], n, &s.gate, &s.up, &s.down, hidden, inter);
+        for r in 0..n {
+            let xr = &x[r * hidden..(r + 1) * hidden];
+            let y = &ys[r * hidden..(r + 1) * hidden];
+            let c = p.shared_gate.as_ref().map(|g| math::sigmoid(math::dot(g, xr)));
+            let o = &mut out[r * hidden..(r + 1) * hidden];
+            for (ov, yv) in o.iter_mut().zip(y) {
+                *ov += match c {
+                    Some(c) => yv * c,
+                    None => *yv,
+                };
             }
         }
     }
+    crate::pftrace::add(9, ts);
 
-    // Shared expert: always on, not routed.
-    if let Some(s) = &p.shared {
-        for r in 0..n {
-            let xr = &x[r * hidden..(r + 1) * hidden];
-            let mut y = dense_forward(s, xr);
-            if let Some(g) = &p.shared_gate {
-                let c = math::sigmoid(math::dot(g, xr));
-                for v in y.iter_mut() {
-                    *v *= c;
-                }
-            }
-            let o = &mut out[r * hidden..(r + 1) * hidden];
-            for (ov, yv) in o.iter_mut().zip(&y) {
-                *ov += yv;
+    // The previous layer's deferred experts, computed on *their* layer's input
+    // with the weight their router gave them, and added here: one layer late.
+    if let Some(d) = deferred_in {
+        let mut ids = d.ids.clone();
+        let mut waited = 0u64;
+        while !ids.is_empty() {
+            let t0 = std::time::Instant::now();
+            let Some(e) = experts.next_ready(d.layer, &mut ids) else {
+                break;
+            };
+            waited += t0.elapsed().as_nanos() as u64;
+            let wi = d.ids.iter().position(|&x| x == e).expect("deferred id");
+            let y = one_expert(experts, d.layer, e as usize, &d.x, hidden, p.inter);
+            let w = d.w[wi];
+            for (ov, yv) in out[..hidden].iter_mut().zip(&y) {
+                *ov += w * *yv;
             }
         }
+        crate::defer::add_late_ns(waited);
+    }
+    if !late_ids.is_empty() {
+        crate::defer::push(crate::defer::Pending {
+            layer,
+            ids: late_ids,
+            w: late_w,
+            x: x[..hidden].to_vec(),
+            dev_x: 0,
+        });
     }
 
     out
+}
+
+/// The experts of one routed row (`sel`, `w`: router order, best first) that
+/// [`crate::defer::choose`] defers at `layer`, with their gate weights. Asked
+/// before `begin_layer`, which would make every selected expert look resident.
+pub(crate) fn deferred_of(layer: usize, route: &(Vec<u32>, Vec<f32>), experts: &dyn ExpertSource) -> (Vec<u32>, Vec<f32>) {
+    let (sel, w) = route;
+    let mask = crate::defer::choose(layer, sel, |e| experts.is_resident(layer, e as usize));
+    let mut ids = Vec::new();
+    let mut ws = Vec::new();
+    for (i, &d) in mask.iter().enumerate() {
+        if d {
+            ids.push(sel[i]);
+            ws.push(w[i]);
+        }
+    }
+    (ids, ws)
+}
+
+/// One expert against one input row, whatever form the source holds it in.
+pub(crate) fn one_expert(
+    experts: &mut dyn ExpertSource,
+    layer: usize,
+    e: usize,
+    x: &[f32],
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let per = inter * hidden;
+    match experts.expert(layer, e) {
+        ExpertWeights::F32(packed) => {
+            assert_eq!(packed.len(), 3 * per, "expert ({layer},{e}) packed size");
+            expert_mlp_f32_rows(x, 1, &packed[..per], &packed[per..2 * per], &packed[2 * per..], hidden, inter)
+        }
+        ExpertWeights::Q4(qw) => expert_mlp_q4_rows(x, 1, &qw, hidden, inter),
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +1029,106 @@ mod tests {
     /// Reference: the same container read back as dequantized f32 and dispatched
     /// through the ordinary f32 path. If the fused GEMV or the pager's slot
     /// bookkeeping were wrong, these would differ by far more than rounding.
+    /// The fused device MLP (one call per expert: gate, up, SiLU, down on the
+    /// card) against the host 4-bit path on the same blob. The device rounds
+    /// each GEMM input to fp16 once (2^-11 relative after an exact per-row
+    /// scale), so the outputs agree to that order and not bit for bit; a wrong
+    /// offset or a missed SiLU is off by the size of the output itself.
+    #[test]
+    fn fused_device_expert_matches_host_q4() {
+        use crate::expert::Q4Expert;
+        use weaver_pager::q4::{quantize_row, Layout};
+        if !crate::gpu::init() {
+            return;
+        }
+        let (hidden, inter, group, n) = (256usize, 128usize, 64usize, 37usize);
+        let l = Layout::new(hidden, inter, group);
+        let mut blob = vec![0u8; l.blob_bytes()];
+        l.write_header(&mut blob);
+        let mut seed = 99u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32) / 4.3e9 - 0.25
+        };
+        let mut put = |blob: &mut [u8], qoff: usize, soff: usize, rows: usize, cols: usize| {
+            let ng = cols / group;
+            for r in 0..rows {
+                let w: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+                let mut q = vec![0u8; cols / 2];
+                let mut sc = vec![0.0f32; ng];
+                quantize_row(&w, group, &mut q, &mut sc);
+                blob[qoff + r * cols / 2..qoff + (r + 1) * cols / 2].copy_from_slice(&q);
+                for (g, v) in sc.iter().enumerate() {
+                    let at = soff + (r * ng + g) * 4;
+                    blob[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        };
+        put(&mut blob, l.gate_q(), l.gate_s(), inter, hidden);
+        put(&mut blob, l.up_q(), l.up_s(), inter, hidden);
+        put(&mut blob, l.down_q(), l.down_s(), hidden, inter);
+        let xs: Vec<f32> = (0..n * hidden).map(|i| ((i * 7919 % 1000) as f32 / 1000.0 - 0.5) * 3.0).collect();
+
+        let want = expert_mlp_q4_rows(&xs, n, &Q4Expert::from_host(&blob, &l), hidden, inter);
+        let base = crate::gpu::alloc(blob.len()).expect("device slot");
+        assert!(crate::gpu::copy_in(base, &blob));
+        let got = expert_mlp_q4_rows(&xs, n, &Q4Expert::from_dev(base, &l), hidden, inter);
+
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(scale > 0.0);
+        assert!(worst <= 5e-3 * scale, "fused expert off by {worst} (output scale {scale})");
+
+        // Grouped: the same blob as three "experts" with 37, 0 and 100 rows (an
+        // empty expert and one past a 64-row tile), against the host path row
+        // for row. Blocks past an expert's rows must exit, and each expert's
+        // rows must land at its own offset.
+        let ptrs = [[
+            base + l.gate_q() as u64, base + l.gate_s() as u64, base + l.up_q() as u64,
+            base + l.up_s() as u64, base + l.down_q() as u64, base + l.down_s() as u64,
+        ]; 3];
+        let counts = [37usize, 0, 100];
+        let rows: usize = counts.iter().sum();
+        let xs2: Vec<f32> = (0..rows * hidden).map(|i| ((i * 104729 % 997) as f32 / 997.0 - 0.5) * 2.0).collect();
+        let mut gy = vec![0.0f32; rows * hidden];
+        assert!(
+            crate::gpu::experts_mlp_q4(&ptrs, &counts, hidden, inter, group, &xs2, &mut gy),
+            "grouped refused: {}",
+            crate::gpu::last_error()
+        );
+        crate::gpu::free_ptr(base);
+        let want2 = expert_mlp_q4_rows(&xs2, rows, &Q4Expert::from_host(&blob, &l), hidden, inter);
+        let scale2 = want2.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let worst2 = gy.iter().zip(&want2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst2 <= 5e-3 * scale2, "grouped experts off by {worst2} (output scale {scale2})");
+    }
+
+    /// The insertion top-k picks exactly what the full sort picked, in the
+    /// same order, ties included (scores are drawn from 20 values, so most of
+    /// the 256 have a twin).
+    #[test]
+    fn topk_insertion_matches_the_full_sort() {
+        let mut p = params(Scoring::Softmax, false, 1.0, 0, 0);
+        p.n_experts = 256;
+        p.top_k = 8;
+        let mut seed = 5u64;
+        for _ in 0..200 {
+            let scores: Vec<f32> = (0..256)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 33) % 20) as f32 * 0.1
+                })
+                .collect();
+            let (got, _) = route_from_logits(&p, scores.clone());
+            let mut want: Vec<u32> = (0..256).collect();
+            want.sort_by(|&a, &b| {
+                scores[b as usize].partial_cmp(&scores[a as usize]).unwrap().then(a.cmp(&b))
+            });
+            want.truncate(8);
+            assert_eq!(got, want);
+        }
+    }
+
     #[test]
     fn q4_experts_match_their_dequantized_f32_equivalents() {
         use crate::expert::{write_q4_container, Q4Paged};

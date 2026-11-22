@@ -126,9 +126,10 @@ pub fn attn_decode(
     _key: usize,
     _epoch: u64,
     _q: &[f32],
-    _k: &[f32],
-    _v: &[f32],
+    _k: &crate::attn::KvBuf,
+    _v: &crate::attn::KvBuf,
     _len: usize,
+    _stable: usize,
     _nkv: usize,
     _group: usize,
     _hd: usize,
@@ -141,6 +142,43 @@ pub fn attn_decode(
 }
 pub fn attn_bytes() -> usize {
     0
+}
+pub fn kv_plan(_tokens: usize) {}
+pub fn kv_reserve(_key: usize, _nkv: usize, _hd: usize, _width: crate::attn::KvWidth, _cap: usize) -> bool {
+    false
+}
+pub fn set_attn_kernel(_mode: i32) {}
+pub fn kv_plan_tokens() -> usize {
+    0
+}
+pub fn mirror_bytes(width: crate::attn::KvWidth, cap: usize, nkv: usize, hd: usize) -> usize {
+    2 * width.bytes_for((cap * nkv * hd) as u64) as usize
+}
+#[allow(clippy::too_many_arguments)]
+pub fn kv_append_device(
+    _key: usize,
+    _epoch: u64,
+    _k_src: u64,
+    _v_src: u64,
+    rows: usize,
+    _nkv: usize,
+    _hd: usize,
+    _k_host: &mut crate::attn::KvBuf,
+    _v_host: &mut crate::attn::KvBuf,
+    _prior: usize,
+    _stable: usize,
+) -> bool {
+    rows == 0
+}
+pub fn attn_kernel_ms(
+    _width: crate::attn::KvWidth,
+    _len: usize,
+    _nkv: usize,
+    _group: usize,
+    _hd: usize,
+    _reps: usize,
+) -> Option<f32> {
+    None
 }
 pub fn prof_names() -> [&'static str; 7] {
     [""; 7]
@@ -175,3 +213,320 @@ pub fn resident_bytes() -> usize {
     0
 }
 pub fn release_all() {}
+/// CPU-only builds hold no device copies to forget.
+pub fn forget(_ptr: usize, _len: usize) {}
+pub fn gemm_min_rows() -> usize {
+    usize::MAX
+}
+pub fn matmul(
+    _w: &[f32],
+    _rows: usize,
+    _cols: usize,
+    _xs: &[f32],
+    _n: usize,
+    _bias: Option<&[f32]>,
+    _out: &mut [f32],
+) -> bool {
+    false
+}
+pub fn matmul_bf16(
+    _w: &[u16],
+    _rows: usize,
+    _cols: usize,
+    _xs: &[f32],
+    _n: usize,
+    _bias: Option<&[f32]>,
+    _out: &mut [f32],
+) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn q4_gemm(
+    _w: u64,
+    _scales: u64,
+    _rows: usize,
+    _cols: usize,
+    _group: usize,
+    _xs: &[f32],
+    _n: usize,
+    _bias: Option<&[f32]>,
+    _out: &mut [f32],
+) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn q4_gemm_expert(
+    _w: u64,
+    _scales: u64,
+    _rows: usize,
+    _cols: usize,
+    _group: usize,
+    _xs: &[f32],
+    _n: usize,
+    _out: &mut [f32],
+) -> bool {
+    false
+}
+
+/// CPU-only builds: there is no device prefill; every caller keeps its host path.
+pub fn prefill_min_rows() -> usize {
+    usize::MAX
+}
+pub fn router_gemm(_w: &[f32], _rows: usize, _cols: usize, _x: &[f32], _n: usize, _out: &mut [f32]) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prefill(
+    _mixed: &[f32],
+    _hist: &[f32],
+    _conv: &[f32],
+    _zo: &mut [f32],
+    _b: &[f32],
+    _a: &[f32],
+    _a_log: &[f32],
+    _dt_bias: &[f32],
+    _norm: &[f32],
+    _state: &mut [f32],
+    _n: usize,
+    _conv_dim: usize,
+    _taps: usize,
+    _nkh: usize,
+    _nvh: usize,
+    _dk: usize,
+    _dv: usize,
+    _eps: f32,
+) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prefill(
+    _q: &[f32],
+    _n: usize,
+    _qpos0: usize,
+    _k: &crate::attn::KvBuf,
+    _v: &crate::attn::KvBuf,
+    _nh: usize,
+    _nkv: usize,
+    _hd: usize,
+    _stride: usize,
+    _gated: bool,
+    _scale: f32,
+    _out: &mut [f32],
+) -> bool {
+    false
+}
+pub fn prefill_release() {}
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prefill_with(
+    _q: &[f32],
+    _n: usize,
+    _qpos0: usize,
+    _k: &crate::attn::KvBuf,
+    _v: &crate::attn::KvBuf,
+    _nh: usize,
+    _nkv: usize,
+    _hd: usize,
+    _stride: usize,
+    _gated: bool,
+    _scale: f32,
+    _out: &mut [f32],
+    _qsub: usize,
+    _seg: usize,
+) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prefill_with(
+    _mixed: &[f32],
+    _hist: &[f32],
+    _conv: &[f32],
+    _zo: &mut [f32],
+    _b: &[f32],
+    _a: &[f32],
+    _a_log: &[f32],
+    _dt_bias: &[f32],
+    _norm: &[f32],
+    _state: &mut [f32],
+    _n: usize,
+    _conv_dim: usize,
+    _taps: usize,
+    _nkh: usize,
+    _nvh: usize,
+    _dk: usize,
+    _dv: usize,
+    _eps: f32,
+    _sub: usize,
+) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn expert_mlp_q4_dev(
+    _gate: (u64, u64),
+    _up: (u64, u64),
+    _down: (u64, u64),
+    _hidden: usize,
+    _inter: usize,
+    _group: usize,
+    _xs: &[f32],
+    _n: usize,
+    _y: &mut [f32],
+) -> bool {
+    false
+}
+pub fn experts_mlp_q4(
+    _ptrs: &[[u64; 6]],
+    _counts: &[usize],
+    _hidden: usize,
+    _inter: usize,
+    _group: usize,
+    _xs: &[f32],
+    _ys: &mut [f32],
+) -> bool {
+    false
+}
+pub fn grouped_launches() -> u64 {
+    0
+}
+/// Without CUDA there is nothing to pin; the guard is inert.
+pub struct HostPin;
+
+impl HostPin {
+    /// # Safety
+    /// No-op without CUDA.
+    pub unsafe fn new(_p: *mut u8, _bytes: usize) -> HostPin {
+        HostPin
+    }
+}
+pub fn moe_begin(_x: &[f32], _n: usize, _hidden: usize) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn experts_mlp_q4_acc(
+    _ptrs: &[[u64; 6]],
+    _counts: &[usize],
+    _rowidx: &[i32],
+    _w: &[f32],
+    _hidden: usize,
+    _inter: usize,
+    _group: usize,
+) -> bool {
+    false
+}
+pub fn moe_end(_out: &mut [f32]) -> bool {
+    false
+}
+#[allow(clippy::too_many_arguments)]
+pub fn kv_append_rows(
+    _key: usize,
+    _epoch: u64,
+    _k: &[f32],
+    _v: &[f32],
+    _rows: usize,
+    _nkv: usize,
+    _hd: usize,
+    _k_host: &mut crate::attn::KvBuf,
+    _v_host: &mut crate::attn::KvBuf,
+    _prior: usize,
+    _stable: usize,
+) -> bool {
+    false
+}
+pub fn kv_view(_key: usize, _epoch: u64, _len: usize) -> Option<DevKvView> {
+    None
+}
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prefill_mirror(
+    _q: &[f32],
+    _n: usize,
+    _qpos0: usize,
+    _view: &DevKvView,
+    _nh: usize,
+    _nkv: usize,
+    _hd: usize,
+    _stride: usize,
+    _gated: bool,
+    _scale: f32,
+    _out: &mut [f32],
+) -> bool {
+    false
+}
+/// The CUDA backend's view of a layer's KV mirror. A CPU build never has one;
+/// the type exists so the prefill call sites compile unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct DevKvView {
+    pub k: u64,
+    pub v: u64,
+    pub ks: u64,
+    pub vs: u64,
+    pub width: crate::attn::KvWidth,
+    pub len: usize,
+}
+impl DevKvView {
+    pub fn code(&self) -> i32 {
+        -1
+    }
+}
+pub fn q4_device_of(_w: &crate::math::W, _rows: usize, _cols: usize) -> Option<(u64, u64, usize)> {
+    None
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_layer_prefill(
+    _x: &[f32],
+    _n: usize,
+    _hidden: usize,
+    _qkv: (u64, u64, usize),
+    _z: (u64, u64, usize),
+    _out: (u64, u64, usize),
+    _hist: &mut [f32],
+    _conv: &[f32],
+    _b: &[f32],
+    _a: &[f32],
+    _a_log: &[f32],
+    _dt_bias: &[f32],
+    _norm: &[f32],
+    _state: &mut [f32],
+    _conv_dim: usize,
+    _taps: usize,
+    _nkh: usize,
+    _nvh: usize,
+    _dk: usize,
+    _dv: usize,
+    _eps: f32,
+    _res: &mut [f32],
+) -> bool {
+    false
+}
+pub fn gdn_layer_runs() -> u64 {
+    0
+}
+pub type Q4Dev = (u64, u64, usize);
+#[allow(clippy::too_many_arguments)]
+pub fn gqa_layer_prefill(
+    _x: &[f32],
+    _n: usize,
+    _hidden: usize,
+    _w: [Q4Dev; 4],
+    _qn: Option<&[f32]>,
+    _kn: Option<&[f32]>,
+    _nh: usize,
+    _nkv: usize,
+    _hd: usize,
+    _stride: usize,
+    _cs: &[f32],
+    _half: usize,
+    _eps: f32,
+    _key: usize,
+    _epoch: u64,
+    _k_host: &mut crate::attn::KvBuf,
+    _v_host: &mut crate::attn::KvBuf,
+    _prior: usize,
+    _stable: &mut usize,
+    _scale: f32,
+    _gated: bool,
+    _res: &mut [f32],
+) -> bool {
+    false
+}
+pub fn gqa_layer_runs() -> u64 {
+    0
+}
