@@ -486,8 +486,13 @@ fn paged_gpu_prefill_matches_stepwise_host() {
                 let t = toks(n + 4, c.vocab, 3);
                 let g0 = weaver_engine::gpu::grouped_launches();
                 let s0 = weaver_engine::moe::shared_device_runs();
+                let c0 = weaver_engine::model::device_resident_chunks();
                 let mut last = if k == 0 {
                     let l = m.forward(&t[..n], &mut q);
+                    assert!(
+                        weaver_engine::model::device_resident_chunks() > c0,
+                        "{name}: the prefill's residual stream never went to the card"
+                    );
                     assert!(
                         weaver_engine::gpu::grouped_launches() > g0,
                         "{name}: the prefill took no grouped expert launch"
@@ -516,6 +521,76 @@ fn paged_gpu_prefill_matches_stepwise_host() {
             }
             for (i, (a, b)) in outs[0].iter().zip(&outs[1]).enumerate() {
                 close_rel(a, b, 5e-3, &format!("{name} slots {slots} step {i}"));
+            }
+            for f in files {
+                std::fs::remove_file(f).ok();
+            }
+        }
+    }
+}
+
+/// A grouped expert launch refused in the middle of a device-resident prefill
+/// (what VRAM pressure does) is recovered, never a kill: that layer's MoE
+/// reruns on the host and the logits still match the host fed token by token.
+/// The refusal is forced at different launches, so it lands at different
+/// layers and, on Qwen2-MoE, on the shared expert's launch too.
+#[test]
+fn a_refused_grouped_launch_mid_prefill_is_recovered() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    let n = 96usize;
+    if weaver_engine::gpu::prefill_min_rows() > n {
+        eprintln!("SKIP devdec refused launch: WEAVER_PREFILL_GPU_MIN above {n}");
+        return;
+    }
+    for (name, q4) in [("Qwen3MoeForCausalLM", false), ("Qwen2MoEForCausalLM", true)] {
+        let Some(dir) = fixture(name) else { continue };
+        for at in [1u64, 2, 5] {
+            let mut outs = Vec::new();
+            let mut files = Vec::new();
+            for k in 0..2 {
+                let (mut m, ex) = loaded(&dir, false);
+                if q4 {
+                    m.shed_dense_to_q4();
+                }
+                let c = m.cfg.clone();
+                let res = ex.expect("fixture has experts");
+                let mut path = std::env::temp_dir();
+                path.push(format!("weaver-devdec-refuse-{name}-{at}-{}-{k}.bin", std::process::id()));
+                let cont = write_q4_container(&path, &res, 32).expect("container");
+                let layout = Layout::new(c.hidden, c.moe_intermediate, 32);
+                let mut q = Q4Paged::new(cont, layout, c.n_experts, 64, true);
+                let t = toks(n + 2, c.vocab, 7);
+                let seq = if k == 0 {
+                    let c0 = weaver_engine::model::device_resident_chunks();
+                    let g0 = weaver_engine::gpu::grouped_launches();
+                    weaver_engine::gpu::test_refuse_grouped(at);
+                    let l = m.forward(&t[..n], &mut q);
+                    let fired = !weaver_engine::gpu::test_refusal_pending();
+                    weaver_engine::gpu::test_refuse_grouped(0);
+                    // Every fixture has at least two grouped launches per prefill.
+                    assert!(fired || at > 2, "{name}: the refusal at launch {at} never fired");
+                    eprintln!("{name}: refusal at launch {at} fired: {fired}");
+                    assert!(
+                        weaver_engine::model::device_resident_chunks() > c0,
+                        "{name} refusal at {at}: the residual stream never went to the card"
+                    );
+                    assert!(weaver_engine::gpu::grouped_launches() > g0, "{name}: no grouped launch ran at all");
+                    vec![l, m.forward(&t[n..n + 1], &mut q)]
+                } else {
+                    let mut l = Vec::new();
+                    for i in 0..n {
+                        l = m.forward(&t[i..i + 1], &mut q);
+                    }
+                    vec![l, m.forward(&t[n..n + 1], &mut q)]
+                };
+                outs.push(seq);
+                files.push(path);
+            }
+            for (i, (a, b)) in outs[0].iter().zip(&outs[1]).enumerate() {
+                close_rel(a, b, 5e-3, &format!("{name} refusal at launch {at}, step {i}"));
             }
             for f in files {
                 std::fs::remove_file(f).ok();

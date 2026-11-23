@@ -75,6 +75,13 @@ pub trait ExpertSource {
     /// Sources that do not page ignore it.
     fn prefetch_layer(&mut self, _layer: usize, _experts: &[u32]) {}
 
+    /// Whether every expert this source hands out lives in VRAM (a paging
+    /// source on the device tier). A prefill chunk keeps its residual stream on
+    /// the card only then: its MoE gathers the rows there.
+    fn device_tier(&self) -> bool {
+        false
+    }
+
     /// The experts the last rows of a prefill chunk routed to at `layer`, with
     /// how many of those rows chose each: the best guess there is at what the
     /// decode that follows the prompt will ask for. Each chunk replaces the last.

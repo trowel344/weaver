@@ -57,6 +57,18 @@ impl Attn {
         }
     }
 
+    /// The device-resident form of [`Attn::forward`] for a prefill chunk whose
+    /// residual stream is on the card: normed rows at `x_dev`, output added into
+    /// `r_dev`. `false`, nothing touched, when this mixer has no such path or the
+    /// card declines; the caller runs [`Attn::forward`] on the host.
+    pub fn forward_rs(&self, cfg: &ArchConfig, cache: &mut LayerCache, n: usize, x_dev: u64, r_dev: u64) -> bool {
+        match self {
+            Attn::Gqa(g) => g.forward_rs(cfg, cache, n, x_dev, r_dev),
+            Attn::Gdn(d) => d.forward_rs(cfg, cache, n, x_dev, r_dev),
+            Attn::Mla(_) => false,
+        }
+    }
+
     pub fn n_params(&self) -> u64 {
         let sum = |v: &W| v.len() as u64;
         let vsum = |v: &Vec<f32>| v.len() as u64;

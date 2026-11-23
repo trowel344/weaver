@@ -1356,6 +1356,10 @@ impl ExpertSource for Q4Paged {
         }
     }
 
+    fn device_tier(&self) -> bool {
+        self.on_gpu()
+    }
+
     fn note_recent(&mut self, layer: usize, experts: &[(u32, u32)]) {
         if matches!(self.tier, Tier::Device { .. }) && layer < self.n_layers {
             self.recent.insert(layer, experts.to_vec());

@@ -1213,6 +1213,70 @@ impl Model {
         self.run_rows(x, n, experts, None, opts)
     }
 
+    /// Every layer of a prefill chunk with its residual stream on the card.
+    ///
+    /// The chunk's rows go up once; each layer reads the stream's normed rows
+    /// and adds its output into the stream there (attention, GatedDeltaNet and
+    /// the MoE all have device-resident forms), and the stream comes home once
+    /// at the end, into `x`. A piece of a layer that has no device form, or
+    /// whose device form declines, runs on the host from a copy of the normed
+    /// rows and its output is added back. `false`, with `x` untouched, only if
+    /// the stream could not be put on the card at all.
+    fn rows_on_card(&mut self, x: &mut [f32], n: usize, experts: &mut dyn ExpertSource) -> bool {
+        let hidden = self.cfg.hidden;
+        let eps = self.cfg.rms_eps;
+        if !crate::gpu::rs_begin(x, n, hidden) {
+            return false;
+        }
+        let (r_dev, n_dev) = crate::gpu::rs_ptrs();
+        let mut host_rows: Vec<f32> = Vec::new();
+        let fetch = |buf: &mut Vec<f32>| {
+            buf.resize(n * hidden, 0.0);
+            assert!(crate::gpu::rs_normed_host(buf), "normed rows copy failed: {}", crate::gpu::last_error());
+        };
+        for i in 0..self.layers.len() {
+            let cfg = &self.cfg;
+            let layer = &self.layers[i];
+            let cache = &mut self.cache.layers[i];
+
+            let s0 = std::time::Instant::now();
+            assert!(crate::gpu::rs_norm(&layer.input_norm, eps), "device norm failed: {}", crate::gpu::last_error());
+            stage_add(1, s0);
+            let s0 = std::time::Instant::now();
+            if !layer.attn.forward_rs(cfg, cache, n, n_dev, r_dev) {
+                fetch(&mut host_rows);
+                let a = layer.attn.forward(cfg, cache, &host_rows, n);
+                assert!(crate::gpu::rs_add_host(&a), "residual add failed: {}", crate::gpu::last_error());
+            }
+            stage_add(2, s0);
+
+            let s0 = std::time::Instant::now();
+            assert!(crate::gpu::rs_norm(&layer.post_norm, eps), "device norm failed: {}", crate::gpu::last_error());
+            stage_add(1, s0);
+            let s0 = std::time::Instant::now();
+            let done = match &layer.mlp {
+                Mlp::Moe(p) => moe::moe_block_rs(p, n, hidden, i, experts, n_dev, r_dev),
+                Mlp::Dense(_) => false,
+            };
+            if !done {
+                fetch(&mut host_rows);
+                let m = match &layer.mlp {
+                    Mlp::Dense(d) => {
+                        let inter = d.down.len() / hidden;
+                        moe::expert_mlp_rows(&host_rows, n, &d.gate, &d.up, &d.down, hidden, inter)
+                    }
+                    Mlp::Moe(p) => moe::moe_block(p, &host_rows, n, hidden, i, experts),
+                };
+                assert!(crate::gpu::rs_add_host(&m), "residual add failed: {}", crate::gpu::last_error());
+            }
+            stage_add(3, s0);
+        }
+        assert!(crate::gpu::rs_download(x), "residual stream copy failed: {}", crate::gpu::last_error());
+        crate::gpu::rs_end();
+        RS_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     fn run_rows(
         &mut self,
         mut x: Vec<f32>,
@@ -1230,7 +1294,20 @@ impl Model {
         let mut normed = vec![0.0f32; n * hidden];
         // The residual stream at an intermediate depth, for the shallow exit.
         let mut exit_snap: Option<Vec<f32>> = None;
+        // A prefill chunk with nothing that needs to look between the layers:
+        // its residual stream stays on the card for the whole stack.
+        let on_card = n >= crate::gpu::prefill_min_rows()
+            && trace.is_none()
+            && opts.exit_head.is_none()
+            && opts.stop_layers.is_none()
+            && calib::capture(|_| ()).is_none()
+            && !crate::lookahead::enabled()
+            && experts.device_tier()
+            && self.rows_on_card(&mut x, n, experts);
         for i in 0..self.layers.len() {
+            if on_card {
+                break;
+            }
             let cfg = &self.cfg;
             let layer = &self.layers[i];
             let cache = &mut self.cache.layers[i];
@@ -1596,6 +1673,13 @@ impl Model {
 ///
 /// On by default: it is the reference implementation's own setting, and the
 /// anchor in `bench/QUALITY.md` was measured with it.
+static RS_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Prefill chunks whose residual stream stayed on the card. For tests.
+pub fn device_resident_chunks() -> u64 {
+    RS_CHUNKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tokens per prefill chunk: `WEAVER_PREFILL_CHUNK`, default 4096.
 ///
 /// Larger chunks read each expert fewer times per prompt (a chunk touches

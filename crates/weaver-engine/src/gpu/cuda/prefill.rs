@@ -106,8 +106,23 @@ extern "C" {
         eps: f32,
         res: *mut f32,
         tail: *mut f32,
+        x_dev: *const f32,
+        r_dev: *mut f32,
+        wb: *const f32,
+        wa: *const f32,
     ) -> i32;
     fn wg_gdn_layer_release();
+    fn wg_rs_begin(x: *const f32, n: i32, hidden: i32) -> i32;
+    fn wg_rs_norm(w: *const f32, eps: f32) -> i32;
+    fn wg_rs_upload(x: *const f32) -> i32;
+    fn wg_moe_abandon();
+    fn wg_rs_normed_host(out: *mut f32) -> i32;
+    fn wg_rs_download(out: *mut f32) -> i32;
+    fn wg_rs_ptrs(r: *mut *mut f32, nrm: *mut *mut f32);
+    fn wg_rs_end();
+    fn wg_sgemm_xdev(w: *const f32, rows: i32, cols: i32, x_dev: *const f32, n: i32, out: *mut f32) -> i32;
+    fn wg_moe_begin_dev(x_dev: *const f32, n: i32, hidden: i32) -> i32;
+    fn wg_moe_end_dev(r_dev: *mut f32) -> i32;
     fn wg_gqa_proj(
         x: *const f32,
         n: i32,
@@ -132,6 +147,7 @@ extern "C" {
         eps: f32,
         kdev: *mut *mut f32,
         vdev: *mut *mut f32,
+        x_dev: *const f32,
     ) -> i32;
     fn wg_gqa_attn_out(
         n: i32,
@@ -154,6 +170,7 @@ extern "C" {
         hidden: i32,
         res: *mut f32,
         qsub: i32,
+        r_dev: *mut f32,
     ) -> i32;
     fn wg_gqa_layer_release();
     fn wg_pf_failed() -> *const std::ffi::c_char;
@@ -240,15 +257,17 @@ fn declined(what: &'static str, rc: i32) {
     static SAID: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
     let said = SAID.get_or_init(|| Mutex::new(Vec::new()));
     let mut s = said.lock().expect("declined lock");
+    // rc -1 is usually a refused allocation, which (cleared at the allocation)
+    // is no CUDA error any more: name the buffer instead. Taken on every
+    // decline, printed or not, so a name never outlives its own refusal and
+    // turns up on someone else's.
+    let refused = unsafe {
+        let p = wg_pf_failed();
+        (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+    };
     if !s.contains(&what) {
         s.push(what);
         if std::env::var_os("WEAVER_TUI").is_none() {
-            // rc -1 is usually a refused allocation, which (cleared at the
-            // allocation) is no CUDA error any more: name the buffer instead.
-            let refused = unsafe {
-                let p = wg_pf_failed();
-                (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
-            };
             match refused {
                 Some(b) => eprintln!("  prefill: device {what} declined (rc {rc}: no room for {b}); host path"),
                 None => eprintln!("  prefill: device {what} declined (rc {rc}: {}); host path", super::last_error()),
@@ -687,6 +706,11 @@ pub fn experts_mlp_q4_acc(
     {
         return false;
     }
+    let at = REFUSE_AT.load(std::sync::atomic::Ordering::Relaxed);
+    if at > 0 && ACC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == at {
+        REFUSE_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     let flat: Vec<u64> = ptrs.iter().flatten().copied().collect();
     let cnt: Vec<i32> = counts.iter().map(|&c| c as i32).collect();
     let rc = unsafe {
@@ -868,17 +892,26 @@ pub fn gdn_layer_prefill(
     dv: usize,
     eps: f32,
     res: &mut [f32],
+    io: Option<&RsIo>,
 ) -> bool {
     let groups_ok = [qkv.2, z.2, out.2].iter().all(|g| g.is_power_of_two() && g % 32 == 0);
     if n < prefill_min_rows() || !super::init() || !groups_ok {
         return false;
     }
     let hist_rows = taps.saturating_sub(1);
-    if x.len() < n * hidden
-        || res.len() < n * hidden
+    // With device I/O the rows come from the residual stream's normed buffer and
+    // the result is added into the stream: the host slices are not used.
+    let (gates_dev, host_rows) = match io {
+        Some(d) => (d.gates.as_ref(), false),
+        None => (None, true),
+    };
+    if io.is_some() && gates_dev.is_none() {
+        return false;
+    }
+    if (host_rows && (x.len() < n * hidden || res.len() < n * hidden))
+        || (!host_rows && (b.len() < n * nvh || a.len() < n * nvh) && gates_dev.is_none())
         || hist.len() != hist_rows * conv_dim
-        || b.len() < n * nvh
-        || a.len() < n * nvh
+        || (gates_dev.is_none() && (b.len() < n * nvh || a.len() < n * nvh))
         || state.len() < nvh * dk * dv
     {
         return false;
@@ -888,9 +921,21 @@ pub fn gdn_layer_prefill(
     let mut r0 = 0;
     while r0 < n {
         let m = (n - r0).min(sub);
+        let off = (r0 * hidden * 4) as u64;
+        let (xd, rd) = io.map_or((std::ptr::null(), std::ptr::null_mut()), |d| {
+            ((d.x + off) as *const f32, (d.r + off) as *mut f32)
+        });
+        let (wb, wa) = gates_dev.map_or((std::ptr::null(), std::ptr::null()), |(wb, wa)| (wb.as_ptr(), wa.as_ptr()));
+        let (bp, ap) = if gates_dev.is_some() {
+            (std::ptr::null(), std::ptr::null())
+        } else {
+            (b[r0 * nvh..].as_ptr(), a[r0 * nvh..].as_ptr())
+        };
+        let xp = if host_rows { x[r0 * hidden..].as_ptr() } else { std::ptr::null() };
+        let rp = if host_rows { res[r0 * hidden..].as_mut_ptr() } else { std::ptr::null_mut() };
         let rc = unsafe {
             wg_gdn_layer_prefill(
-                x[r0 * hidden..].as_ptr(),
+                xp,
                 m as i32,
                 hidden as i32,
                 qkv.0 as *const u8,
@@ -904,8 +949,8 @@ pub fn gdn_layer_prefill(
                 out.2.trailing_zeros() as i32,
                 hist.as_ptr(),
                 conv.as_ptr(),
-                b[r0 * nvh..].as_ptr(),
-                a[r0 * nvh..].as_ptr(),
+                bp,
+                ap,
                 a_log.as_ptr(),
                 dt_bias.as_ptr(),
                 norm.as_ptr(),
@@ -917,8 +962,12 @@ pub fn gdn_layer_prefill(
                 dk as i32,
                 dv as i32,
                 eps,
-                res[r0 * hidden..].as_mut_ptr(),
+                rp,
                 tail.as_mut_ptr(),
+                xd,
+                rd,
+                wb,
+                wa,
             )
         };
         if rc == -1 && m > 64 {
@@ -984,11 +1033,15 @@ pub fn gqa_layer_prefill(
     scale: f32,
     gated: bool,
     res: &mut [f32],
+    io: Option<&RsIo>,
 ) -> bool {
     if n < prefill_min_rows() || !super::init() || !matches!(hd, 64 | 128 | 256) || nkv == 0 || nh % nkv != 0 {
         return false;
     }
-    if w.iter().any(|q| !q.2.is_power_of_two() || q.2 % 32 != 0) || x.len() < n * hidden || res.len() < n * hidden {
+    let host_rows = io.is_none();
+    if w.iter().any(|q| !q.2.is_power_of_two() || q.2 % 32 != 0)
+        || (host_rows && (x.len() < n * hidden || res.len() < n * hidden))
+    {
         return false;
     }
     if cs.len() < n * 2 * half || qn.is_some_and(|v| v.len() != hd) || kn.is_some_and(|v| v.len() != hd) {
@@ -1005,9 +1058,15 @@ pub fn gqa_layer_prefill(
             false
         };
         let (mut kd, mut vd): (*mut f32, *mut f32) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let off = (r0 * hidden * 4) as u64;
+        let (xd, rd) = io.map_or((std::ptr::null(), std::ptr::null_mut()), |d| {
+            ((d.x + off) as *const f32, (d.r + off) as *mut f32)
+        });
+        let xp = if host_rows { x[r0 * hidden..].as_ptr() } else { std::ptr::null() };
+        let rp = if host_rows { res[r0 * hidden..].as_mut_ptr() } else { std::ptr::null_mut() };
         let rc = unsafe {
             wg_gqa_proj(
-                x[r0 * hidden..].as_ptr(),
+                xp,
                 m as i32,
                 hidden as i32,
                 w[0].0 as *const u8,
@@ -1030,6 +1089,7 @@ pub fn gqa_layer_prefill(
                 eps,
                 &mut kd,
                 &mut vd,
+                xd,
             )
         };
         // Nothing of this sub-batch is in the cache yet, so a refused buffer
@@ -1069,8 +1129,9 @@ pub fn gqa_layer_prefill(
                 w[3].1 as *const f32,
                 lg(&w[3]),
                 hidden as i32,
-                res[r0 * hidden..].as_mut_ptr(),
+                rp,
                 m as i32,
+                rd,
             )
         };
         if rc != 0 {
@@ -1088,6 +1149,118 @@ static GQA_LAYER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Device attention-layer passes that ran. For tests.
 pub fn gqa_layer_runs() -> u64 {
     GQA_LAYER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where a device-resident layer reads its rows and adds its result: the
+/// residual stream's normed rows `x` and the stream `r` itself (device
+/// addresses, `[n][hidden]` f32), plus, for a GatedDeltaNet layer, its two gate
+/// projections as host f32 `[nvh][hidden]` to run on the card.
+pub struct RsIo {
+    pub x: u64,
+    pub r: u64,
+    pub gates: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+/// Put a prefill chunk's residual stream (`[n][hidden]`) on the card. Its
+/// normed rows (`rs_norm`) are what the layers read; they add into it.
+pub fn rs_begin(x: &[f32], n: usize, hidden: usize) -> bool {
+    if n == 0 || x.len() < n * hidden || !super::init() {
+        return false;
+    }
+    let rc = unsafe { wg_rs_begin(x.as_ptr(), n as i32, hidden as i32) };
+    if rc != 0 {
+        declined("residual stream", rc);
+    }
+    rc == 0
+}
+
+/// The normed rows: `rmsnorm(R) * w`.
+pub fn rs_norm(w: &[f32], eps: f32) -> bool {
+    unsafe { wg_rs_norm(w.as_ptr(), eps) == 0 }
+}
+
+/// `R += res` for a piece of a layer that ran on the host. Done as download,
+/// add, upload: it allocates nothing on the card, so the fallback that runs
+/// because the card refused memory cannot itself be refused for memory.
+pub fn rs_add_host(res: &[f32]) -> bool {
+    let mut r = vec![0.0f32; res.len()];
+    if !rs_download(&mut r) {
+        return false;
+    }
+    for (a, b) in r.iter_mut().zip(res) {
+        *a += b;
+    }
+    unsafe { wg_rs_upload(r.as_ptr()) == 0 }
+}
+
+/// Drop the layer's device MoE accumulation: a launch was refused, nothing of
+/// it reached the residual, and the caller reruns the layer's MoE.
+pub fn moe_abandon() {
+    unsafe { wg_moe_abandon() }
+}
+
+static REFUSE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test hook: refuse the `at`-th grouped expert launch from now (1-based) as
+/// the card would under VRAM pressure; 0 turns the hook off.
+pub fn test_refuse_grouped(at: u64) {
+    ACC_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    REFUSE_AT.store(at, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a refusal armed by [`test_refuse_grouped`] is still waiting (that
+/// many grouped launches have not happened yet).
+pub fn test_refusal_pending() -> bool {
+    REFUSE_AT.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// The normed rows, home, for a piece of a layer that has to run on the host.
+pub fn rs_normed_host(out: &mut [f32]) -> bool {
+    unsafe { wg_rs_normed_host(out.as_mut_ptr()) == 0 }
+}
+
+/// The residual stream, home.
+pub fn rs_download(out: &mut [f32]) -> bool {
+    unsafe { wg_rs_download(out.as_mut_ptr()) == 0 }
+}
+
+/// `(R, N)` device addresses.
+pub fn rs_ptrs() -> (u64, u64) {
+    let (mut r, mut n) = (std::ptr::null_mut(), std::ptr::null_mut());
+    unsafe { wg_rs_ptrs(&mut r, &mut n) };
+    (r as u64, n as u64)
+}
+
+pub fn rs_end() {
+    unsafe { wg_rs_end() }
+}
+
+/// `out[t*rows + r] = w[r] . x[t]` with `x` the residual stream's normed rows on
+/// the card. For the router (and the shared-expert gate, as one more row).
+pub fn sgemm_xdev(w: &[f32], rows: usize, cols: usize, x_dev: u64, n: usize, out: &mut [f32]) -> bool {
+    if w.len() < rows * cols || out.len() < n * rows || x_dev == 0 {
+        return false;
+    }
+    let rc = unsafe { wg_sgemm_xdev(w.as_ptr(), rows as i32, cols as i32, x_dev as *const f32, n as i32, out.as_mut_ptr()) };
+    if rc != 0 {
+        declined("router (device rows)", rc);
+    }
+    rc == 0
+}
+
+/// [`moe_begin`] over rows already on the card.
+pub fn moe_begin_dev(x_dev: u64, n: usize, hidden: usize) -> bool {
+    let rc = unsafe { wg_moe_begin_dev(x_dev as *const f32, n as i32, hidden as i32) };
+    if rc != 0 {
+        declined("moe staging (device rows)", rc);
+    }
+    rc == 0
+}
+
+/// [`moe_end`] into the device residual.
+pub fn moe_end_dev(r_dev: u64) -> bool {
+    unsafe { wg_moe_end_dev(r_dev as *mut f32) == 0 }
 }
 
 /// The 4-bit device copy a dense weight has, as `(nibbles, scales, group)`:

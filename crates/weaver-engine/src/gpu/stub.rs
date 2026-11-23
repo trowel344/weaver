@@ -493,6 +493,7 @@ pub fn gdn_layer_prefill(
     _dv: usize,
     _eps: f32,
     _res: &mut [f32],
+    _io: Option<&RsIo>,
 ) -> bool {
     false
 }
@@ -524,9 +525,49 @@ pub fn gqa_layer_prefill(
     _scale: f32,
     _gated: bool,
     _res: &mut [f32],
+    _io: Option<&RsIo>,
 ) -> bool {
     false
 }
 pub fn gqa_layer_runs() -> u64 {
     0
+}
+/// Without CUDA there is no residual stream on a card; every call declines.
+pub struct RsIo {
+    pub x: u64,
+    pub r: u64,
+    pub gates: Option<(Vec<f32>, Vec<f32>)>,
+}
+pub fn rs_begin(_x: &[f32], _n: usize, _hidden: usize) -> bool {
+    false
+}
+pub fn rs_norm(_w: &[f32], _eps: f32) -> bool {
+    false
+}
+pub fn rs_add_host(_res: &[f32]) -> bool {
+    false
+}
+pub fn rs_normed_host(_out: &mut [f32]) -> bool {
+    false
+}
+pub fn rs_download(_out: &mut [f32]) -> bool {
+    false
+}
+pub fn rs_ptrs() -> (u64, u64) {
+    (0, 0)
+}
+pub fn rs_end() {}
+pub fn sgemm_xdev(_w: &[f32], _rows: usize, _cols: usize, _x_dev: u64, _n: usize, _out: &mut [f32]) -> bool {
+    false
+}
+pub fn moe_begin_dev(_x_dev: u64, _n: usize, _hidden: usize) -> bool {
+    false
+}
+pub fn moe_end_dev(_r_dev: u64) -> bool {
+    false
+}
+pub fn moe_abandon() {}
+pub fn test_refuse_grouped(_at: u64) {}
+pub fn test_refusal_pending() -> bool {
+    false
 }

@@ -2872,6 +2872,17 @@ static int wg_h2d_pin(void *dst, const void *src, size_t bytes) {
                                                                                                 : -1;
 }
 
+__global__ void wg_add_kernel(float *__restrict__ y, const float *__restrict__ x, long n) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+
+static int wg_add_dev(float *y, const float *x, size_t n) {
+    if (n == 0) return 0;
+    wg_add_kernel<<<(unsigned)((n + 255) / 256), 256, 0, g_stream>>>(y, x, (long)n);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 // Device -> host through the bounce, waited for. `add`: `dst += src` (f32)
 // instead of a copy, so a caller accumulating into its output needs no
 // temporary of its own.
@@ -3828,8 +3839,11 @@ int wg_attn_prefill_mirror(const float *q, int n, int qpos0, const void *k, cons
                                gated, out, qsub, 1);
 }
 
+static void wg_rs_release(void);
+
 // Give the prefill scratch back.
 void wg_prefill_release(void) {
+    wg_rs_release();
     if (g_pin) cudaFreeHost(g_pin);
     g_pin = NULL;
     g_pincap = 0;
@@ -4170,6 +4184,8 @@ static size_t g_ex_idxcap = 0;
 static float *g_ex_w = NULL;
 static size_t g_ex_wcap = 0;
 static int g_moe_n = 0, g_moe_hidden = 0;
+// What the groups gather from: the staged copy, or rows already on the card.
+static const float *g_mx_src = NULL;
 
 __global__ void wg_gather_rows(const float *__restrict__ mx, const int *__restrict__ idx,
                                float *__restrict__ dst, long total, int hidden) {
@@ -4204,9 +4220,39 @@ int wg_moe_begin(const float *x_host, int n, int hidden) {
         cudaMemsetAsync(g_mo, 0, xn * sizeof(float), g_stream) != cudaSuccess) {
         return -1;
     }
+    g_mx_src = g_mx;
     g_moe_n = n;
     g_moe_hidden = hidden;
     return 0;
+}
+
+// The same with the layer's rows already on the card (the residual stream's
+// normed rows): nothing is uploaded, the groups gather from `x_dev`.
+int wg_moe_begin_dev(const float *x_dev, int n, int hidden) {
+    if (n <= 0 || hidden <= 0 || !x_dev) return -2;
+    if (wg_streams() != 0) return -1;
+    const size_t xn = (size_t)n * hidden;
+    if (PF_GROW(g_mo, g_mocap, xn * sizeof(float))) return -1;
+    if (cudaMemsetAsync(g_mo, 0, xn * sizeof(float), g_stream) != cudaSuccess) return -1;
+    g_mx_src = x_dev;
+    g_moe_n = n;
+    g_moe_hidden = hidden;
+    return 0;
+}
+
+// Drop the layer's device accumulation: some expert launch was refused, the
+// sums never reached the residual, and the caller reruns the layer's MoE.
+void wg_moe_abandon(void) {
+    g_moe_n = 0;
+}
+
+// The layer's accumulated expert outputs, added into the device residual.
+int wg_moe_end_dev(float *r_dev) {
+    if (g_moe_n <= 0 || !r_dev) return -2;
+    const size_t xn = (size_t)g_moe_n * g_moe_hidden;
+    g_moe_n = 0;
+    if (wg_add_dev(r_dev, g_mo, xn) != 0) return -1;
+    return (int)cudaStreamSynchronize(g_stream);
 }
 
 // A group of experts against the staged rows: `rowidx[r]` is the token of the
@@ -4245,7 +4291,7 @@ int wg_experts_mlp_q4_acc(const unsigned long long *ptrs, const int *counts, int
                         g_stream) != cudaSuccess) {
         return -1;
     }
-    wg_gather_rows<<<(unsigned)((xn + 255) / 256), 256, 0, g_stream>>>(g_mx, g_ex_idx, g_ex_x,
+    wg_gather_rows<<<(unsigned)((xn + 255) / 256), 256, 0, g_stream>>>(g_mx_src, g_ex_idx, g_ex_x,
                                                                        (long)xn, hidden);
     const unsigned tiles = (unsigned)((maxn + GM_BN - 1) / GM_BN);
     wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_x, g_ex_xh, g_ex_s, hidden);
@@ -4600,7 +4646,8 @@ extern "C" int wg_d_gated_norm(float *o, const float *z, const float *w, int nvh
 // same tensor-core kernel the batched host path calls, on the same 4-bit
 // copies, so the numerics are that path's.
 
-static float *g_gl_x = NULL, *g_gl_xs = NULL, *g_gl_res = NULL;
+static float *g_gl_x = NULL, *g_gl_xs = NULL, *g_gl_res = NULL, *g_gl_w = NULL;
+static size_t g_gl_wcap = 0;
 static __half *g_gl_xh = NULL;
 static size_t g_gl_xcap = 0, g_gl_xscap = 0, g_gl_rescap = 0, g_gl_xhcap = 0;
 
@@ -4611,10 +4658,16 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
                          int lg_q, int lg_z, int lg_o, const float *histb, const float *conv, const float *bb,
                          const float *aa, const float *a_log, const float *dt_bias,
                          const float *norm, float *state, int cd, int taps, int nkh, int nvh,
-                         int dk, int dv, float eps, float *res_host, float *tail_host) {
+                         int dk, int dv, float eps, float *res_host, float *tail_host,
+                         const float *x_dev, float *r_dev, const float *wb, const float *wa) {
+    // `x_dev`: the rows are already on the card (the residual stream's normed
+    // rows) and nothing is uploaded. `r_dev`: add the result into that device
+    // residual instead of sending it home. `wb`/`wa` (host f32, [nvh][hidden]):
+    // run the gate projections here too, instead of taking `bb`/`aa`.
     if (n <= 0 || dk <= 0 || dv <= 0 || dv > 1024 || taps <= 0 || nvh <= 0 || nkh <= 0) return -2;
     const int vd = nvh * dv;
     if ((hidden & 31) || (vd & 31) || (cd & 31) || lg_q < 5 || lg_z < 5 || lg_o < 5) return -2;
+    if ((wb == NULL) != (wa == NULL) || (!wb && (!bb || !aa))) return -2;
     if (wg_streams() != 0) return -1;
     int cw, ks, threads;
     size_t smem;
@@ -4646,10 +4699,11 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     };
     const Up ups[] = {
         {d_hist, histb, sz_hist},       {d_conv, conv, sz_conv},
-        {d_b, bb, sz_ba},               {d_a, aa, sz_ba},             {d_alog, a_log, (size_t)nvh},
+        {d_b, bb, bb ? sz_ba : 0},      {d_a, aa, aa ? sz_ba : 0},    {d_alog, a_log, (size_t)nvh},
         {d_dtb, dt_bias, (size_t)nvh},  {d_norm, norm, (size_t)dv},   {d_state, state, sz_state},
     };
-    if (wg_h2d_pin(g_gl_x, x_host, xn * sizeof(float)) != 0) return -1;
+    const float *xin = x_dev ? x_dev : g_gl_x;
+    if (!x_dev && wg_h2d_pin(g_gl_x, x_host, xn * sizeof(float)) != 0) return -1;
     for (const Up &u : ups) {
         if (u.n == 0) continue;
         if (cudaMemcpyAsync(u.d, u.h, u.n * sizeof(float), cudaMemcpyHostToDevice, g_stream) !=
@@ -4657,8 +4711,21 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
             return -1;
         }
     }
+    if (wb) {
+        const size_t wn = (size_t)nvh * hidden;
+        if (PF_GROW(g_gl_w, g_gl_wcap, 2 * wn * sizeof(float)) ||
+            cudaMemcpyAsync(g_gl_w, wb, wn * sizeof(float), cudaMemcpyHostToDevice, g_stream) !=
+                cudaSuccess ||
+            cudaMemcpyAsync(g_gl_w + wn, wa, wn * sizeof(float), cudaMemcpyHostToDevice,
+                            g_stream) != cudaSuccess) {
+            return -1;
+        }
+        dim3 gb((unsigned)((nvh + SG_BM - 1) / SG_BM), (unsigned)((n + SG_BN - 1) / SG_BN));
+        wg_sgemm_kernel<<<gb, 256, 0, g_stream>>>(g_gl_w, xin, d_b, nvh, hidden, n);
+        wg_sgemm_kernel<<<gb, 256, 0, g_stream>>>(g_gl_w + wn, xin, d_a, nvh, hidden, n);
+    }
     // In-projections, straight into the scan's buffers.
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_gl_x, g_gl_xh, g_gl_xs, hidden);
+    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(xin, g_gl_xh, g_gl_xs, hidden);
     // Each projection has its own group size: the registry picks 128 when
     // the column count allows it and 32 otherwise, so in- and out-projections
     // of one layer can differ.
@@ -4695,6 +4762,11 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
                          (size_t)tail * cd * sizeof(float), cudaMemcpyDeviceToHost,
                          g_stream) != cudaSuccess)) {
         return -1;
+    }
+    if (r_dev) {
+        // Into the device residual: nothing of the result crosses the bus.
+        if (wg_add_dev(r_dev, g_gl_res, xn) != 0) return -1;
+        return (int)cudaStreamSynchronize(g_stream);
     }
     // The result last, through the pinned bounce (it waits for everything above).
     return wg_d2h_pin(res_host, g_gl_res, xn * sizeof(float), 0);
@@ -4774,6 +4846,14 @@ static int wg_gq_bind(int n, int hidden, int qw, int kd, int qd, int half, int h
         g_pf_failed = "attention output (prefill buffer d)";
         return -1;
     }
+    // The attention runner's own buffer (output, m, l), so that stage two, which
+    // runs after this sub-batch's KV is appended, allocates nothing and a
+    // refusal can only come here, before anything was written.
+    const size_t nh_ = (size_t)qd / (size_t)hd;
+    if (PF_GROW(g_pf_b, g_pf_bcap, (rows * qd + rows * nh_ * 2) * sizeof(float))) {
+        g_pf_failed = "attention scratch (prefill buffer b)";
+        return -1;
+    }
     float *c = g_pf_c;
     g_gq_q = g_pf_a;
     g_gq_k = c;
@@ -4824,13 +4904,14 @@ int wg_gqa_proj(const float *x_host, int n, int hidden, const void *wq, const fl
                 int lgq, const void *wk, const float *sk, int lgk, const void *wv,
                 const float *sv, int lgv, const float *qn, const float *kn, int nh, int nkv,
                 int hd, int stride, const float *cs, int half, float eps, float **kdev,
-                float **vdev) {
+                float **vdev, const float *x_dev) {
     if (n <= 0 || (hidden & 31) || hd <= 0 || nh % nkv || lgq < 5 || lgk < 5 || lgv < 5) return -2;
     if (wg_streams() != 0) return -1;
     const int qw = nh * stride, kd = nkv * hd;
     const size_t xn = (size_t)n * hidden;
     if (wg_gq_bind(n, hidden, qw, kd, nh * hd, half, hd) != 0) return -1;
-    if (wg_h2d_pin(g_gq_x, x_host, xn * sizeof(float)) != 0 ||
+    const float *xin = x_dev ? x_dev : g_gq_x;
+    if ((!x_dev && wg_h2d_pin(g_gq_x, x_host, xn * sizeof(float)) != 0) ||
         (half > 0 && cudaMemcpyAsync(g_gq_cs, cs, (size_t)n * 2 * half * sizeof(float),
                                      cudaMemcpyHostToDevice, g_stream) != cudaSuccess) ||
         (qn && cudaMemcpyAsync(g_gq_nw, qn, hd * sizeof(float), cudaMemcpyHostToDevice,
@@ -4840,7 +4921,7 @@ int wg_gqa_proj(const float *x_host, int n, int hidden, const void *wq, const fl
         return -1;
     }
     auto ngr = [](int cols, int lg) { return (cols + (1 << lg) - 1) >> lg; };
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_gq_x, g_gq_xh, g_gq_xs, hidden);
+    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(xin, g_gq_xh, g_gq_xs, hidden);
     const unsigned nt = (unsigned)((n + GM_BN - 1) / GM_BN);
     wg_gemm_tc<true><<<dim3((unsigned)((qw + GM_BM - 1) / GM_BM), nt), 128, 0, g_stream>>>(
         wq, sq, g_gq_xh, g_gq_xs, g_gq_q, NULL, qw, hidden, n, ngr(hidden, lgq), lgq);
@@ -4874,7 +4955,7 @@ int wg_gqa_proj(const float *x_host, int n, int hidden, const void *wq, const fl
 int wg_gqa_attn_out(int n, int qpos0, const void *k, const void *v, const void *ks,
                     const void *vs, int kvtype, int nh, int nkv, int hd, int stride, float scale,
                     int gated, int rotate, const void *wo, const float *so, int lgo, int hidden,
-                    float *res_host, int qsub) {
+                    float *res_host, int qsub, float *r_dev) {
     if (n <= 0 || lgo < 5 || (hidden & 31)) return -2;
     if (wg_streams() != 0) return -1;
     const int qd = nh * hd;
@@ -4904,6 +4985,10 @@ int wg_gqa_attn_out(int n, int qpos0, const void *k, const void *v, const void *
                        128, 0, g_stream>>>(wo, so, g_gq_xh, g_gq_xs, g_gq_res, NULL, hidden, qd,
                                            n, ng, lgo);
     if (cudaGetLastError() != cudaSuccess) return -1;
+    if (r_dev) {
+        if (wg_add_dev(r_dev, g_gq_res, (size_t)n * hidden) != 0) return -1;
+        return (int)cudaStreamSynchronize(g_stream);
+    }
     return wg_d2h_pin(res_host, g_gq_res, (size_t)n * hidden * sizeof(float), 0);
 }
 
@@ -4923,3 +5008,107 @@ const char *wg_pf_failed(void) {
 }
 
 }  // extern "C"
+
+// --- a prefill chunk's residual stream, kept on the card --------------------------
+//
+// `R` is the chunk's residual stream and `N` the normed rows a layer reads.
+// The layers read `N` and add into `R` in place, so between the chunk's upload
+// and its download nothing but the router's logits crosses the bus.
+
+static float *g_rs = NULL, *g_rn = NULL, *g_rsw = NULL, *g_rst = NULL;
+static size_t g_rscap = 0, g_rncap = 0, g_rswcap = 0, g_rstcap = 0;
+static int g_rs_n = 0, g_rs_h = 0;
+
+extern "C" {
+
+int wg_rs_begin(const float *x_host, int n, int hidden) {
+    if (n <= 0 || hidden <= 0) return -2;
+    if (wg_streams() != 0) return -1;
+    const size_t xn = (size_t)n * hidden;
+    if (PF_GROW(g_rs, g_rscap, xn * sizeof(float)) || PF_GROW(g_rn, g_rncap, xn * sizeof(float)) ||
+        PF_GROW(g_rsw, g_rswcap, (size_t)hidden * sizeof(float))) {
+        g_pf_failed = "residual stream";
+        return -1;
+    }
+    if (wg_h2d_pin(g_rs, x_host, xn * sizeof(float)) != 0) return -1;
+    g_rs_n = n;
+    g_rs_h = hidden;
+    return 0;
+}
+
+// N = rmsnorm(R) * w, row by row.
+int wg_rs_norm(const float *w_host, float eps) {
+    if (g_rs_n <= 0) return -2;
+    if (cudaMemcpyAsync(g_rsw, w_host, (size_t)g_rs_h * sizeof(float), cudaMemcpyHostToDevice,
+                        g_stream) != cudaSuccess) {
+        return -1;
+    }
+    wg_d_rmsnorm_kernel<<<(unsigned)g_rs_n, 256, 0, g_stream>>>(g_rs, g_rn, g_rsw, g_rs_h, g_rs_h,
+                                                                eps);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// Replace R with host rows (the caller added a host-computed result into a
+// downloaded copy). Allocates nothing on the card, so a fallback that runs
+// because the card refused memory cannot itself be refused.
+int wg_rs_upload(const float *x_host) {
+    if (g_rs_n <= 0) return -2;
+    const size_t xn = (size_t)g_rs_n * g_rs_h;
+    if (wg_h2d_pin(g_rs, x_host, xn * sizeof(float)) != 0) return -1;
+    return (int)cudaStreamSynchronize(g_stream);
+}
+
+// The normed rows, for a layer that has to run on the host.
+int wg_rs_normed_host(float *out_host) {
+    if (g_rs_n <= 0) return -2;
+    return wg_d2h_pin(out_host, g_rn, (size_t)g_rs_n * g_rs_h * sizeof(float), 0);
+}
+
+// The residual stream, home.
+int wg_rs_download(float *out_host) {
+    if (g_rs_n <= 0) return -2;
+    return wg_d2h_pin(out_host, g_rs, (size_t)g_rs_n * g_rs_h * sizeof(float), 0);
+}
+
+void wg_rs_ptrs(float **r, float **nrm) {
+    *r = g_rs;
+    *nrm = g_rn;
+}
+
+void wg_rs_end(void) {
+    g_rs_n = 0;
+}
+
+// `out[t*rows + r] = w[r] . x[t]` with `x` already on the card, f32 weights
+// uploaded for the call: the router reading the residual stream's rows.
+int wg_sgemm_xdev(const float *w_host, int rows, int cols, const float *x_dev, int n,
+                  float *out_host) {
+    if (rows <= 0 || cols <= 0 || n <= 0 || !x_dev) return -2;
+    if (wg_streams() != 0) return -1;
+    const size_t wn = (size_t)rows * cols, on = (size_t)n * rows;
+    if (PF_GROW(g_pf_d, g_pf_dcap, wn * sizeof(float)) ||
+        PF_GROW(g_pf_b, g_pf_bcap, on * sizeof(float))) {
+        g_pf_failed = "router (prefill buffers b/d)";
+        return -1;
+    }
+    if (cudaMemcpyAsync(g_pf_d, w_host, wn * sizeof(float), cudaMemcpyHostToDevice, g_stream) !=
+        cudaSuccess) {
+        return -1;
+    }
+    dim3 grid((unsigned)((rows + SG_BM - 1) / SG_BM), (unsigned)((n + SG_BN - 1) / SG_BN));
+    wg_sgemm_kernel<<<grid, 256, 0, g_stream>>>(g_pf_d, x_dev, g_pf_b, rows, cols, n);
+    return wg_d2h_pin(out_host, g_pf_b, on * sizeof(float), 0);
+}
+
+}  // extern "C"
+
+static void wg_rs_release(void) {
+    float **f[] = {&g_rs, &g_rn, &g_rsw, &g_rst, &g_gl_w};
+    size_t *c[] = {&g_rscap, &g_rncap, &g_rswcap, &g_rstcap, &g_gl_wcap};
+    for (int i = 0; i < 5; ++i) {
+        if (*f[i]) cudaFree(*f[i]);
+        *f[i] = NULL;
+        *c[i] = 0;
+    }
+    g_rs_n = 0;
+}

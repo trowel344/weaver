@@ -343,27 +343,36 @@ fn prefill_lookahead_min() -> usize {
 /// staged: every token is a row, the weight is its shared gate (or 1). False,
 /// with nothing added, unless all three matrices are 4-bit on the card in
 /// their natural column order with one group size.
-fn shared_on_device(p: &MoEParams, sh: &DenseMlp, x: &[f32], n: usize, hidden: usize) -> bool {
-    let inter = sh.inter(hidden);
-    if inter == 0 || hidden % 32 != 0 || inter % 32 != 0 {
-        return false;
-    }
-    let (Some((gq, gs, gg)), Some((uq, us, ug)), Some((dq, ds, dg))) = (
-        crate::gpu::q4_device_of(&sh.gate, inter, hidden),
-        crate::gpu::q4_device_of(&sh.up, inter, hidden),
-        crate::gpu::q4_device_of(&sh.down, hidden, inter),
-    ) else {
-        return false;
-    };
-    if gg != ug || gg != dg {
-        return false;
-    }
+/// The shared expert over the staged rows. Returns how many rows (from 0) ran on
+/// the card: `n` for all of them, 0 when it declined outright; the caller
+/// computes the rest on the host. Never leaves a row half-done.
+fn shared_on_device(p: &MoEParams, sh: &DenseMlp, x: &[f32], n: usize, hidden: usize) -> usize {
     let wts: Vec<f32> = (0..n)
         .map(|r| {
             let xr = &x[r * hidden..(r + 1) * hidden];
             p.shared_gate.as_ref().map_or(1.0, |sg| math::sigmoid(math::dot(sg, xr)))
         })
         .collect();
+    shared_on_device_w(sh, &wts, n, hidden)
+}
+
+/// [`shared_on_device`] with each row's shared-gate weight already computed
+/// (the device-resident path gets the gate's logit from the router GEMM).
+fn shared_on_device_w(sh: &DenseMlp, wts: &[f32], n: usize, hidden: usize) -> usize {
+    let inter = sh.inter(hidden);
+    if inter == 0 || hidden % 32 != 0 || inter % 32 != 0 {
+        return 0;
+    }
+    let (Some((gq, gs, gg)), Some((uq, us, ug)), Some((dq, ds, dg))) = (
+        crate::gpu::q4_device_of(&sh.gate, inter, hidden),
+        crate::gpu::q4_device_of(&sh.up, inter, hidden),
+        crate::gpu::q4_device_of(&sh.down, hidden, inter),
+    ) else {
+        return 0;
+    };
+    if gg != ug || gg != dg || wts.len() < n {
+        return 0;
+    }
     let cap = group_rows();
     let mut r0 = 0;
     while r0 < n {
@@ -375,14 +384,15 @@ fn shared_on_device(p: &MoEParams, sh: &DenseMlp, x: &[f32], n: usize, hidden: u
         let ok = crate::gpu::experts_mlp_q4_acc(
             &[[gq, gs, uq, us, dq, ds]], &[m], &rowidx, &wts[r0..r0 + m], hidden, inter, gg,
         );
+        // A refusal part-way is not an error: the rows before it are in the
+        // accumulator, the caller computes the rest on the host.
         if !ok {
-            assert!(r0 == 0, "shared expert refused part-way: {}", crate::gpu::last_error());
-            return false;
+            return r0;
         }
         r0 += m;
     }
     SHARED_DEV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    true
+    n
 }
 
 static SHARED_DEV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -403,6 +413,10 @@ fn group_rows() -> usize {
 
 /// One expert's routed rows, on whatever path its weights allow.
 fn run_one(w: ExpertWeights<'_>, x: &[f32], bucket: &[(usize, f32)], hidden: usize, inter: usize, out: &mut [f32]) {
+    assert!(
+        !x.is_empty(),
+        "an expert of a device-resident prefill could not run on the card (no host rows to fall back on)"
+    );
     let per = inter * hidden;
     let xs = gather_rows(x, bucket, hidden);
     let ys = match w {
@@ -429,7 +443,7 @@ fn run_group(
     experts: &mut dyn ExpertSource,
     out: &mut [f32],
     staged: bool,
-) {
+) -> bool {
     let mut dev: Vec<(u32, [u64; 6], usize)> = Vec::new();
     for &e in group {
         let w = experts.expert(layer, e as usize);
@@ -480,6 +494,11 @@ fn run_group(
                 continue;
             }
         }
+        // No host rows (the device-resident prefill): report the refusal; the
+        // caller drops the accumulation and reruns the layer's MoE.
+        if x.is_empty() {
+            return false;
+        }
         let tg = std::time::Instant::now();
         let mut xs = Vec::with_capacity(rows * hidden);
         for (e, _, _) in part {
@@ -507,6 +526,7 @@ fn run_group(
         }
         i = j;
     }
+    true
 }
 
 /// The rows a bucket routes to one expert, packed contiguously.
@@ -595,24 +615,162 @@ fn route_rows(p: &MoEParams, x: &[f32], n: usize, hidden: usize) -> Vec<(Vec<u32
         // too; only the rows are spread over the cores. Rows are independent,
         // so the result is the serial loop's, in order. At 131k tokens x 40
         // layers this loop was ~18 s on one core.
-        let threads = math::threads().max(1).min(n.div_ceil(256).max(1));
-        let per = n.div_ceil(threads);
-        let mut out: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(n);
-        std::thread::scope(|s| {
-            let parts: Vec<_> = logits
-                .chunks(per * e)
-                .map(|block| s.spawn(move || block.chunks_exact(e).map(|row| route_from_logits(p, row.to_vec())).collect::<Vec<_>>()))
-                .collect();
-            for h in parts {
-                out.extend(h.join().expect("router selection thread"));
-            }
-        });
+        let out = select_rows(p, &logits, n, e);
         use std::sync::atomic::Ordering::Relaxed;
         ROUTE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         ROUTE_N.fetch_add(n as u64, Relaxed);
         return out;
     }
     (0..n).map(|r| route_row(p, &x[r * hidden..(r + 1) * hidden])).collect()
+}
+
+/// [`route_from_logits`] for every row of a `[n][stride]` logits matrix (the
+/// first `n_experts` of each row), spread over the cores. Rows are independent,
+/// so the result is the serial loop's, in order.
+fn select_rows(p: &MoEParams, logits: &[f32], n: usize, stride: usize) -> Vec<(Vec<u32>, Vec<f32>)> {
+    let e = p.n_experts;
+    let threads = math::threads().max(1).min(n.div_ceil(256).max(1));
+    let per = n.div_ceil(threads);
+    let mut out: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(n);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = logits[..n * stride]
+            .chunks(per * stride)
+            .map(|block| {
+                s.spawn(move || {
+                    block.chunks_exact(stride).map(|row| route_from_logits(p, row[..e].to_vec())).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in parts {
+            out.extend(h.join().expect("router selection thread"));
+        }
+    });
+    out
+}
+
+/// The MoE block of a prefill chunk whose residual stream is on the card: the
+/// normed rows at `x_dev`, the block's output added into the stream at `r_dev`.
+/// The router reads the device rows (one GEMM, the shared expert's gate as one
+/// more row), the experts gather them there, and only the logits come home.
+///
+/// `false`, with the stream untouched, if the router or the staging declines
+/// before anything was added; the caller then runs [`moe_block`] on the host.
+/// A refusal after experts have been added into the stream is fatal.
+pub fn moe_block_rs(
+    p: &MoEParams,
+    n: usize,
+    hidden: usize,
+    layer: usize,
+    experts: &mut dyn ExpertSource,
+    x_dev: u64,
+    r_dev: u64,
+) -> bool {
+    if n < crate::gpu::prefill_min_rows() || !experts.device_tier() {
+        return false;
+    }
+    let e = p.n_experts;
+    let tp = std::time::Instant::now();
+    // The router, and the shared expert's gate as one more row.
+    let rows = e + p.shared_gate.is_some() as usize;
+    let w: std::borrow::Cow<[f32]> = match &p.shared_gate {
+        Some(sg) => {
+            let mut v = Vec::with_capacity(rows * hidden);
+            v.extend_from_slice(&p.gate[..e * hidden]);
+            v.extend_from_slice(&sg[..hidden]);
+            std::borrow::Cow::Owned(v)
+        }
+        None => std::borrow::Cow::Borrowed(&p.gate[..e * hidden]),
+    };
+    let mut logits = vec![0.0f32; n * rows];
+    if !crate::gpu::sgemm_xdev(&w, rows, hidden, x_dev, n, &mut logits) {
+        return false;
+    }
+    let routes = select_rows(p, &logits, n, rows);
+    let shared_w: Option<Vec<f32>> = p.shared_gate.as_ref().map(|_| (0..n).map(|r| math::sigmoid(logits[r * rows + e])).collect());
+    crate::pftrace::add(6, tp);
+
+    let tb = std::time::Instant::now();
+    let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); e];
+    for (r, (sel, w)) in routes.iter().enumerate() {
+        for (i, &ex) in sel.iter().enumerate() {
+            buckets[ex as usize].push((r, w[i]));
+        }
+    }
+    let wanted: Vec<u32> = (0..e).filter(|x| !buckets[*x].is_empty()).map(|x| x as u32).collect();
+    crate::pftrace::add(13, tb);
+    let tpg = std::time::Instant::now();
+    experts.begin_layer(layer, &wanted);
+    let tail = REWARM_TAIL.min(n);
+    let mut counts = vec![0u32; e];
+    for (sel, _) in &routes[n - tail..] {
+        for &ex in sel {
+            counts[ex as usize] += 1;
+        }
+    }
+    let recent: Vec<(u32, u32)> = counts.iter().enumerate().filter(|(_, c)| **c > 0).map(|(x, c)| (x as u32, *c)).collect();
+    experts.note_recent(layer, &recent);
+    if n >= prefill_lookahead_min() {
+        let all: Vec<u32> = (0..e as u32).collect();
+        experts.prefetch_layer(layer + 1, &all);
+    }
+    crate::pftrace::add(14, tpg);
+
+    let tst = std::time::Instant::now();
+    if !crate::gpu::moe_begin_dev(x_dev, n, hidden) {
+        return false;
+    }
+    crate::pftrace::add(15, tst);
+    // From here on experts land in the device accumulator: there is no host
+    // copy of the rows to fall back on (`run_group` with empty `x` asserts).
+    let mut remaining = wanted.clone();
+    loop {
+        let tw = std::time::Instant::now();
+        let Some(first) = experts.next_ready(layer, &mut remaining) else {
+            break;
+        };
+        let mut group = vec![first];
+        group.extend(experts.ready_now(layer, &mut remaining));
+        crate::pftrace::add(7, tw);
+        let te = std::time::Instant::now();
+        let ran = run_group(&group, layer, &[], &buckets, hidden, p.inter, experts, &mut [], true);
+        crate::pftrace::add(8, te);
+        if !ran {
+            // A launch was refused (VRAM pressure): nothing of this layer's MoE
+            // reached the residual stream, so drop the accumulation and let the
+            // caller run the layer's MoE on the host. Never a kill.
+            crate::gpu::moe_abandon();
+            return false;
+        }
+    }
+    let ts = std::time::Instant::now();
+    let mut shared_host: Option<Vec<f32>> = None;
+    if let Some(sh) = &p.shared {
+        let wts = shared_w.unwrap_or_else(|| vec![1.0; n]);
+        let from = shared_on_device_w(sh, &wts, n, hidden);
+        if from < n {
+            // The rows the card declined, on the host from the normed rows.
+            let mut xh = vec![0.0f32; n * hidden];
+            assert!(crate::gpu::rs_normed_host(&mut xh), "normed rows copy failed: {}", crate::gpu::last_error());
+            let inter = sh.down.len() / hidden;
+            let ys = expert_mlp_rows(&xh[from * hidden..], n - from, &sh.gate, &sh.up, &sh.down, hidden, inter);
+            let mut full = vec![0.0f32; n * hidden];
+            for r in from..n {
+                let (dst, src) = (&mut full[r * hidden..(r + 1) * hidden], &ys[(r - from) * hidden..(r - from + 1) * hidden]);
+                for (d, v) in dst.iter_mut().zip(src) {
+                    *d = v * wts[r];
+                }
+            }
+            shared_host = Some(full);
+        }
+    }
+    crate::pftrace::add(9, ts);
+    let tst = std::time::Instant::now();
+    assert!(crate::gpu::moe_end_dev(r_dev), "MoE accumulator add failed: {}", crate::gpu::last_error());
+    if let Some(ys) = shared_host {
+        assert!(crate::gpu::rs_add_host(&ys), "residual add failed: {}", crate::gpu::last_error());
+    }
+    crate::pftrace::add(15, tst);
+    true
 }
 
 /// The routing decision from the router's raw logits (`gate . x`, no bias), as
@@ -826,14 +984,20 @@ pub fn moe_block(
         group.extend(experts.ready_now(layer, &mut remaining));
         crate::pftrace::add(7, tw);
         let te = std::time::Instant::now();
-        run_group(&group, layer, x, &buckets, hidden, p.inter, experts, &mut out, staged);
+        // With host rows a refused launch falls back inside, so this is always true.
+        let ran = run_group(&group, layer, x, &buckets, hidden, p.inter, experts, &mut out, staged);
+        debug_assert!(ran);
         crate::pftrace::add(8, te);
     }
     // The shared expert over the same staged rows: one more "expert" whose
     // rows are every token and whose weight is the shared gate, added into the
-    // same accumulator. Its rows never cross the bus again.
+    // same accumulator. Its rows never cross the bus again. Whatever rows the
+    // card declined are computed on the host below.
     let ts = std::time::Instant::now();
-    let shared_done = staged && p.shared.as_ref().is_some_and(|sh| shared_on_device(p, sh, x, n, hidden));
+    let shared_from = match (&p.shared, staged) {
+        (Some(sh), true) => shared_on_device(p, sh, x, n, hidden),
+        _ => 0,
+    };
     crate::pftrace::add(9, ts);
     if staged {
         let tst = std::time::Instant::now();
@@ -873,13 +1037,14 @@ pub fn moe_block(
     }
     let ts = std::time::Instant::now();
 
-    // Shared expert: always on, not routed.
-    if let Some(s) = p.shared.as_ref().filter(|_| !shared_done) {
+    // Shared expert: always on, not routed. The rows the card did not run.
+    if let Some(s) = p.shared.as_ref().filter(|_| shared_from < n) {
         let inter = s.down.len() / hidden;
-        let ys = expert_mlp_rows(&x[..n * hidden], n, &s.gate, &s.up, &s.down, hidden, inter);
-        for r in 0..n {
+        let m = n - shared_from;
+        let ys = expert_mlp_rows(&x[shared_from * hidden..n * hidden], m, &s.gate, &s.up, &s.down, hidden, inter);
+        for r in shared_from..n {
             let xr = &x[r * hidden..(r + 1) * hidden];
-            let y = &ys[r * hidden..(r + 1) * hidden];
+            let y = &ys[(r - shared_from) * hidden..(r - shared_from + 1) * hidden];
             let c = p.shared_gate.as_ref().map(|g| math::sigmoid(math::dot(g, xr)));
             let o = &mut out[r * hidden..(r + 1) * hidden];
             for (ov, yv) in o.iter_mut().zip(y) {

@@ -72,6 +72,68 @@ fn checkpoint(cache: &LayerCache) {
     });
 }
 
+/// Whether per-row checkpoints are being recorded (the device paths, which see
+/// a batch as a whole, step aside then).
+fn checkpointing() -> bool {
+    CHECKPOINTS.with(|c| c.borrow().is_some())
+}
+
+/// A weight as host f32 rows, for a projection small enough to upload per call.
+fn f32_rows(w: &W) -> Option<Vec<f32>> {
+    match w {
+        W::F32(v) => Some(v.clone()),
+        W::Bf16(v) => Some(v.iter().map(|&h| math::bf16_to_f32(h)).collect()),
+        W::Q4(_) => None,
+    }
+}
+
+impl Gdn {
+    /// The device-resident form: the rows are the residual stream's normed rows
+    /// at `x_dev`, and the layer's output is added into the stream at `r_dev`,
+    /// all on the card (the gate projections too). `false`, with nothing
+    /// touched, when it does not apply or the card declines; the caller then
+    /// runs [`Gdn::forward`] on the host.
+    pub(super) fn forward_rs(&self, cfg: &ArchConfig, cache: &mut LayerCache, n: usize, x_dev: u64, r_dev: u64) -> bool {
+        if n < crate::gpu::prefill_min_rows() || crate::calib::capture(|_| true).is_some() || checkpointing() {
+            return false;
+        }
+        let hidden = cfg.hidden;
+        let (nkh, dk, nvh, dv) = (cfg.lin_k_heads, cfg.lin_k_dim, cfg.lin_v_heads, cfg.lin_v_dim);
+        let (kd, vd) = (nkh * dk, nvh * dv);
+        let conv_dim = 2 * kd + vd;
+        let taps = cfg.lin_conv.max(1);
+        let hist = taps - 1;
+        let (Some(q), Some(zw), Some(o)) = (
+            crate::gpu::q4_device_of(&self.in_qkv, conv_dim, hidden),
+            crate::gpu::q4_device_of(&self.in_z, vd, hidden),
+            crate::gpu::q4_device_of(&self.out_proj, hidden, vd),
+        ) else {
+            return false;
+        };
+        let (Some(wb), Some(wa)) = (f32_rows(&self.in_b), f32_rows(&self.in_a)) else {
+            return false;
+        };
+        if cache.conv.len() != hist * conv_dim {
+            cache.conv = vec![0.0f32; hist * conv_dim];
+        }
+        if cache.state.len() != nvh * dk * dv {
+            cache.state = vec![0.0f32; nvh * dk * dv];
+        }
+        let io = crate::gpu::RsIo { x: x_dev, r: r_dev, gates: Some((wb, wa)) };
+        let tp = std::time::Instant::now();
+        let mut hist_buf = cache.conv.clone();
+        let ok = crate::gpu::gdn_layer_prefill(
+            &[], n, hidden, q, zw, o, &mut hist_buf, &self.conv, &[], &[], &self.a_log, &self.dt_bias,
+            &self.norm, &mut cache.state, conv_dim, taps, nkh, nvh, dk, dv, cfg.rms_eps, &mut [], Some(&io),
+        );
+        if ok {
+            cache.conv = hist_buf;
+            crate::pftrace::add(1, tp);
+        }
+        ok
+    }
+}
+
 /// Start (`true`) or stop (`false`) recording per-row GDN checkpoints on this
 /// thread. Starting clears whatever was recorded before.
 pub fn checkpoints(on: bool) {
@@ -136,7 +198,7 @@ impl Gdn {
         // A long batch, outside calibration (which needs the intermediates on
         // the host), with the three big projections at 4 bits on the card: the
         // whole layer runs there and only the result comes home.
-        if n >= crate::gpu::prefill_min_rows() && crate::calib::capture(|_| true).is_none() {
+        if n >= crate::gpu::prefill_min_rows() && crate::calib::capture(|_| true).is_none() && !checkpointing() {
             let dev = (
                 crate::gpu::q4_device_of(&self.in_qkv, conv_dim, hidden),
                 crate::gpu::q4_device_of(&self.in_z, vd, hidden),
@@ -150,7 +212,7 @@ impl Gdn {
                 if crate::gpu::gdn_layer_prefill(
                     x, n, hidden, q, zw, o, &mut hist_buf, &self.conv, &b_all, &a_all, &self.a_log,
                     &self.dt_bias, &self.norm, &mut cache.state, conv_dim, taps, nkh, nvh, dk, dv,
-                    cfg.rms_eps, &mut res,
+                    cfg.rms_eps, &mut res, None,
                 ) {
                     cache.conv = hist_buf;
                     crate::pftrace::add(1, tp);

@@ -433,7 +433,11 @@ fn main() {
     let window: usize = std::env::var("WEAVER_A2_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut w_stats = experts.stats();
     let mut w_t = Instant::now();
+    // Every decode step's wall time, for the inter-token latency distribution
+    // (V2-5: p99 <= 2 x median), not just the mean the tok/s line gives.
+    let mut step_ms: Vec<f64> = Vec::with_capacity(decode);
     for i in 0..decode {
+        let ts = Instant::now();
         let tok = if greedy { next } else { stream[prompt + i] };
         fed.push(tok);
         let m = prev.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -442,6 +446,7 @@ fn main() {
         nll += step_nll;
         step_nlls.push(step_nll);
         let l = model.forward(&[tok], &mut experts);
+        step_ms.push(ts.elapsed().as_secs_f64() * 1e3);
         next = argmax(&l);
         tops.push(next);
         prev = l;
@@ -463,6 +468,19 @@ fn main() {
         }
     }
     let dt = t.elapsed().as_secs_f64();
+    if !step_ms.is_empty() {
+        let mut s = step_ms.clone();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Nearest-rank percentiles over the decode steps.
+        let pct = |p: f64| s[(((p / 100.0) * s.len() as f64).ceil() as usize).clamp(1, s.len()) - 1];
+        let (p50, p90, p99) = (pct(50.0), pct(90.0), pct(99.0));
+        println!(
+            "A2LATENCY steps={} p50_ms={p50:.2} p90_ms={p90:.2} p99_ms={p99:.2} max_ms={:.2} p99_over_p50={:.2}",
+            s.len(),
+            s[s.len() - 1],
+            p99 / p50.max(1e-9)
+        );
+    }
     {
         let n = decode.max(1) as f64;
         println!("A2NLL mean_nll={:.6} ppl={:.4} tokens={decode}", nll / n, (nll / n).exp());

@@ -162,6 +162,24 @@ impl Gqa {
     /// The device-resident form of [`Gqa::forward`] for a prefill batch, or
     /// `None` (nothing touched) when it does not apply or the card declines.
     fn forward_device(&self, cfg: &ArchConfig, cache: &mut LayerCache, x: &[f32], n: usize) -> Option<Vec<f32>> {
+        self.forward_device_io(cfg, cache, x, n, None)
+    }
+
+    /// The device-resident form over the residual stream: rows from `x_dev`,
+    /// the output added into `r_dev`. `false`, nothing touched, if it declines.
+    pub(super) fn forward_rs(&self, cfg: &ArchConfig, cache: &mut LayerCache, n: usize, x_dev: u64, r_dev: u64) -> bool {
+        let io = crate::gpu::RsIo { x: x_dev, r: r_dev, gates: None };
+        self.forward_device_io(cfg, cache, &[], n, Some(&io)).is_some()
+    }
+
+    fn forward_device_io(
+        &self,
+        cfg: &ArchConfig,
+        cache: &mut LayerCache,
+        x: &[f32],
+        n: usize,
+        io: Option<&crate::gpu::RsIo>,
+    ) -> Option<Vec<f32>> {
         if n < crate::gpu::prefill_min_rows() || crate::calib::capture(|_| true).is_some() {
             return None;
         }
@@ -203,7 +221,8 @@ impl Gqa {
             }
         }
         let inv_scale = cfg.rope_attn_factor() / (hd as f32).sqrt();
-        let mut res = vec![0.0f32; n * hidden];
+        // With device I/O the result goes into the residual stream instead.
+        let mut res = if io.is_some() { Vec::new() } else { vec![0.0f32; n * hidden] };
         let mut stable = cache.stable;
         let tp = std::time::Instant::now();
         let ok = crate::gpu::gqa_layer_prefill(
@@ -229,6 +248,7 @@ impl Gqa {
             inv_scale,
             cfg.attn_output_gate,
             &mut res,
+            io,
         );
         if !ok {
             return None;
