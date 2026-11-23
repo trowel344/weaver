@@ -1358,14 +1358,13 @@ impl Setup {
                     self.opts.top_p = (self.opts.top_p * 100.0).round() / 100.0;
                 }
                 2 => {
-                    let step = 32i64 * direction as i64;
-                    self.opts.max_new =
-                        (self.opts.max_new as i64 + step).clamp(1, 32768) as usize;
+                    // Doubling steps: 32 tokens a press made 512 -> 8k a hundred
+                    // and fifty presses.
+                    self.opts.max_new = step_doubling(self.opts.max_new, direction, 64, 32768);
                 }
                 3 => {
-                    let step = 512i64 * direction as i64;
-                    self.opts.ctx =
-                        (self.opts.ctx as i64 + step).clamp(512, 131072) as usize;
+                    self.opts.ctx = step_doubling(self.opts.ctx, direction, 1024, 131072);
+                    self.opts.ctx_set = true;
                 }
                 _ => {}
             },
@@ -3616,26 +3615,75 @@ fn wrap_chat(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     // Model output is untrusted display text. Drop terminal control bytes so a
     // sampled escape sequence cannot repaint the screen or inject a command.
+    // Tabs become spaces so indentation survives.
     let clean: String = text
         .chars()
-        .map(|ch| match ch {
-            '\n' => '\n',
-            ch if ch.is_control() => ' ',
-            ch => ch,
+        .flat_map(|ch| match ch {
+            '\n' => vec!['\n'],
+            '\t' => vec![' '; 4],
+            ch if ch.is_control() => vec![' '],
+            ch => vec![ch],
         })
         .collect();
-    for paragraph in clean.split('\n') {
-        let mut pieces = wrap_words(paragraph, max);
+    let mut in_fence = false;
+    for line in clean.split('\n') {
+        let fence = line.trim_start().starts_with("```");
+        // Code, fences and table rows are laid out by the model: keep every
+        // space and cut long lines at the width instead of re-flowing words,
+        // which collapsed indentation and misaligned columns.
+        let verbatim = in_fence || fence || line.trim_start().starts_with('|');
+        if fence {
+            in_fence = !in_fence;
+        }
+        if verbatim {
+            out.extend(hard_break(line.trim_end(), max));
+            continue;
+        }
+        // Prose: keep the line's indent (nested lists) on every wrapped row.
+        let indent = line.len() - line.trim_start().len();
+        let indent = indent.min(max / 2);
+        let pieces = wrap_words(line, max - indent);
         if pieces.is_empty() {
             out.push(String::new());
         } else {
-            out.append(&mut pieces);
+            let pad = " ".repeat(indent);
+            out.extend(pieces.into_iter().map(|p| format!("{pad}{p}")));
         }
     }
     if out.is_empty() {
         out.push(String::new());
     }
     out
+}
+
+/// Cut `line` into rows of at most `max` cells, keeping every character.
+fn hard_break(line: &str, max: usize) -> Vec<String> {
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut row = String::new();
+    for ch in line.chars() {
+        let mut buf = [0u8; 4];
+        if !row.is_empty() && width(&row) + width(ch.encode_utf8(&mut buf)) > max {
+            out.push(std::mem::take(&mut row));
+        }
+        row.push(ch);
+    }
+    out.push(row);
+    out
+}
+
+/// The next value in a doubling series between `lo` and `hi`.
+fn step_doubling(value: usize, direction: i32, lo: usize, hi: usize) -> usize {
+    let v = if direction > 0 {
+        value.saturating_mul(2)
+    } else if direction < 0 {
+        value / 2
+    } else {
+        value
+    };
+    v.clamp(lo, hi)
 }
 
 fn wrap_words(text: &str, max: usize) -> Vec<String> {
@@ -3828,6 +3876,30 @@ mod tests {
     fn checkpoint(dir: &Path) {
         fs::create_dir_all(dir).expect("checkpoint dir");
         fs::write(dir.join("config.json"), "{}").expect("config.json");
+    }
+
+    #[test]
+    fn chat_wrap_keeps_code_tables_and_list_indent() {
+        let text = "Here:\n```python\ndef f(x):\n    return  x  * 2\n```\n| a  | bb |\n|----|----|\n  - a nested item that is long enough to wrap onto a second row";
+        let rows = wrap_chat(text, 24);
+        assert!(rows.contains(&"    return  x  * 2".to_string()), "{rows:?}");
+        assert!(rows.contains(&"| a  | bb |".to_string()), "{rows:?}");
+        let item: Vec<&String> = rows.iter().filter(|r| r.contains("nested") || r.contains("second")).collect();
+        assert!(item.iter().all(|r| r.starts_with("  ")), "{rows:?}");
+        assert!(rows.iter().all(|r| width(r) <= 24), "{rows:?}");
+        // A long code line is cut, not dropped.
+        let long = wrap_chat("```\nabcdefghijklmnopqrstuvwxyz\n```", 10);
+        assert_eq!(long.concat().replace("```", ""), "abcdefghijklmnopqrstuvwxyz");
+        // Control bytes are still neutralised.
+        assert!(!wrap_chat("a\x1b[2Jb", 20).concat().contains('\x1b'));
+    }
+
+    #[test]
+    fn settings_steps_double() {
+        assert_eq!(step_doubling(4096, 1, 1024, 131072), 8192);
+        assert_eq!(step_doubling(4096, -1, 1024, 131072), 2048);
+        assert_eq!(step_doubling(131072, 1, 1024, 131072), 131072);
+        assert_eq!(step_doubling(512, 1, 64, 32768), 1024);
     }
 
     #[test]

@@ -39,8 +39,10 @@ use crate::tokenizer::Tokenizer;
 use weaver_pager::q4;
 use weaver_pager::store::Container;
 
-const DEFAULT_CTX: usize = 4096;
-const DEFAULT_MAX_NEW: usize = 512;
+const DEFAULT_CTX: usize = 16384;
+const DEFAULT_MAX_NEW: usize = 2048;
+/// The least room a reply may have before a turn is refused as "context full".
+const MIN_REPLY_ROOM: usize = 64;
 
 // Written with escapes so this file never contains a bare delimiter that a
 // chat template parser or a wrapping editor could mistake for markup.
@@ -102,7 +104,7 @@ CHAT
   --top-p F          nucleus sampling (default 0.9)
   --max N            max new tokens per turn (default 512)
   --seed N           sampling seed
-  --ctx N            context budget (default 4096, or WEAVER_CTX)
+  --ctx N            context budget (default 16384, or WEAVER_CTX)
   --no-think         close an empty reasoning block
   -h, --help         this text
 
@@ -352,6 +354,9 @@ struct TurnReport {
     prompt_tokens: usize,
     stats: PagingStats,
     total_s: f64,
+    /// `Some(limit)` when the reply was cut off at the output limit rather
+    /// than ended by the model; the reasoning block counts against it.
+    limit: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,12 +483,21 @@ impl TurnReport {
             ));
         }
         line.push_str(&format!(" · {:.2}s", self.total_s));
+        if let Some(limit) = self.limit {
+            line.push_str(&format!(
+                " · stopped at the output limit ({limit} tokens, reasoning included): raise it with --max or in Settings"
+            ));
+        }
         line
     }
 }
 
 impl Session {
     fn load(opts: &Opts) -> Result<Session, String> {
+        // The model plans its KV cache from WEAVER_CTX while it loads. The
+        // setup screen can change the context after `run` set the variable, so
+        // it is set here, from the value this load will actually use.
+        std::env::set_var("WEAVER_CTX", opts.ctx.to_string());
         macro_rules! note {
             ($($arg:tt)*) => {
                 if !opts.quiet {
@@ -517,6 +531,12 @@ impl Session {
                 default_on("WEAVER_HOST_BF16");
                 if use_gpu {
                     default_on("WEAVER_DENSE_Q4");
+                    // 8-bit KV (rotated keys; +0.013% PPL, GOALS V2-6) keeps a
+                    // long context's VRAM mirror from eating the expert cache:
+                    // the 30B's 48 attention layers need 3 GiB at f32 for 16k.
+                    if std::env::var_os("WEAVER_KV_WIDTH").is_none() {
+                        std::env::set_var("WEAVER_KV_WIDTH", "i8");
+                    }
                 }
                 note!("loading {}…", dense.display());
                 let loaded = Model::load_dense(dense)
@@ -849,13 +869,19 @@ impl Session {
             ids.extend(self.tk.encode(&format!("{THINK_OPEN}\n\n{THINK_CLOSE}\n\n")));
         }
 
-        if ids.len() + self.max_new > self.max_ctx {
+        // The output limit is a cap, not a reservation: a reply may use what is
+        // left of the context. Refusing whenever prompt + limit exceeded the
+        // context turned a long conversation into an error long before it
+        // was actually full.
+        let room = self.max_ctx.saturating_sub(ids.len());
+        if room < MIN_REPLY_ROOM {
             return Err(format!(
-                "conversation is {} tokens and the budget is {}; use /clear or raise --ctx",
+                "conversation is {} tokens and the context is {}; use /clear or raise --ctx",
                 ids.len(),
                 self.max_ctx
             ));
         }
+        let max_new = self.max_new.min(room);
         if ids.len() > 4096 * 32 {
             return Err("prompt is implausibly large".into());
         }
@@ -869,18 +895,18 @@ impl Session {
         let t_first = Instant::now();
 
         let cfg = GenConfig {
-            max_new: self.max_new,
+            max_new,
             temperature: self.temperature,
             top_p: self.top_p,
             seed: self.seed,
         };
         let mut rng = Rng::new(self.seed);
-        let mut gen_ids: Vec<u32> = Vec::with_capacity(self.max_new);
+        let mut gen_ids: Vec<u32> = Vec::with_capacity(max_new);
         let mut bytes: Vec<u8> = Vec::new();
         let mut shown = 0usize;
         let mut splitter = ThinkSplitter::new(self.thinking);
 
-        for step in 0..self.max_new {
+        for step in 0..max_new {
             let tok = sample(&logits, &cfg, &mut rng);
             gen_ids.push(tok);
             if self.tk.eos.contains(&tok) {
@@ -912,7 +938,7 @@ impl Session {
                 }
             }
 
-            if step + 1 == self.max_new {
+            if step + 1 == max_new {
                 break;
             }
             logits = self.model.as_mut().expect("general model").forward(&[tok], self.experts.as_mut());
@@ -987,6 +1013,9 @@ impl Session {
             prompt_tokens,
             stats,
             total_s,
+            limit: (gen_ids.len() == max_new
+                && !gen_ids.last().is_some_and(|t| self.tk.eos.contains(t)))
+                .then_some(max_new),
         }))
     }
 }
@@ -1011,13 +1040,19 @@ impl Session {
             ids.extend(self.tk.encode(&format!("<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>")));
         }
         ids.extend(self.tk.encode(&format!("<|message_user|><|content_text|>{input}<|end_message|>")));
-        if ids.len() + self.max_new > self.max_ctx {
+        // The output limit is a cap, not a reservation: a reply may use what is
+        // left of the context. Refusing whenever prompt + limit exceeded the
+        // context turned a long conversation into an error long before it
+        // was actually full.
+        let room = self.max_ctx.saturating_sub(ids.len());
+        if room < MIN_REPLY_ROOM {
             return Err(format!(
-                "conversation is {} tokens and the budget is {}; use /clear or raise --ctx",
+                "conversation is {} tokens and the context is {}; use /clear or raise --ctx",
                 ids.len(),
                 self.max_ctx
             ));
         }
+        let max_new = self.max_new.min(room);
         let ink = self.ink.as_mut().expect("ink session");
         if !ids.starts_with(&ink.fed) {
             ink.state = ink.model.new_state(self.max_ctx);
@@ -1038,7 +1073,7 @@ impl Session {
         }
         let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_first = Instant::now();
-        let cfg = GenConfig { max_new: self.max_new, temperature: self.temperature, top_p: self.top_p, seed: self.seed };
+        let cfg = GenConfig { max_new, temperature: self.temperature, top_p: self.top_p, seed: self.seed };
         let mut rng = Rng::new(self.seed);
         let thinking_id = self.tk.special_id("<|content_thinking|>");
         let text_id = self.tk.special_id("<|content_text|>");
@@ -1047,7 +1082,7 @@ impl Session {
         let mut gen_ids: Vec<u32> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
         let mut shown = 0usize;
-        for step in 0..self.max_new {
+        for step in 0..max_new {
             let tok = sample(&scores, &cfg, &mut rng);
             gen_ids.push(tok);
             if Some(tok) == end_sampling || self.tk.eos.contains(&tok) {
@@ -1063,7 +1098,7 @@ impl Session {
                     on_text(kind, &text);
                 }
             }
-            if step + 1 == self.max_new {
+            if step + 1 == max_new {
                 break;
             }
             scores = ink.model.step(&mut ink.state, tok, true).map_err(|e| e.to_string())?.expect("scores");
@@ -1090,6 +1125,10 @@ impl Session {
             prompt_tokens: ids.len(),
             stats: PagingStats::default(),
             total_s,
+            limit: (gen_ids.len() == max_new
+                && gen_ids.last() != end_sampling.as_ref()
+                && !gen_ids.last().is_some_and(|t| self.tk.eos.contains(t)))
+                .then_some(max_new),
         }))
     }
 }
