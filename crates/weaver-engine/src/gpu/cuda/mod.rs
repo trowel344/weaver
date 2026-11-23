@@ -225,3 +225,23 @@ static INK_ATTN_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 pub fn ink_attn_rc() -> i32 {
     INK_ATTN_RC.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Grouped expert GEMMs on the tensor cores (`true`, the default) or the scalar
+/// kernel.
+pub fn ink_set_tc(on: bool) {
+    if init() {
+        unsafe { ffi::wg_ink_set_tc(on as i32) }
+    }
+}
+
+/// Key-tiled attention everywhere (`true`) or one warp per (row, head).
+pub fn ink_set_attn_tiled(on: bool) {
+    ink_set_attn_policy(on as i32);
+}
+
+/// 2: key-tiled on window layers only (the default); 1: everywhere; 0: never.
+pub fn ink_set_attn_policy(p: i32) {
+    if init() {
+        unsafe { ffi::wg_ink_set_attn_tiled(p) }
+    }
+}

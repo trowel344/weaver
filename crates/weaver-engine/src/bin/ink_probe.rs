@@ -195,7 +195,11 @@ fn main() {
         let rate = hits as f64 / (hits + misses).max(1) as f64;
         println!("vram experts: {slots} slots, hit rate {rate:.3} ({hits} hits, {misses} misses), {:.0} MB uploaded", bytes as f64 / 1e6);
     }
-    if let Some((free, total)) = weaver_engine::gpu::mem_info() {
+    if let Some((issued, used, dropped)) = m.prefetch_stats() {
+        println!("read-ahead: {issued} issued, {used} used by a miss, {dropped} dropped unused");
+    }
+    // Only when the model is on the card: a host run must not touch CUDA.
+    if let Some((free, total)) = m.on_gpu().then(weaver_engine::gpu::mem_info).flatten() {
         println!("vram used {:.0} MiB of {:.0}", (total - free) as f64 / 1048576.0, total as f64 / 1048576.0);
     }
 }

@@ -270,6 +270,10 @@ pub struct Lin {
 impl Lin {
     pub fn mv(&self, x: &[f32], out: &mut [f32]) {
         debug_assert_eq!(x.len(), self.cols);
+        // A 4-bit copy on the card (see `InkModel::shed_dense_to_q4`) first.
+        if crate::gpu::q4_matvec_bf16(&self.w, self.rows, self.cols, x, out) {
+            return;
+        }
         if crate::gpu::gemv_bf16(&self.w, self.rows, self.cols, x, None, out) {
             return;
         }
@@ -416,12 +420,19 @@ impl Conv {
             Conv::Dynamic { proj, .. } => Some(proj.mm(dynamic.expect("dynamic taps need their input"), n)),
             Conv::Static { .. } => None,
         };
-        let gw = gen.as_ref().map(|g| g.len() / n);
-        let mut out = Vec::with_capacity(n * c);
-        for t in 0..n {
-            let g = gen.as_ref().map(|g| &g[t * gw.unwrap()..(t + 1) * gw.unwrap()]);
-            out.extend(self.step(&x[t * c..(t + 1) * c], hist, width, g));
-        }
+        let gw = gen.as_ref().map_or(0, |g| g.len() / n);
+        let h = width - 1;
+        // Row t reads only inputs (its own and the h before it), never an
+        // earlier output, so rows are independent given [history ++ x].
+        let mut ext = Vec::with_capacity((h + n) * c);
+        ext.extend_from_slice(&hist[..h * c]);
+        ext.extend_from_slice(&x[..n * c]);
+        let mut out = vec![0.0f32; n * c];
+        par_rows(&mut out, c, |t, o| {
+            let g = gen.as_ref().map(|g| &g[t * gw..(t + 1) * gw]);
+            o.copy_from_slice(&self.compute(&ext[(h + t) * c..(h + t + 1) * c], &ext[t * c..(t + h) * c], width, g));
+        });
+        hist[..h * c].copy_from_slice(&ext[n * c..(n + h) * c]);
         out
     }
 
@@ -434,6 +445,17 @@ impl Conv {
     /// `hist` holds the previous `W - 1` inputs, oldest first, `C` each; it is
     /// advanced by one row. `dynamic` is the generating input for dynamic taps.
     fn step(&self, x: &[f32], hist: &mut [f32], width: usize, gen: Option<&[f32]>) -> Vec<f32> {
+        let out = self.compute(x, hist, width, gen);
+        let (c, h) = (self.channels(), width - 1);
+        if h > 0 {
+            hist.copy_within(c.., 0);
+            hist[(h - 1) * c..].copy_from_slice(x);
+        }
+        out
+    }
+
+    /// One row's output from its input and the `W - 1` inputs before it.
+    fn compute(&self, x: &[f32], hist: &[f32], width: usize, gen: Option<&[f32]>) -> Vec<f32> {
         let c = self.channels();
         let h = width - 1;
         // lagged(l) = x_{t-l}: lag 0 is the current input, lag l >= 1 is
@@ -465,10 +487,6 @@ impl Conv {
                     out[i] = (x[i] + f) * scale;
                 }
             }
-        }
-        if h > 0 {
-            hist.copy_within(c.., 0);
-            hist[(h - 1) * c..].copy_from_slice(x);
         }
         out
     }
@@ -546,6 +564,20 @@ impl Experts {
         (packed, rows * cols / self.block())
     }
 
+    fn spec(&self) -> Experts {
+        Experts {
+            fmt: self.fmt,
+            w13: self.w13.clone(),
+            w2: self.w2.clone(),
+            outer13: Vec::new(),
+            outer2: Vec::new(),
+            rows13: self.rows13,
+            cols13: self.cols13,
+            rows2: self.rows2,
+            cols2: self.cols2,
+        }
+    }
+
     /// Bytes of one expert (both matrices, values and scales).
     pub fn expert_bytes(&self) -> usize {
         let (a, b) = self.sizes(self.rows13, self.cols13);
@@ -605,6 +637,8 @@ pub struct InkModel {
     host_kv_f16: bool,
     /// Routed experts cached in VRAM, in their stored encoding.
     gpu_experts: Option<std::sync::Mutex<GpuExperts>>,
+    /// Decode read-ahead of the next layer's predicted experts.
+    prefetch: Option<Prefetch>,
 }
 
 /// The checkpoint's tensors, across shards.
@@ -722,12 +756,23 @@ impl InkModel {
             on_gpu: false,
             host_kv_f16: false,
             gpu_experts: None,
+            prefetch: None,
         };
         if gpu {
             m.on_gpu = m.upload_to_gpu();
+            if let Some(p) = std::env::var("WEAVER_INK_ATTN_TILED").ok().and_then(|v| v.parse::<i32>().ok()) {
+                crate::gpu::ink_set_attn_policy(p);
+            }
             if m.on_gpu && std::env::var("WEAVER_INK_GPU_EXPERTS").map_or(true, |v| v != "0") {
+                if std::env::var("WEAVER_INK_DENSE_Q4").map_or(false, |v| v == "1") {
+                    let head = std::env::var("WEAVER_HEAD_BITS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4) == 4;
+                    m.shed_dense_to_q4(head);
+                }
                 let kv = if m.gpu_attention() { Self::device_kv_bytes(&m.cfg, ctx) } else { 0 };
                 m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers, kv).map(std::sync::Mutex::new);
+                if m.gpu_experts.is_some() && std::env::var("WEAVER_INK_PREFETCH").map_or(true, |v| v != "0") {
+                    m.prefetch = Some(Prefetch::new(m.st.clone(), m.layers.iter().map(|l| l.experts.spec()).collect()));
+                }
             }
         }
         Ok(m)
@@ -895,6 +940,27 @@ impl InkModel {
         self.on_gpu
     }
 
+    /// Replace the card's bf16 copy of every dense projection with the engine's
+    /// 4-bit one (`q4_register_bf16`: groups of 128 columns, verified against
+    /// the host before the bf16 copy is freed), as the 35B's dense half does.
+    /// `head`: the unembedding too (926 MB of the 1.9 GB). Returns
+    /// `(projections converted, device bytes before, after)`.
+    pub fn shed_dense_to_q4(&mut self, head: bool) -> (usize, usize, usize) {
+        let before = crate::gpu::resident_bytes();
+        let mut n = 0;
+        if head && crate::gpu::q4_register_bf16(&self.unembed.w, self.unembed.rows, self.unembed.cols) {
+            n += 1;
+        }
+        for l in &self.layers {
+            for lin in l.lins() {
+                if crate::gpu::q4_register_bf16(&lin.w, lin.rows, lin.cols) {
+                    n += 1;
+                }
+            }
+        }
+        (n, before, crate::gpu::resident_bytes())
+    }
+
     /// Store the host KV at f16 precision, as the card does, so a host model
     /// can check the card's arithmetic like for like. Applies to new states.
     pub fn set_host_kv_f16(&mut self, on: bool) {
@@ -920,6 +986,34 @@ impl InkModel {
             Some(g) => g.lock().expect("expert cache").release(bytes) > 0,
             None => false,
         }
+    }
+
+    /// Predict the next application's experts by running its router on this
+    /// layer's MoE input (the residual stream moves little between layers) and
+    /// read the ones not resident ahead of time.
+    fn predict_next(&self, pf: &Prefetch, j: usize, x: &[f32]) {
+        let c = &self.cfg;
+        let l = &self.layers[j];
+        let scores = l.router.apply(x);
+        let choice = |e: usize| {
+            let s = crate::math::sigmoid(scores[e]);
+            if c.gate_bias { s + l.router_bias[e] } else { s }
+        };
+        let mut order: Vec<usize> = (0..c.n_experts).collect();
+        order.sort_by(|&a, &b| choice(b).partial_cmp(&choice(a)).unwrap_or(std::cmp::Ordering::Equal));
+        let Some(g) = &self.gpu_experts else { return };
+        let want: Vec<usize> = {
+            let g = g.lock().expect("expert cache");
+            order[..c.top_k].iter().copied().filter(|&e| !g.map.contains_key(&(j, e))).collect()
+        };
+        for e in want {
+            pf.request(j, e);
+        }
+    }
+
+    /// `(issued, used, dropped)` of the decode read-ahead.
+    pub fn prefetch_stats(&self) -> Option<(u64, u64, u64)> {
+        self.prefetch.as_ref().map(|p| p.stats())
     }
 
     /// `(slots, hits, misses, bytes uploaded)` of the VRAM expert cache.
@@ -1022,10 +1116,12 @@ impl InkModel {
             x.extend(rms(&self.embed_row(id)?, Some(&self.embed_norm), c.eps));
         }
         let mut state = Depth { blocks: Vec::new(), partial: x };
+        let sched = c.schedule();
         let mut app = 0usize;
         let mut run = |state: &mut Depth, i: usize, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, app: &mut usize| -> io::Result<()> {
             let tl = std::time::Instant::now();
-            let r = self.layer(i, &mut st.apps[*app], state, bank, mq, p0, n);
+            let next = sched.get(*app + 1).map(|&(j, _)| j);
+            let r = self.layer(i, &mut st.apps[*app], state, bank, mq, p0, n, next);
             prof_add(2, tl);
             *app += 1;
             r
@@ -1097,7 +1193,8 @@ impl InkModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer(&self, i: usize, app: &mut AppState, state: &mut Depth, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, p0: usize, n: usize) -> io::Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn layer(&self, i: usize, app: &mut AppState, state: &mut Depth, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, p0: usize, n: usize, next: Option<usize>) -> io::Result<()> {
         let c = &self.cfg;
         let d = c.hidden;
         let l = &self.layers[i];
@@ -1142,7 +1239,7 @@ impl InkModel {
         }
         let mi = rms_rows(&ms, Some(&l.mlp_norm), c.eps, d);
         let tm = std::time::Instant::now();
-        let mo = self.moe(i, l, &mi, n)?;
+        let mo = self.moe(i, l, &mi, n, next)?;
         prof_add(1, tm);
         let mo = l.mlp_conv.step_rows(&mo, &mut app.mlp_hist, c.conv_width, None, n);
         for (p, m) in state.partial.iter_mut().zip(&mo) {
@@ -1222,7 +1319,7 @@ impl InkModel {
         Ok(l.wo.mm(&ctx, n))
     }
 
-    fn moe(&self, i: usize, l: &InkLayer, x: &[f32], n: usize) -> io::Result<Vec<f32>> {
+    fn moe(&self, i: usize, l: &InkLayer, x: &[f32], n: usize, next: Option<usize>) -> io::Result<Vec<f32>> {
         let c = &self.cfg;
         let d = c.hidden;
         let scores = l.router.mm(x, n);
@@ -1240,10 +1337,13 @@ impl InkModel {
                 weights.push(s[e] / total * c.route_scale);
             }
         }
+        if let (Some(pf), Some(j), true) = (&self.prefetch, next, n == 1) {
+            self.predict_next(pf, j, x);
+        }
         if let Some(g) = &self.gpu_experts {
             let mut g = g.lock().expect("expert cache");
             let got = if n == 1 {
-                g.run(&self.st, c, i, &l.experts, &picked, &weights, x)?
+                g.run(&self.st, c, i, &l.experts, &picked, &weights, x, self.prefetch.as_ref())?
             } else {
                 g.run_rows(&self.st, c, i, &l.experts, &picked, &weights, x, n)?
             };
@@ -1685,21 +1785,51 @@ fn rms(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
     }
 }
 
-fn rms_rows(x: &[f32], w: Option<&[f32]>, eps: f32, d: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(x.len());
-    for row in x.chunks(d) {
-        out.extend(rms(row, w, eps));
+/// `f(row index, row out)` over `out`'s rows of `width`, split over cores
+/// when there are enough rows to pay for the threads.
+fn par_rows<F: Fn(usize, &mut [f32]) + Sync>(out: &mut [f32], width: usize, f: F) {
+    let n = out.len() / width.max(1);
+    let nt = cores().min(n / 16).max(1);
+    if nt == 1 {
+        for (t, o) in out.chunks_mut(width).enumerate() {
+            f(t, o);
+        }
+        return;
     }
+    let per = n.div_ceil(nt);
+    std::thread::scope(|s| {
+        for (ci, part) in out.chunks_mut(per * width).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (k, o) in part.chunks_mut(width).enumerate() {
+                    f(ci * per + k, o);
+                }
+            });
+        }
+    });
+}
+
+fn rms_rows(x: &[f32], w: Option<&[f32]>, eps: f32, d: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len()];
+    par_rows(&mut out, d, |t, o| o.copy_from_slice(&rms(&x[t * d..(t + 1) * d], w, eps)));
     out
 }
 
 /// [`mix`] for `n` rows; each returned buffer is `n x d`.
 fn mix_rows(blocks: &[Vec<f32>], partial: &[f32], queries: &[f32], nq: usize, normalize_values: bool, n: usize, d: usize) -> Vec<Vec<f32>> {
-    let mut outs = vec![Vec::with_capacity(n * d); nq];
-    for t in 0..n {
+    // Rows are independent: mix all nq queries per row into one interleaved
+    // buffer in parallel, then split it per query.
+    let mut joint = vec![0.0f32; n * nq * d];
+    par_rows(&mut joint, nq * d, |t, o| {
         let bs: Vec<Vec<f32>> = blocks.iter().map(|b| b[t * d..(t + 1) * d].to_vec()).collect();
         for (k, m) in mix(&bs, &partial[t * d..(t + 1) * d], queries, nq, normalize_values).into_iter().enumerate() {
-            outs[k].extend(m);
+            o[k * d..(k + 1) * d].copy_from_slice(&m);
+        }
+    });
+    let mut outs = vec![Vec::with_capacity(n * d); nq];
+    for t in 0..n {
+        for (k, out) in outs.iter_mut().enumerate() {
+            out.extend_from_slice(&joint[(t * nq + k) * d..(t * nq + k + 1) * d]);
         }
     }
     outs
@@ -1871,7 +2001,7 @@ impl GpuExperts {
     /// before copying each into its slot. Each miss takes a distinct
     /// least-recently-used slot outside the call in progress; when the pool
     /// runs out, the rest are left to [`fetch`](Self::fetch).
-    fn load_many(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, es: &[usize]) -> io::Result<()> {
+    fn load_many(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, es: &[usize], pf: Option<&Prefetch>) -> io::Result<()> {
         let k = fmt_index(ex.fmt);
         let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
         if total > self.pools[k].slot_bytes {
@@ -1898,15 +2028,14 @@ impl GpuExperts {
         if jobs.is_empty() {
             return Ok(());
         }
-        let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
-        let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+        let _ = (o_s13, o_p2, o_s2);
+        // A prefetched copy (read ahead while the previous layer computed)
+        // replaces the read.
         let read = |e: usize| -> io::Result<Vec<u8>> {
-            let mut b = vec![0u8; total];
-            st.read_raw_at(&ex.w13, (e * p13) as u64, &mut b[..p13])?;
-            st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut b[o_s13..o_s13 + s13])?;
-            st.read_raw_at(&ex.w2, (e * p2) as u64, &mut b[o_p2..o_p2 + p2])?;
-            st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut b[o_s2..o_s2 + s2])?;
-            Ok(b)
+            match pf.and_then(|p| p.take(layer, e)) {
+                Some(b) => Ok(b),
+                None => read_blob(st, ex, e),
+            }
         };
         for batch in jobs.chunks(8) {
             let tr = std::time::Instant::now();
@@ -1987,7 +2116,7 @@ impl GpuExperts {
         all.sort_unstable();
         all.dedup();
         let t = std::time::Instant::now();
-        self.load_many(st, layer, ex, &all)?;
+        self.load_many(st, layer, ex, &all, None)?;
         prof_add(3, t);
         if n > MOE_ROWS {
             let mut y = Vec::with_capacity(n * d);
@@ -2072,9 +2201,9 @@ impl GpuExperts {
 
     /// One MoE application on the card; `Ok(None)` sends it to the host path.
     #[allow(clippy::too_many_arguments)]
-    fn run(&mut self, st: &SafeTensors, c: &InkConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32]) -> io::Result<Option<Vec<f32>>> {
+    fn run(&mut self, st: &SafeTensors, c: &InkConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
         self.clock += 1;
-        self.load_many(st, layer, ex, picked)?;
+        self.load_many(st, layer, ex, picked, pf)?;
         let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
         let mut tab = Vec::with_capacity(picked.len());
         for (&e, &w) in picked.iter().zip(weights) {
@@ -2134,6 +2263,106 @@ mod tests {
         }
     }
 
+    /// The grouped expert kernels (scalar and tensor-core) against the host's
+    /// packed GEMV, both encodings, on random experts and an uneven routing.
+    /// Needs a GPU (under the lock).
+    #[test]
+    fn device_grouped_experts_match_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_grouped_experts_match_host: no GPU");
+            return;
+        }
+        let (d, inter, ne, n, k) = (256usize, 128usize, 3usize, 37usize, 2usize);
+        let mut seed = 5u64;
+        let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
+        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8] {
+            let ex = Experts { fmt, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+            let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
+            let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+            let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+            let mut blobs = Vec::new();
+            for _ in 0..ne {
+                let mut b = vec![0u8; total];
+                let val = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0, 255),
+                        ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
+                    }
+                };
+                let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0x28, 0x40),
+                        ExpertFmt::Mxfp8 => byte(118, 128),
+                    }
+                };
+                for x in &mut b[..p13] { *x = val(&mut byte); }
+                for x in &mut b[o_s13..o_s13 + s13] { *x = sc(&mut byte); }
+                for x in &mut b[o_p2..o_p2 + p2] { *x = val(&mut byte); }
+                for x in &mut b[o_s2..o_s2 + s2] { *x = sc(&mut byte); }
+                blobs.push(b);
+            }
+            let mut seed2 = 99u64 + fmt_index(fmt) as u64;
+            let xs: Vec<f32> = (0..n * d).map(|_| rnd(&mut seed2)).collect();
+            // Routing: row t picks experts (t % ne, (t + 1 + t / 5) % ne) — uneven groups.
+            let mut picked = Vec::new();
+            let mut weights = Vec::new();
+            for t in 0..n {
+                let (a, b) = (t % ne, (t + 1 + t / 5) % ne);
+                let b = if b == a { (a + 1) % ne } else { b };
+                picked.extend([a, b]);
+                weights.extend([0.6 + 0.1 * (t % 3) as f32, 0.4]);
+            }
+            // Host.
+            let mut want = vec![0.0f32; n * d];
+            for t in 0..n {
+                for j in 0..k {
+                    let (e, w) = (picked[t * k + j], weights[t * k + j]);
+                    let bl = &blobs[e];
+                    let mut gu = vec![0.0f32; 2 * inter];
+                    let o13 = if fmt == ExpertFmt::Nvfp4 { ex.outer13[e] } else { 1.0 };
+                    packed_gemv(fmt, &bl[..p13], &bl[o_s13..o_s13 + s13], 2 * inter, d, o13, &xs[t * d..(t + 1) * d], &mut gu);
+                    let act: Vec<f32> = (0..inter).map(|q| { let (g, u) = (gu[2 * q], gu[2 * q + 1]); 4.0 * (g / 4.0).tanh() * crate::math::sigmoid(g) * (25.0 * (u / 25.0).tanh()) * w }).collect();
+                    let mut y = vec![0.0f32; d];
+                    let o2 = if fmt == ExpertFmt::Nvfp4 { ex.outer2[e] } else { 1.0 };
+                    packed_gemv(fmt, &bl[o_p2..o_p2 + p2], &bl[o_s2..o_s2 + s2], d, inter, o2, &act, &mut y);
+                    for (o, v) in want[t * d..(t + 1) * d].iter_mut().zip(&y) { *o += v; }
+                }
+            }
+            // Card: the same staging run_rows does.
+            let slots: Vec<u64> = blobs.iter().map(|b| { let a = crate::gpu::alloc(total).unwrap(); assert!(crate::gpu::copy_in(a, b)); a }).collect();
+            let total_a = n * k;
+            let mut order: Vec<usize> = (0..total_a).collect();
+            order.sort_by_key(|&a| (picked[a], a));
+            let (mut xi, mut wt, mut asg) = (vec![0i32; total_a], vec![0f32; total_a], vec![0i32; total_a]);
+            for (pos, &a) in order.iter().enumerate() { xi[pos] = (a / k) as i32; wt[pos] = weights[a]; asg[a] = pos as i32; }
+            let mut groups = Vec::new();
+            let mut a0 = 0;
+            while a0 < total_a {
+                let e = picked[order[a0]];
+                let mut a1 = a0;
+                while a1 < total_a && picked[order[a1]] == e { a1 += 1; }
+                let s = slots[e];
+                let nv = fmt == ExpertFmt::Nvfp4;
+                groups.push(crate::gpu::InkGroupDev { p13: s, s13: s + o_s13 as u64, p2: s + o_p2 as u64, s2: s + o_s2 as u64, o13: if nv { ex.outer13[e] } else { 1.0 }, o2: if nv { ex.outer2[e] } else { 1.0 }, a0: a0 as i32, cnt: (a1 - a0) as i32 });
+                a0 = a1;
+            }
+            for tc in [false, true] {
+                crate::gpu::ink_set_tc(tc);
+                assert!(crate::gpu::ink_rows_begin(&xs, n, d, inter, k, &xi, &wt, &asg));
+                assert!(crate::gpu::ink_rows_groups(fmt_index(fmt) as i32, &groups, d, inter, 4.0, 25.0));
+                let mut got = vec![0.0f32; n * d];
+                assert!(crate::gpu::ink_rows_end(n, k, d, &mut got));
+                let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+                let worst = got.iter().zip(&want).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+                eprintln!("grouped experts {fmt:?} tc={tc}: worst |delta| {worst:.3e} of {scale:.3e}");
+                let tol = if tc { 4e-3 } else { 1e-5 };
+                assert!(worst <= tol * scale, "{fmt:?} tc={tc}: {worst} vs scale {scale}");
+            }
+            crate::gpu::ink_set_tc(true);
+            for a in slots { crate::gpu::free_ptr(a); }
+        }
+    }
+
     /// The card's attention against the host's on identical f16-exact K/V:
     /// windowed and full, with the ring wrapped. Needs a GPU (under the lock).
     #[test]
@@ -2142,10 +2371,12 @@ mod tests {
             eprintln!("SKIP device_attention_matches_host: no GPU");
             return;
         }
-        let (h, kvh, hd, dr, ext) = (8usize, 4usize, 128usize, 16usize, 24usize);
+        let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 24usize);
         let kv = kvh * hd;
         let mut seed = 7u64;
-        for &(window, cap, total, n) in &[(Some(16usize), 24usize, 40usize, 5usize), (None, 64, 50, 7)] {
+        // Both kernels; uneven row counts so a block's last query tile is partial.
+        for &(tiled, window, cap, total, n) in &[(false, Some(16usize), 24usize, 40usize, 5usize), (false, None, 64, 50, 7), (true, Some(16), 24 + 19, 60, 19), (true, None, 200, 150, 37), (true, Some(40), 40 + 33, 120, 33)] {
+            crate::gpu::ink_set_attn_tiled(tiled);
             let mut app = AppState {
                 cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
@@ -2182,8 +2413,113 @@ mod tests {
                 p0 += n;
             }
             crate::gpu::free_ptr(tdev);
-            eprintln!("device attention {:?}: worst |delta| {worst:.3e}", window);
+            crate::gpu::ink_set_attn_tiled(true);
+            eprintln!("device attention tiled={tiled} {:?}: worst |delta| {worst:.3e}", window);
             assert!(worst < 1e-4, "device attention ({window:?}) differs from host by {worst}");
+        }
+    }
+}
+
+/// One expert's four tensors, read from the checkpoint into a slot-shaped blob.
+fn read_blob(st: &SafeTensors, ex: &Experts, e: usize) -> io::Result<Vec<u8>> {
+    let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+    let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+    let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+    let mut b = vec![0u8; total];
+    st.read_raw_at(&ex.w13, (e * p13) as u64, &mut b[..p13])?;
+    st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut b[o_s13..o_s13 + s13])?;
+    st.read_raw_at(&ex.w2, (e * p2) as u64, &mut b[o_p2..o_p2 + p2])?;
+    st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut b[o_s2..o_s2 + s2])?;
+    Ok(b)
+}
+
+/// Decode read-ahead: reader threads fetch predicted experts from the
+/// checkpoint into a small bounded set of blobs, which a later miss takes
+/// instead of reading. Only the disk / page-cache read is hidden; the copy to
+/// the card still happens at the miss.
+pub struct Prefetch {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<(usize, usize)>>>,
+    shared: Arc<PfShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct PfShared {
+    ready: std::sync::Mutex<(std::collections::HashMap<(usize, usize), Vec<u8>>, std::collections::VecDeque<(usize, usize)>)>,
+    pending: std::sync::Mutex<std::collections::HashSet<(usize, usize)>>,
+    issued: std::sync::atomic::AtomicU64,
+    used: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+/// Blobs held at most (about 5-8 MB each).
+const PREFETCH_CAP: usize = 32;
+
+impl Prefetch {
+    fn new(st: Arc<SafeTensors>, specs: Vec<Experts>) -> Prefetch {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let shared = Arc::new(PfShared::default());
+        let specs = Arc::new(specs);
+        let workers = (0..4)
+            .map(|_| {
+                let (rx, shared, st, specs) = (rx.clone(), shared.clone(), st.clone(), specs.clone());
+                std::thread::spawn(move || loop {
+                    let job = { rx.lock().expect("prefetch queue").recv() };
+                    let Ok((layer, e)) = job else { return };
+                    let blob = read_blob(&st, &specs[layer], e);
+                    shared.pending.lock().expect("prefetch").remove(&(layer, e));
+                    if let Ok(b) = blob {
+                        let mut r = shared.ready.lock().expect("prefetch");
+                        if r.0.len() >= PREFETCH_CAP {
+                            if let Some(old) = r.1.pop_front() {
+                                if r.0.remove(&old).is_some() {
+                                    shared.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        r.0.insert((layer, e), b);
+                        r.1.push_back((layer, e));
+                    }
+                })
+            })
+            .collect();
+        Prefetch { tx: std::sync::Mutex::new(Some(tx)), shared, workers }
+    }
+
+    fn request(&self, layer: usize, e: usize) {
+        if self.shared.ready.lock().expect("prefetch").0.contains_key(&(layer, e)) {
+            return;
+        }
+        if !self.shared.pending.lock().expect("prefetch").insert((layer, e)) {
+            return;
+        }
+        if let Some(tx) = self.tx.lock().expect("prefetch").as_ref() {
+            if tx.send((layer, e)).is_ok() {
+                self.shared.issued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn take(&self, layer: usize, e: usize) -> Option<Vec<u8>> {
+        let mut r = self.shared.ready.lock().expect("prefetch");
+        let b = r.0.remove(&(layer, e))?;
+        r.1.retain(|k| *k != (layer, e));
+        self.shared.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(b)
+    }
+
+    fn stats(&self) -> (u64, u64, u64) {
+        let g = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+        (g(&self.shared.issued), g(&self.shared.used), g(&self.shared.dropped))
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.tx.lock().expect("prefetch").take();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
         }
     }
 }

@@ -624,3 +624,9 @@ pub fn ink_kv_put(_dst: u64, _src: &[u16]) -> bool {
 pub fn ink_attn_rc() -> i32 {
     0
 }
+
+pub fn ink_set_tc(_on: bool) {}
+
+pub fn ink_set_attn_tiled(_on: bool) {}
+
+pub fn ink_set_attn_policy(_p: i32) {}

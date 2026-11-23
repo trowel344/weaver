@@ -71,6 +71,8 @@ extern "C" {
         ctx: *mut f32,
     ) -> i32;
     pub(crate) fn wg_ink_kv_put(dst: *mut u8, src: *const u16, halves: usize) -> i32;
+    pub(crate) fn wg_ink_set_tc(on: i32);
+    pub(crate) fn wg_ink_set_attn_tiled(on: i32);
     pub(crate) fn wg_ink_moe(
         fmt: i32,
         tab: *const InkExpertDev,

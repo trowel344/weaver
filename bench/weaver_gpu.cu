@@ -5440,6 +5440,142 @@ __global__ void ink_combine_kernel(int n, int k, int d, const int *asg, const fl
     out[i] = s;
 }
 
+
+// --- Inkling 2 experts on the tensor cores (prefill) ---------------------------
+//
+// The grouped expert GEMM of `ink_gemm_kernel`, on `mma.sync.m16n8k16` (fp16 in,
+// f32 accumulate). A block of four warps covers 64 weight rows x 32 of the
+// group's tokens and steps k by 16:
+//
+// * Weights enter fp16 *exactly*: an E2M1 value is one of +-{0,.5,1,1.5,2,3,4,6},
+//   an E4M3 value has three mantissa bits and |x| <= 448 — both representable.
+//   The per-block scales (E4M3 per 16 for NVFP4, 2^(e-127) per 32 for MXFP8)
+//   are not folded in: each k16 step's partial products are scaled in f32 by
+//   their row's block scale before they join the accumulator (an MXFP8 block
+//   spans two steps with the same scale), and the NVFP4 outer scale is applied
+//   at the end. So the weights are used as stored.
+// * Activations are rounded to fp16 once (<= 2^-11 relative). The MoE inputs are
+//   RMS-normalised rows and the capped activation is bounded by
+//   gate_cap * up_cap * route_scale, far inside fp16's range.
+//
+// Fragment layout (PTX m16n8k16, g = lane / 4, t = lane % 4):
+//   A (16 x 16 weights, row-major): a0 = (g, 2t..2t+1), a1 = (g+8, 2t..), a2 = (g, 2t+8..), a3 = (g+8, 2t+8..)
+//   B (16 x 8 activations, k-major per token): b0 = (k 2t..2t+1, token g), b1 = (k 2t+8.., token g)
+//   C (16 x 8): c0 = (g, 2t), c1 = (g, 2t+1), c2 = (g+8, 2t), c3 = (g+8, 2t+1)
+
+#define INK_TC_BM 64
+#define INK_TC_BN 32
+#define INK_TC_LD 24  // halves per smem row (16 + 8): keeps fragment loads off one bank
+
+__global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int rows, int cols, const float *x,
+                              const int *x_index, float *out) {
+    __shared__ __half sA[INK_TC_BM][INK_TC_LD];
+    __shared__ __half sB[INK_TC_BN][INK_TC_LD];
+    __shared__ float sS[INK_TC_BM];
+    const WgInkGroup gr = groups[blockIdx.y];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+    const int r0 = blockIdx.x * INK_TC_BM;
+    const uint8_t *p = which ? gr.p2 : gr.p13;
+    const uint8_t *s = which ? gr.s2 : gr.s13;
+    const float outer = fmt == 0 ? (which ? gr.o2 : gr.o13) : 1.0f;
+    const int blk = fmt == 0 ? 16 : 32;
+    const int nb = cols / blk;
+    const size_t prow = fmt == 0 ? (size_t)cols / 2 : (size_t)cols;
+    for (int t0 = 0; t0 < gr.cnt; t0 += INK_TC_BN) {
+        const int tn = gr.cnt - t0 < INK_TC_BN ? gr.cnt - t0 : INK_TC_BN;
+        float acc[4][4];
+#pragma unroll
+        for (int a = 0; a < 4; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) acc[a][b] = 0.0f;
+        for (int k0 = 0; k0 < cols; k0 += 16) {
+            // Weights: thread -> (row tid/2, eight values of this k16 step).
+            {
+                const int rr = tid >> 1, half = tid & 1, r = r0 + rr;
+                __half v[8];
+                if (r < rows) {
+                    if (fmt == 0) {
+                        uint32_t w = *reinterpret_cast<const uint32_t *>(p + (size_t)r * prow + k0 / 2 + half * 4);
+#pragma unroll
+                        for (int j = 0; j < 8; j++) v[j] = __float2half(c_ink_fp4[(w >> (4 * j)) & 15u]);
+                    } else {
+                        uint2 w = *reinterpret_cast<const uint2 *>(p + (size_t)r * prow + k0 + half * 8);
+#pragma unroll
+                        for (int j = 0; j < 8; j++) v[j] = __float2half(ink_e4m3(((j < 4 ? w.x : w.y) >> (8 * (j & 3))) & 255u));
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; j++) v[j] = __float2half(0.0f);
+                }
+#pragma unroll
+                for (int j = 0; j < 8; j++) sA[rr][half * 8 + j] = v[j];
+                if (tid < INK_TC_BM) {
+                    const int rs = r0 + tid;
+                    float sc = 0.0f;
+                    if (rs < rows) {
+                        uint8_t b = s[(size_t)rs * nb + k0 / blk];
+                        sc = fmt == 0 ? ink_e4m3(b) : exp2f((float)b - 127.0f);
+                    }
+                    sS[tid] = sc;
+                }
+            }
+            // Activations: thread -> (token tid/4, four values).
+            {
+                const int tk = tid >> 2, q = (tid & 3) * 4;
+                float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (tk < tn) {
+                    const int a = gr.a0 + t0 + tk;
+                    const int row = x_index ? x_index[a] : a;
+                    const float *xr = x + (size_t)row * cols + k0 + q;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) xv[j] = xr[j];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; j++) sB[tk][q + j] = __float2half(xv[j]);
+            }
+            __syncthreads();
+            // Warp `warp` owns rows warp*16 .. +16; four n-tiles of 8 tokens.
+            const int wr = warp * 16;
+            uint32_t af[4];
+            af[0] = *reinterpret_cast<const uint32_t *>(&sA[wr + g][2 * t4]);
+            af[1] = *reinterpret_cast<const uint32_t *>(&sA[wr + g + 8][2 * t4]);
+            af[2] = *reinterpret_cast<const uint32_t *>(&sA[wr + g][2 * t4 + 8]);
+            af[3] = *reinterpret_cast<const uint32_t *>(&sA[wr + g + 8][2 * t4 + 8]);
+            const float sc_lo = sS[wr + g], sc_hi = sS[wr + g + 8];
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                uint32_t bf[2];
+                bf[0] = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + g][2 * t4]);
+                bf[1] = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + g][2 * t4 + 8]);
+                float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                wg_mma16816(tmp, af, bf);
+                acc[nt][0] += tmp[0] * sc_lo;
+                acc[nt][1] += tmp[1] * sc_lo;
+                acc[nt][2] += tmp[2] * sc_hi;
+                acc[nt][3] += tmp[3] * sc_hi;
+            }
+            __syncthreads();
+        }
+        const int wr = warp * 16;
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = r0 + wr + g + (e >= 2 ? 8 : 0);
+                const int tk = nt * 8 + 2 * t4 + (e & 1);
+                if (r < rows && tk < tn) out[(size_t)(gr.a0 + t0 + tk) * rows + r] = acc[nt][e] * outer;
+            }
+        }
+    }
+}
+
+static int g_ink_tc = 1;
+
+extern "C" {
+// 1: grouped expert GEMMs on the tensor cores (default); 0: the scalar kernel.
+void wg_ink_set_tc(int on) { g_ink_tc = on; }
+}
+
 static WgInkGroup *d_ink_groups = NULL;
 static int d_ink_groupcap = 0;
 static int *d_ink_idx = NULL, *d_ink_asg = NULL;
@@ -5506,13 +5642,23 @@ int wg_ink_rows_groups(int fmt, const WgInkGroup *groups, int g, int d, int inte
         cudaSuccess)
         return -1;
     int rows13 = 2 * inter;
-    dim3 g1((rows13 + 7) / 8, g);
-    ink_gemm_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
+    if (g_ink_tc) {
+        dim3 t1((rows13 + INK_TC_BM - 1) / INK_TC_BM, g);
+        ink_tc_kernel<<<t1, 128, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
+    } else {
+        dim3 g1((rows13 + 7) / 8, g);
+        ink_gemm_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
+    }
     int total = g_ink_total;
     ink_act_rows_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_ink_rgu, d_ink_wts, gc,
                                                                            uc, d_ink_ract);
-    dim3 g2((d + 7) / 8, g);
-    ink_gemm_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_ink_groups, 1, d, inter, d_ink_ract, NULL, d_ink_ry);
+    if (g_ink_tc) {
+        dim3 t2((d + INK_TC_BM - 1) / INK_TC_BM, g);
+        ink_tc_kernel<<<t2, 128, 0, g_stream>>>(fmt, d_ink_groups, 1, d, inter, d_ink_ract, NULL, d_ink_ry);
+    } else {
+        dim3 g2((d + 7) / 8, g);
+        ink_gemm_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_ink_groups, 1, d, inter, d_ink_ract, NULL, d_ink_ry);
+    }
     if (cudaGetLastError() != cudaSuccess) return -1;
     return (int)cudaStreamSynchronize(g_stream);
 }
@@ -5600,6 +5746,150 @@ __global__ void ink_attn_kernel(const float *q, const float *r, const float *sin
     o[3] = a3 * inv;
 }
 
+
+// --- Inkling 2 attention, key-tiled ---------------------------------------------
+//
+// One block per (16 query rows, KV head): the GQA heads sharing that KV head
+// give 16 * group (row, head) pairs, spread over the block's eight warps. Keys
+// stream through shared memory 32 at a time; within a tile, lane j scores key j
+// against the pair's query (a whole 128-dim dot, no reduction per key), so the
+// online softmax needs one warp max and one warp sum per tile instead of a
+// reduction per key, and every pair reuses the same K/V tile. The relative bias
+// is read from the table per (pair, key); the sink starts each pair's softmax
+// as a zero-valued logit, as in `ink_attn_kernel`.
+
+#define INK_T_QR 16       // query rows per block
+#define INK_T_KT 32       // keys per tile
+#define INK_T_KLD 130     // halves per K/V smem row: 65 words, so lane j's row is its own bank
+#define INK_T_MAXP 48     // pairs per block (16 rows x group <= 3)
+
+__global__ void ink_attn_tiled_kernel(const float *q, const float *r, const float *sink, const __half *kc,
+                                      const __half *vc, const float *table, int n, int h, int kvh, int dr, int ext,
+                                      int window, int cap, int pos0, int first_kept, float scale, float *ctx) {
+    __shared__ __half sK[INK_T_KT][INK_T_KLD];
+    __shared__ __half sV[INK_T_KT][INK_T_KLD];
+    __shared__ float sQ[INK_T_MAXP][128];
+    __shared__ float sR[INK_T_MAXP][16];
+    const int grp = h / kvh;
+    const int kh = blockIdx.y;
+    const int t0 = blockIdx.x * INK_T_QR;
+    const int rows = n - t0 < INK_T_QR ? n - t0 : INK_T_QR;
+    const int np = rows * grp;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const size_t kv = (size_t)kvh * 128;
+    // Stage the pairs' queries and relative vectors. Pair p = (row p / grp, head kh*grp + p % grp).
+    for (int i = tid; i < np * 128; i += blockDim.x) {
+        int p = i >> 7, dd = i & 127;
+        int t = t0 + p / grp, hh = kh * grp + p % grp;
+        sQ[p][dd] = q[((size_t)t * h + hh) * 128 + dd];
+    }
+    for (int i = tid; i < np * dr; i += blockDim.x) {
+        int p = i / dr, k = i % dr;
+        int t = t0 + p / grp, hh = kh * grp + p % grp;
+        sR[p][k] = r[((size_t)t * h + hh) * dr + k];
+    }
+    // Keys the block needs: from the first row's window start to the last row's position.
+    const int pos_first = pos0 + t0, pos_last = pos0 + t0 + rows - 1;
+    int klo = window > 0 ? pos_first + 1 - window : 0;
+    if (klo < first_kept) klo = first_kept;
+    if (klo < 0) klo = 0;
+    // Each warp owns pairs warp, warp + 8, ...: at most 6 (48 / 8).
+    float m[6], l[6], a[6][4];
+#pragma unroll
+    for (int j = 0; j < 6; j++) {
+        int p = warp + 8 * j;
+        m[j] = p < np ? sink[((size_t)(t0 + p / grp) * h + kh * grp + p % grp)] : 0.0f;
+        l[j] = 1.0f;
+        a[j][0] = a[j][1] = a[j][2] = a[j][3] = 0.0f;
+    }
+    __syncthreads();
+    for (int k0 = klo; k0 <= pos_last; k0 += INK_T_KT) {
+        // Load the tile (keys k0 .. k0+31) as half2 pairs.
+        for (int i = tid; i < INK_T_KT * 64; i += blockDim.x) {
+            int kk = i >> 6, c2 = i & 63;
+            int p = k0 + kk;
+            __half2 kz = __float2half2_rn(0.0f), vz = kz;
+            if (p <= pos_last) {
+                size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + 2 * c2;
+                kz = *reinterpret_cast<const __half2 *>(kc + row);
+                vz = *reinterpret_cast<const __half2 *>(vc + row);
+            }
+            *reinterpret_cast<__half2 *>(&sK[kk][2 * c2]) = kz;
+            *reinterpret_cast<__half2 *>(&sV[kk][2 * c2]) = vz;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 6; j++) {
+            int p = warp + 8 * j;
+            if (p >= np) break;
+            int pos = pos0 + t0 + p / grp;
+            int lo = window > 0 ? pos + 1 - window : 0;
+            if (lo < first_kept) lo = first_kept;
+            int key = k0 + lane;
+            float s = -INFINITY;
+            if (key >= lo && key <= pos) {
+                float dot = 0.0f;
+#pragma unroll 8
+                for (int c2 = 0; c2 < 64; c2++) {
+                    float2 kf = __half22float2(*reinterpret_cast<const __half2 *>(&sK[lane][2 * c2]));
+                    dot += sQ[p][2 * c2] * kf.x + sQ[p][2 * c2 + 1] * kf.y;
+                }
+                s = dot * scale;
+                int dist = pos - key;
+                if (dist < ext) {
+                    float b = 0.0f;
+                    for (int k = 0; k < dr; k++) b += sR[p][k] * table[(size_t)k * ext + dist];
+                    s += b;
+                }
+            }
+            float tmax = s;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+            if (tmax == -INFINITY) continue;  // no key of this tile is visible to this pair
+            float mn = fmaxf(m[j], tmax);
+            float c = __expf(m[j] - mn);
+            float w = s == -INFINITY ? 0.0f : __expf(s - mn);
+            float wsum = w;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+            l[j] = l[j] * c + wsum;
+            float a0 = a[j][0] * c, a1 = a[j][1] * c, a2 = a[j][2] * c, a3 = a[j][3] * c;
+            for (int kk = 0; kk < INK_T_KT; kk++) {
+                float wk = __shfl_sync(0xffffffffu, w, kk);
+                if (wk == 0.0f) continue;
+                float2 va = __half22float2(*reinterpret_cast<const __half2 *>(&sV[kk][lane * 4]));
+                float2 vb = __half22float2(*reinterpret_cast<const __half2 *>(&sV[kk][lane * 4 + 2]));
+                a0 += wk * va.x;
+                a1 += wk * va.y;
+                a2 += wk * vb.x;
+                a3 += wk * vb.y;
+            }
+            a[j][0] = a0; a[j][1] = a1; a[j][2] = a2; a[j][3] = a3;
+            m[j] = mn;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 6; j++) {
+        int p = warp + 8 * j;
+        if (p >= np) break;
+        int t = t0 + p / grp, hh = kh * grp + p % grp;
+        float inv = 1.0f / l[j];
+        float *o = ctx + ((size_t)t * h + hh) * 128 + lane * 4;
+        o[0] = a[j][0] * inv;
+        o[1] = a[j][1] * inv;
+        o[2] = a[j][2] * inv;
+        o[3] = a[j][3] * inv;
+    }
+}
+
+static int g_ink_attn_tiled = 2;
+
+extern "C" {
+// 2: key-tiled on window layers (default); 1: everywhere; 0: one warp per (row, head).
+void wg_ink_set_attn_tiled(int on) { g_ink_attn_tiled = on; }
+}
+
 static float *d_ink_q = NULL, *d_ink_r = NULL, *d_ink_s = NULL, *d_ink_ctx = NULL;
 static size_t c_ink_q = 0, c_ink_r = 0, c_ink_s = 0, c_ink_ctx = 0;
 
@@ -5624,10 +5914,19 @@ int wg_ink_attn(const float *q, const float *r, const float *sink, const void *k
     if (cudaMemcpyAsync(d_ink_q, h_x, nq * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
     if (cudaMemcpyAsync(d_ink_r, r, nr * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
     if (cudaMemcpyAsync(d_ink_s, sink, ns * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
-    int jobs = n * h;
-    ink_attn_kernel<<<(jobs + INK_AW - 1) / INK_AW, INK_AW * 32, 0, g_stream>>>(
-        d_ink_q, d_ink_r, d_ink_s, (const __half *)kc, (const __half *)vc, table, n, h, kvh, dr, ext, window, cap, pos0,
-        first_kept, scale, d_ink_ctx);
+    // 2 (default): tiled on window layers only — at 8k context the tiled kernel
+    // was slower on full layers (106 s vs 60 s); 1: everywhere; 0: never.
+    if (g_ink_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_ink_attn_tiled == 1 || window > 0)) {
+        dim3 grid((n + INK_T_QR - 1) / INK_T_QR, kvh);
+        ink_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(d_ink_q, d_ink_r, d_ink_s, (const __half *)kc,
+                                                         (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
+                                                         pos0, first_kept, scale, d_ink_ctx);
+    } else {
+        int jobs = n * h;
+        ink_attn_kernel<<<(jobs + INK_AW - 1) / INK_AW, INK_AW * 32, 0, g_stream>>>(
+            d_ink_q, d_ink_r, d_ink_s, (const __half *)kc, (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
+            pos0, first_kept, scale, d_ink_ctx);
+    }
     if (cudaGetLastError() != cudaSuccess) return -6;
     if (cudaMemcpyAsync(h_out, d_ink_ctx, nq * 4, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -5;
     if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -7;
