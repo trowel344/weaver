@@ -357,15 +357,23 @@ fn main() {
     }
 }
 
+/// How many calibration windows the dense solve uses (`WEAVER_CALIB_SAMPLES`,
+/// default 32). One function for both the solve and the cache key: the two
+/// used to default differently (16 and 32), so a default run solved from 16
+/// windows and filed the payload under a name that said 32.
+fn calib_samples() -> usize {
+    std::env::var("WEAVER_CALIB_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32)
+}
+
 /// Where the solved payload is cached.
 ///
 /// The calibration parameters are in the name: a different corpus size is a
 /// different solve, and the cache must not be reused across it.
 fn payload_cache_path(model_dir: &Path) -> PathBuf {
-    let samples: usize = std::env::var("WEAVER_CALIB_SAMPLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(32);
+    let samples = calib_samples();
     let seqlen: usize = std::env::var("WEAVER_CALIB_SEQLEN")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -459,10 +467,7 @@ fn calibrate_dense(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(512);
-    let samples: usize = std::env::var("WEAVER_CALIB_SAMPLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16);
+    let samples = calib_samples();
     // Random windows, the way GPTQ calibrates: the first window of a corpus
     // is one article, and a Hessian estimated from one article describes that
     // article.
