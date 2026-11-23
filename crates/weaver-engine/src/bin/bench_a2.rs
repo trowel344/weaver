@@ -436,8 +436,18 @@ fn main() {
     // Every decode step's wall time, for the inter-token latency distribution
     // (V2-5: p99 <= 2 x median), not just the mean the tok/s line gives.
     let mut step_ms: Vec<f64> = Vec::with_capacity(decode);
+    // `WEAVER_A2_STEPLOG=<file>`: one line per decode step with its latency next
+    // to what the pager did in it (misses, bytes, wait), so the slow steps can
+    // be matched to their cause rather than averaged.
+    let mut steplog = std::env::var("WEAVER_A2_STEPLOG").ok().map(|p| {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&p).expect("create WEAVER_A2_STEPLOG"));
+        use std::io::Write;
+        writeln!(f, "step ms misses mb wait_ms hits unix_ms").ok();
+        f
+    });
     for i in 0..decode {
         let ts = Instant::now();
+        let ps = experts.stats();
         let tok = if greedy { next } else { stream[prompt + i] };
         fed.push(tok);
         let m = prev.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -447,6 +457,26 @@ fn main() {
         step_nlls.push(step_nll);
         let l = model.forward(&[tok], &mut experts);
         step_ms.push(ts.elapsed().as_secs_f64() * 1e3);
+        if let Some(f) = steplog.as_mut() {
+            use std::io::Write;
+            let s = experts.stats();
+            writeln!(
+                f,
+                "{i} {:.3} {} {:.2} {:.3} {} {}",
+                step_ms[i],
+                s.misses - ps.misses,
+                (s.bytes_read - ps.bytes_read) as f64 / (1u64 << 20) as f64,
+                (s.wait_ns - ps.wait_ns) as f64 / 1e6,
+                s.hits - ps.hits,
+                // Wall clock at the step's end, to line a slow step up with
+                // whatever else the box was doing (clocks, load) at the time.
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            )
+            .ok();
+        }
         next = argmax(&l);
         tops.push(next);
         prev = l;
