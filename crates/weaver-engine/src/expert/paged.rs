@@ -246,10 +246,26 @@ pub struct Q4Paged {
     orphans: std::collections::HashSet<u32>,
     /// Per layer, what the last chunk's tail routed to: `(expert, rows)`.
     recent: std::collections::HashMap<usize, Vec<(u32, u32)>>,
+    /// Hand experts out in request order rather than as they land: what the
+    /// caller sums is then in a fixed order and a prompt gives the same bits on
+    /// every run. Off by default (it gives up overlapping an early expert's
+    /// compute with a late one's read, ~20% of decode at 32k); on with
+    /// `WEAVER_DETERMINISTIC=1` or `set_request_order`.
+    request_order: bool,
+}
+
+/// `WEAVER_DETERMINISTIC=1`: bit-reproducible runs, at the cost of overlap.
+fn deterministic_requested() -> bool {
+    std::env::var("WEAVER_DETERMINISTIC").map(|v| v == "1").unwrap_or(false)
 }
 
 impl Q4Paged {
     /// `cap` cached experts; `use_gpu` is a request, not a requirement.
+    /// Hand experts out in request order (bit-reproducible) or as they land.
+    pub fn set_request_order(&mut self, on: bool) {
+        self.request_order = on;
+    }
+
     pub fn new(container: Container, layout: Layout, n_experts: usize, cap: usize, use_gpu: bool) -> Self {
         assert!(cap > 0, "need at least one slot");
         assert_eq!(
@@ -361,6 +377,7 @@ impl Q4Paged {
             )
         };
         Self {
+            request_order: deterministic_requested(),
             container,
             layout,
             n_experts,
@@ -1463,6 +1480,18 @@ impl ExpertSource for Q4Paged {
                 Err(_) => break,
             }
         }
+        if self.request_order {
+            // Only the landed *prefix*, so the experts still come out in the
+            // order they were asked for (see `next_ready`).
+            let k = pending
+                .iter()
+                .take_while(|&&e| {
+                    let idx = self.blob_index(layer, e as usize);
+                    self.pending.get(&idx).map(|p| p.ready).unwrap_or(true)
+                })
+                .count();
+            return pending.drain(..k).collect();
+        }
         let mut out = Vec::new();
         pending.retain(|&e| {
             let idx = self.blob_index(layer, e as usize);
@@ -1475,13 +1504,21 @@ impl ExpertSource for Q4Paged {
         out
     }
 
-    /// Arrival order on the VRAM tier: compute each expert as its blob lands.
+    /// The next expert whose blob has landed: whichever lands first, or with
+    /// `request_order` the next one in the list.
     fn next_ready(&mut self, layer: usize, pending: &mut Vec<u32>) -> Option<u32> {
         if !matches!(self.tier, Tier::Device { .. }) {
             return pending.pop();
         }
+        // Arrival order by default: compute each expert as its blob lands, so
+        // it overlaps the reads still in flight. The caller sums what this
+        // returns and float sums depend on their order, so two runs of one
+        // input then differ in the last bits. With `request_order` the next
+        // expert in the list is waited for instead: reproducible, and the
+        // overlap with the reads behind it is given up.
+        let window = if self.request_order { 1 } else { pending.len() };
         loop {
-            let ready = pending.iter().position(|&e| {
+            let ready = pending.iter().take(window).position(|&e| {
                 let idx = self.blob_index(layer, e as usize);
                 self.pending.get(&idx).map(|p| p.ready).unwrap_or(true)
             });

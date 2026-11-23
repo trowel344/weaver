@@ -529,6 +529,65 @@ fn paged_gpu_prefill_matches_stepwise_host() {
     }
 }
 
+/// With the pager in request order (`WEAVER_DETERMINISTIC=1`) the same prompt
+/// gives the same bits on every run: a device-resident prefill
+/// (grouped expert launches) and device decode steps, run twice from scratch
+/// against a pager small enough that most experts are read from disk, must
+/// agree exactly. Expert sums used to follow the order blobs landed in and the
+/// order of float atomics, so two runs differed in the last bits and, a few
+/// tokens later, in the tokens.
+#[test]
+fn paged_gpu_runs_are_bit_reproducible() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    let n = 96usize;
+    if weaver_engine::gpu::prefill_min_rows() > n {
+        eprintln!("SKIP devdec reproducible: WEAVER_PREFILL_GPU_MIN above {n}");
+        return;
+    }
+    for (name, q4) in [("Qwen3MoeForCausalLM", false), ("Qwen2MoEForCausalLM", true)] {
+        let Some(dir) = fixture(name) else { continue };
+        for slots in [64usize, 5] {
+            let mut outs: Vec<Vec<Vec<u32>>> = Vec::new();
+            for k in 0..3 {
+                let (mut m, ex) = loaded(&dir, false);
+                if q4 {
+                    m.shed_dense_to_q4();
+                }
+                let c = m.cfg.clone();
+                let res = ex.expect("fixture has experts");
+                let mut path = std::env::temp_dir();
+                path.push(format!("weaver-devdec-rep-{name}-{}-{k}.bin", std::process::id()));
+                let cont = write_q4_container(&path, &res, 32).expect("container");
+                let layout = Layout::new(c.hidden, c.moe_intermediate, 32);
+                let mut q = Q4Paged::new(cont, layout, c.n_experts, slots, true);
+                // What `WEAVER_DETERMINISTIC=1` turns on.
+                q.set_request_order(true);
+                let t = toks(n + 6, c.vocab, 7);
+                let g0 = weaver_engine::gpu::grouped_launches();
+                let mut seq = vec![m.forward(&t[..n], &mut q)];
+                assert!(
+                    weaver_engine::gpu::grouped_launches() > g0,
+                    "{name}: the prefill took no grouped expert launch"
+                );
+                for i in n..n + 6 {
+                    seq.push(m.forward(&t[i..i + 1], &mut q));
+                }
+                outs.push(seq.iter().map(|l| l.iter().map(|v| v.to_bits()).collect()).collect());
+                std::fs::remove_file(path).ok();
+            }
+            for run in &outs[1..] {
+                for (i, (a, b)) in outs[0].iter().zip(run).enumerate() {
+                    let diff = a.iter().zip(b).filter(|(x, y)| x != y).count();
+                    assert_eq!(diff, 0, "{name} slots {slots} step {i}: {diff} logits differ between runs");
+                }
+            }
+        }
+    }
+}
+
 /// A grouped expert launch refused in the middle of a device-resident prefill
 /// (what VRAM pressure does) is recovered, never a kill: that layer's MoE
 /// reruns on the host and the logits still match the host fed token by token.

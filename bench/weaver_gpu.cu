@@ -4173,14 +4173,20 @@ void wg_host_unregister(void *p) {
 // Here the layer's n rows go up once, each group gathers its routed rows by
 // index on the card, and the weighted expert outputs are added into an n-row
 // accumulator that comes home once. The sum is over the same terms as the host
-// scatter; the order of the (at most top-k) additions per element is the
-// arrival order on both paths, so neither is bit-reproducible across runs, and
-// they agree to f32 rounding.
+// scatter, and each token's rows are added in a fixed order within a group
+// (`wg_segment_add`, no atomics), so the order of the additions is the order
+// the pager hands experts out: as they land by default, which varies from run
+// to run in the last bits, or in request order with `WEAVER_DETERMINISTIC=1`,
+// which gives the same bits on every run. The paths agree to f32 rounding.
 
 static float *g_mx = NULL, *g_mo = NULL;
 static size_t g_mxcap = 0, g_mocap = 0;
 static int *g_ex_idx = NULL;
 static size_t g_ex_idxcap = 0;
+// The group's rows ordered by token (`[rows]` row order, `[nu+1]` starts, `[nu]`
+// tokens), so each token's additions happen in one thread in a fixed order.
+static int *g_ex_seg = NULL;
+static size_t g_ex_segcap = 0;
 static float *g_ex_w = NULL;
 static size_t g_ex_wcap = 0;
 static int g_moe_n = 0, g_moe_hidden = 0;
@@ -4196,14 +4202,24 @@ __global__ void wg_gather_rows(const float *__restrict__ mx, const int *__restri
     dst[i] = mx[(long)idx[r] * hidden + d];
 }
 
-__global__ void wg_scatter_add(const float *__restrict__ y, const int *__restrict__ idx,
-                               const float *__restrict__ w, float *__restrict__ mo, long total,
-                               int hidden) {
+// The deterministic form of `wg_scatter_add`: one thread per (token, column)
+// adds that token's rows in the group's order. Float addition depends on its
+// order, and the atomics' order is the scheduler's, so two runs of the same
+// prompt used to disagree in the last bits of every expert sum.
+__global__ void wg_segment_add(const float *__restrict__ y, const float *__restrict__ w,
+                               const int *__restrict__ seg, int rows, int nu,
+                               float *__restrict__ mo, int hidden) {
     const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const long r = i / hidden;
-    const int d = (int)(i % hidden);
-    atomicAdd(&mo[(long)idx[r] * hidden + d], w[r] * y[i]);
+    if (i >= (long)nu * hidden) return;
+    const int u = (int)(i / hidden), d = (int)(i % hidden);
+    const int *ord = seg, *start = seg + rows, *tok = seg + rows + nu + 1;
+    float *o = &mo[(long)tok[u] * hidden + d];
+    float acc = *o;
+    for (int j = start[u]; j < start[u + 1]; ++j) {
+        const int r = ord[j];
+        acc += w[r] * y[(long)r * hidden + d];
+    }
+    *o = acc;
 }
 
 extern "C" {
@@ -4306,8 +4322,48 @@ int wg_experts_mlp_q4_acc(const unsigned long long *ptrs, const int *counts, int
     dim3 gd((unsigned)((hidden + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
     wg_gemm_tc_grouped<2><<<gd, 128, 0, g_stream>>>(g_ex_tab, g_ex_xh, g_ex_s, g_ex_y, hidden,
                                                     inter, ng_i, log2group);
-    wg_scatter_add<<<(unsigned)((xn + 255) / 256), 256, 0, g_stream>>>(g_ex_y, g_ex_idx, g_ex_w,
-                                                                       g_mo, (long)xn, hidden);
+    // Each token's rows in the group's order (a stable counting sort on the
+    // host, which has the token of every row), then one ordered add per token.
+    static int *seg_h = NULL;
+    static size_t seg_hcap = 0;
+    const size_t need = (size_t)3 * rows + 1 + (size_t)g_moe_n;
+    if (need > seg_hcap) {
+        free(seg_h);
+        seg_h = (int *)malloc(need * sizeof(int));
+        seg_hcap = seg_h ? need : 0;
+        if (!seg_h) return -1;
+    }
+    int *cnt = seg_h + 3 * rows + 1;  // [g_moe_n] per-token counts, scratch
+    memset(cnt, 0, (size_t)g_moe_n * sizeof(int));
+    for (int r = 0; r < rows; ++r) {
+        if (rowidx[r] < 0 || rowidx[r] >= g_moe_n) return -2;
+        cnt[rowidx[r]]++;
+    }
+    int nu = 0;
+    for (int t = 0; t < g_moe_n; ++t) nu += cnt[t] > 0;
+    int *ord = seg_h, *start = seg_h + rows, *tok = seg_h + rows + nu + 1;
+    // Starts in token order; `cnt` becomes each token's write cursor.
+    int u = 0, at = 0;
+    for (int t = 0; t < g_moe_n; ++t) {
+        if (!cnt[t]) continue;
+        start[u] = at;
+        tok[u] = t;
+        const int c = cnt[t];
+        cnt[t] = at;
+        at += c;
+        ++u;
+    }
+    start[nu] = at;
+    for (int r = 0; r < rows; ++r) ord[cnt[rowidx[r]]++] = r;
+    const size_t segn = (size_t)rows + 2 * (size_t)nu + 1;
+    if (PF_GROW(g_ex_seg, g_ex_segcap, segn * sizeof(int)) ||
+        cudaMemcpyAsync(g_ex_seg, seg_h, segn * sizeof(int), cudaMemcpyHostToDevice, g_stream) !=
+            cudaSuccess) {
+        return -1;
+    }
+    const size_t un = (size_t)nu * hidden;
+    wg_segment_add<<<(unsigned)((un + 255) / 256), 256, 0, g_stream>>>(g_ex_y, g_ex_w, g_ex_seg,
+                                                                       rows, nu, g_mo, hidden);
     // The host's index and weight arrays are pageable and may be freed when this
     // returns, and the next group reuses the device buffers: finish here.
     return (int)cudaStreamSynchronize(g_stream);
@@ -4333,6 +4389,9 @@ void wg_moe_release(void) {
     if (g_ex_idx) cudaFree(g_ex_idx);
     g_ex_idx = NULL;
     g_ex_idxcap = 0;
+    if (g_ex_seg) cudaFree(g_ex_seg);
+    g_ex_seg = NULL;
+    g_ex_segcap = 0;
     g_moe_n = 0;
 }
 

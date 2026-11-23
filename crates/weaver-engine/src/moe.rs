@@ -964,9 +964,11 @@ pub fn moe_block(
     }
 
     // Arrival order: `next_ready` returns whichever expert's bytes landed first,
-    // so compute overlaps the reads still in flight. The accumulation is
-    // order-independent, so this changes the schedule and not the arithmetic —
-    // `q4_experts_match_their_dequantized_f32_equivalents` still pins the values.
+    // so compute overlaps the reads still in flight. Float sums depend on their
+    // order, so this changes the last bits from run to run; with the pager in
+    // request order (`WEAVER_DETERMINISTIC=1`) the order, and the bits, are
+    // fixed. Grouping does not matter either way: each token's experts are
+    // added one at a time in hand-out order however the groups fall.
     let mut remaining = wanted.clone();
     // A prefill-sized batch: everything that has landed goes to the card as one
     // grouped launch, then whatever landed meanwhile, until the layer is done.
