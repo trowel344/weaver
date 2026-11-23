@@ -251,6 +251,7 @@ if this lands.
 | **P2-8** | The real 16B target (V2-C, M4) | ≥70% of the resident baseline | never run | blocked — the checkpoint is not on this disk |
 | **P2-9** | The KV tier's record loss on an interrupted `take` | no record is ever destroyed | **data loss** | open — a real bug, fix staged |
 | **P2-10** | The CUDA layer is single-caller: process-global staging buffers (`g_x`, `h_x`, prefill and expert scratch) and state that spans calls | GPU tests pass with the harness's default parallelism | segfaults in parallel (2/2, a `memcpy` in `wg_attn_decode`); serial is green | open — `gate.sh` runs the suite serially, which is the engine's real contract (one compute thread per process); the fix is per-caller staging |
+| **P2-11** | Device decode is not bit-reproducible: the same build on the same teacher-forced input gives a different top-1 token at 6-8 of 64 steps run to run (first at step 2; max NLL diff 0.39-0.46; measured on the synthetic near-tie stream, 2026-11-23) | two runs of one build agree exactly | differs run to run (pre-dates v2 HEAD; not a cross-build regression) | open — likely an order-dependent float reduction (atomic scatter-add / arrival-order expert sums on the device path); fix with a fixed-order reduction and a determinism test |
 
 ### Notes on individual items
 
