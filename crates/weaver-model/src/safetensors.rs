@@ -21,6 +21,8 @@ pub enum DType {
     I8,
     U8,
     I32,
+    /// OCP FP8 E4M3 (`F8_E4M3`): NVFP4 block scales and MXFP8 values.
+    F8E4M3,
     Unknown,
 }
 
@@ -33,6 +35,7 @@ impl DType {
             "I8" => DType::I8,
             "U8" => DType::U8,
             "I32" => DType::I32,
+            "F8_E4M3" => DType::F8E4M3,
             _ => DType::Unknown,
         }
     }
@@ -159,6 +162,48 @@ impl SafeTensors {
 
     pub fn dtype(&self, name: &str) -> Option<DType> {
         self.tensors.get(name).map(|t| t.dtype)
+    }
+
+    /// Bytes `[offset, offset + out.len())` of tensor `name`, verbatim. The
+    /// caller interprets them; used for packed formats (NVFP4/MXFP8 experts)
+    /// read one expert at a time, so a 19.5 GB file is never resident.
+    pub fn read_raw_at(&self, name: &str, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor '{name}'")))?;
+        if offset + out.len() as u64 > info.end - info.begin {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name}: read past the tensor's end"),
+            ));
+        }
+        self.file.read_exact_at(out, self.data_start + info.begin + offset)
+    }
+
+    /// A BF16 tensor's raw 16-bit words, without widening to f32.
+    pub fn read_bf16_raw(&self, name: &str) -> io::Result<Vec<u16>> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor '{name}'")))?;
+        if info.dtype != DType::Bf16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name}: expected BF16, found {:?}", info.dtype),
+            ));
+        }
+        let n = ((info.end - info.begin) / 2) as usize;
+        let mut out = vec![0u16; n];
+        // SAFETY: u16 has no invalid bit patterns; the slice covers exactly `out`.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 2) };
+        self.file.read_exact_at(bytes, self.data_start + info.begin)?;
+        if cfg!(target_endian = "big") {
+            for w in out.iter_mut() {
+                *w = u16::from_le(*w);
+            }
+        }
+        Ok(out)
     }
 
     /// Read an integer tensor verbatim.

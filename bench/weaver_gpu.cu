@@ -5112,3 +5112,167 @@ static void wg_rs_release(void) {
     }
     g_rs_n = 0;
 }
+
+// --- Inkling 2 experts: NVFP4 / MXFP8 GEMV, the author's encoding as stored ---
+//
+// One call runs a whole routed-MoE application for one token: the gate/up
+// projection of every selected expert, the capped SwiGLU, the down projection,
+// and the sum. The weights are read in the checkpoint's own packing and
+// expanded inside the dot product, so nothing is re-rounded:
+//
+// * NVFP4: E2M1 nibbles, low nibble first (bit 3 = sign), one E4M3 scale per
+//   16 inputs, and a per-expert outer scale (`amax / denominator`, in `o13`/`o2`).
+// * MXFP8: E4M3 values, one UE8M0 power-of-two scale per 32 inputs.
+//
+// A warp owns a row and strides over its scale blocks. The sum over experts
+// runs in the caller's order, so the result does not depend on scheduling.
+
+extern "C" {
+
+typedef struct {
+    const uint8_t *p13, *s13, *p2, *s2;
+    float o13, o2, w;
+} WgInkExpert;
+
+}
+
+__constant__ float c_ink_fp4[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+
+__device__ __forceinline__ float ink_e4m3(uint32_t b) {
+    uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    float v = e ? ldexpf(1.0f + (float)m * 0.125f, (int)e - 7) : ldexpf((float)m * 0.125f, -6);
+    if (e == 15u && m == 7u) v = __int_as_float(0x7fc00000);
+    return (b & 0x80u) ? -v : v;
+}
+
+// out[e * rows + r] = sum_c W_e[r, c] * x_e[c]; `which` selects w13 (0) or w2 (1);
+// x is shared (`x_stride == 0`) or one row per expert.
+__global__ void ink_gemv_kernel(int fmt, const WgInkExpert *tab, int which, int rows, int cols,
+                                const float *x, int x_stride, float *out) {
+    int e = blockIdx.y;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    const WgInkExpert t = tab[e];
+    const uint8_t *p = which ? t.p2 : t.p13;
+    const uint8_t *s = which ? t.s2 : t.s13;
+    const float *xe = x + (size_t)e * x_stride;
+    float acc = 0.0f;
+    if (fmt == 0) {
+        int nb = cols / 16;
+        const uint8_t *pr = p + (size_t)r * (cols / 2);
+        const uint8_t *sr = s + (size_t)r * nb;
+        for (int b = lane; b < nb; b += 32) {
+            uint2 q = *reinterpret_cast<const uint2 *>(pr + b * 8);
+            const float *xb = xe + b * 16;
+            float blk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                uint32_t wq = (k < 2 ? q.x : q.y) >> ((k & 1) * 16);
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    uint32_t nib = (wq >> (4 * j)) & 15u;
+                    blk += c_ink_fp4[nib] * xb[k * 4 + j];
+                }
+            }
+            acc += ink_e4m3(sr[b]) * blk;
+        }
+        acc *= which ? t.o2 : t.o13;
+    } else {
+        int nb = cols / 32;
+        const uint8_t *pr = p + (size_t)r * cols;
+        const uint8_t *sr = s + (size_t)r * nb;
+        for (int b = lane; b < nb; b += 32) {
+            const uint4 *q4 = reinterpret_cast<const uint4 *>(pr + b * 32);
+            const float *xb = xe + b * 32;
+            float blk = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                uint4 q = q4[h];
+                uint32_t wv[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        blk += ink_e4m3((wv[k] >> (8 * j)) & 255u) * xb[h * 16 + k * 4 + j];
+                    }
+                }
+            }
+            acc += exp2f((float)sr[b] - 127.0f) * blk;
+        }
+    }
+    acc = wg_warp_reduce(acc);
+    if (lane == 0) out[(size_t)e * rows + r] = acc;
+}
+
+// act[e, j] = cg tanh(g/cg) sigmoid(g) * cu tanh(u/cu) * w_e, rows interleaved g, u.
+__global__ void ink_act_kernel(const WgInkExpert *tab, int n, int inter, const float *gu, float gc,
+                               float uc, float *act) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * inter) return;
+    int e = i / inter, j = i % inter;
+    float g = gu[(size_t)e * 2 * inter + 2 * j], u = gu[(size_t)e * 2 * inter + 2 * j + 1];
+    float sg = 1.0f / (1.0f + expf(-g));
+    act[i] = gc * tanhf(g / gc) * sg * (uc * tanhf(u / uc)) * tab[e].w;
+}
+
+__global__ void ink_sum_kernel(int n, int d, const float *y, float *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    float s = 0.0f;
+    for (int e = 0; e < n; e++) s += y[(size_t)e * d + i];
+    out[i] = s;
+}
+
+static WgInkExpert *d_ink_tab = NULL;
+static int d_ink_tabcap = 0;
+static float *d_ink_gu = NULL, *d_ink_act = NULL, *d_ink_y = NULL;
+static size_t d_ink_cap = 0;
+
+extern "C" {
+
+int wg_ink_moe(int fmt, const WgInkExpert *tab_host, int n, int d, int inter, float gc, float uc,
+               const float *x_host, float *out_host) {
+    if (n <= 0 || d <= 0 || inter <= 0) return -1;
+    if (wg_begin(d, d, x_host) != 0) return -1;
+    if (d_ink_tabcap < n) {
+        if (d_ink_tab) cudaFree(d_ink_tab);
+        if (cudaMalloc((void **)&d_ink_tab, (size_t)n * sizeof(WgInkExpert)) != cudaSuccess) {
+            d_ink_tab = NULL;
+            d_ink_tabcap = 0;
+            return -1;
+        }
+        d_ink_tabcap = n;
+    }
+    size_t need = (size_t)n * (size_t)(2 * inter > d ? 2 * inter : d);
+    if (d_ink_cap < need) {
+        cudaFree(d_ink_gu);
+        cudaFree(d_ink_act);
+        cudaFree(d_ink_y);
+        d_ink_gu = d_ink_act = d_ink_y = NULL;
+        d_ink_cap = 0;
+        if (cudaMalloc((void **)&d_ink_gu, need * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&d_ink_act, need * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&d_ink_y, need * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return -1;
+        }
+        d_ink_cap = need;
+    }
+    if (cudaMemcpyAsync(d_ink_tab, tab_host, (size_t)n * sizeof(WgInkExpert), cudaMemcpyHostToDevice,
+                        g_stream) != cudaSuccess)
+        return -1;
+    int rows13 = 2 * inter;
+    dim3 g1((rows13 + 7) / 8, n);
+    ink_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_ink_tab, 0, rows13, d, g_x, 0, d_ink_gu);
+    ink_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_ink_tab, n, inter, d_ink_gu, gc, uc,
+                                                                  d_ink_act);
+    dim3 g2((d + 7) / 8, n);
+    ink_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_ink_tab, 1, d, inter, d_ink_act, inter, d_ink_y);
+    ink_sum_kernel<<<(d + 255) / 256, 256, 0, g_stream>>>(n, d, d_ink_y, g_out);
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    return wg_finish((size_t)d, out_host);
+}
+
+}  // extern "C"

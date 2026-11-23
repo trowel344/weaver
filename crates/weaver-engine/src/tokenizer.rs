@@ -143,19 +143,163 @@ pub fn split_pieces(s: &str) -> Vec<&str> {
             }
             if j == i {
                 j = i + 1; // unreachable in practice, but never loop forever
-            } else if j < n {
-                if let Some(p) = (i..j).find(|&k| matches!(cs[k].1, '\r' | '\n')) {
-                    let mut e = p + 1;
-                    while e < j && matches!(cs[e].1, '\r' | '\n') {
-                        e += 1;
-                    }
-                    j = e;
-                }
+            } else if let Some(last) = (i..j).rev().find(|&k| matches!(cs[k].1, '\r' | '\n')) {
+                // `\s*[\r\n]+`: greedy, then backtracked to the last newline.
+                j = last + 1;
+            } else if j < n && j - i >= 2 {
+                // `\s+(?!\S)`: a run before a word leaves its last space to the
+                // word, which then takes it as its prefix (`"  x"` is `" "`, `" x"`).
+                j -= 1;
             }
         }
 
         let end = cs.get(j).map(|&(b, _)| b).unwrap_or(s.len());
         out.push(&s[start..end]);
+        i = j;
+    }
+    out
+}
+
+/// Which pre-tokenizer regex the file carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitKind {
+    /// GPT-2 / Qwen: contractions first, `[\p{L}\p{M}]+` words, one digit at a time.
+    Qwen,
+    /// GPT-4o (`o200k`): case-split words with contractions glued on, digits in
+    /// threes, punctuation runs that keep a trailing `/` or newline.
+    O200k,
+}
+
+impl SplitKind {
+    /// Chosen from the `Split` pattern in the file: only the o200k shape
+    /// distinguishes upper- from lower-case letter classes.
+    fn from_json(j: &Json) -> SplitKind {
+        fn find(j: &Json) -> Option<String> {
+            match j {
+                Json::Obj(kv) => {
+                    if let Some(Json::Str(r)) = j.get("pattern").and_then(|p| p.get("Regex")) {
+                        return Some(r.clone());
+                    }
+                    kv.iter().find_map(|(_, v)| find(v))
+                }
+                Json::Arr(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        match j.get("pre_tokenizer").and_then(find) {
+            Some(r) if r.contains(r"\p{Lu}") && r.contains(r"\p{Ll}") => SplitKind::O200k,
+            _ => SplitKind::Qwen,
+        }
+    }
+}
+
+fn is_letter(c: char) -> bool {
+    c.is_alphabetic() && !is_mark(c)
+}
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`: a letter that is not lower case, or a mark.
+fn is_upperish(c: char) -> bool {
+    (is_letter(c) && !c.is_lowercase()) || is_mark(c)
+}
+
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`: a letter that is not upper case, or a mark.
+fn is_lowerish(c: char) -> bool {
+    (is_letter(c) && !c.is_uppercase()) || is_mark(c)
+}
+
+/// Split the way the o200k regex does:
+/// `[^\r\n\p{L}\p{N}]?[U]*[L]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// `|[^\r\n\p{L}\p{N}]?[U]+[L]*(?i:...)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*`
+/// `|\s*[\r\n]+|\s+(?!\S)|\s+`, alternatives in order with the regex's
+/// greedy-then-backtrack semantics.
+pub fn split_pieces_o200k(s: &str) -> Vec<&str> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let n = cs.len();
+    let ch = |k: usize| cs[k].1;
+    let run = |k: usize, f: &dyn Fn(char) -> bool| -> usize {
+        let mut e = k;
+        while e < n && f(cs[e].1) {
+            e += 1;
+        }
+        e - k
+    };
+    let contraction = |k: usize| -> usize {
+        if k >= n || ch(k) != '\'' {
+            return 0;
+        }
+        let tail: String = cs[k..(k + 3).min(n)].iter().map(|&(_, c)| c.to_ascii_lowercase()).collect();
+        CONTRACTIONS.iter().find(|p| tail.starts_with(**p)).map_or(0, |p| p.chars().count())
+    };
+    let prefix_ok = |c: char| !matches!(c, '\r' | '\n') && !is_letter(c) && !c.is_numeric();
+    // Alternatives 1 and 2 from start `k`.
+    let word = |k: usize, upper_first: bool| -> Option<usize> {
+        if k >= n {
+            return None;
+        }
+        let a_max = run(k, &is_upperish);
+        let end = if upper_first {
+            if a_max == 0 {
+                return None;
+            }
+            k + a_max + run(k + a_max, &is_lowerish)
+        } else {
+            let mut found = None;
+            for a in (0..=a_max).rev() {
+                let l = run(k + a, &is_lowerish);
+                if l >= 1 {
+                    found = Some(k + a + l);
+                    break;
+                }
+            }
+            found?
+        };
+        Some(end + contraction(end))
+    };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let c = ch(i);
+        let mut j = None;
+        for upper_first in [false, true] {
+            if j.is_some() {
+                break;
+            }
+            if prefix_ok(c) {
+                j = word(i + 1, upper_first);
+            }
+            if j.is_none() {
+                j = word(i, upper_first);
+            }
+        }
+        if j.is_none() && c.is_numeric() {
+            j = Some(i + run(i, &|c: char| c.is_numeric()).min(3));
+        }
+        if j.is_none() {
+            let punct = |c: char| !c.is_whitespace() && !is_letter(c) && !c.is_numeric();
+            for k in [if c == ' ' { Some(i + 1) } else { None }, Some(i)].into_iter().flatten() {
+                let p = if k < n { run(k, &punct) } else { 0 };
+                if p >= 1 {
+                    let e = k + p;
+                    j = Some(e + run(e, &|c: char| matches!(c, '\r' | '\n' | '/')));
+                    break;
+                }
+            }
+        }
+        if j.is_none() && c.is_whitespace() {
+            let r = run(i, &|c: char| c.is_whitespace());
+            if let Some(last) = (i..i + r).rev().find(|&k| matches!(ch(k), '\r' | '\n')) {
+                j = Some(last + 1);
+            } else if i + r == n {
+                j = Some(n);
+            } else if r >= 2 {
+                j = Some(i + r - 1);
+            } else {
+                j = Some(i + r);
+            }
+        }
+        let j = j.unwrap_or(i + 1).max(i + 1);
+        let end = cs.get(j).map(|&(b, _)| b).unwrap_or(s.len());
+        out.push(&s[cs[i].0..end]);
         i = j;
     }
     out
@@ -169,8 +313,13 @@ pub struct Tokenizer {
     byte_id: [u32; 256],
     /// Added tokens, longest first, matched before BPE.
     special: Vec<(String, u32)>,
-    /// Stop tokens: `<|im_end|>` and `<|endoftext|>` when the file has them.
+    /// Stop tokens: `<|im_end|>` and `<|endoftext|>` when the file has them,
+    /// and `tokenizer_config.json`'s `eos_token`.
     pub eos: Vec<u32>,
+    split: SplitKind,
+    /// `ignore_merges`: a piece that is itself in the vocabulary is one token.
+    ignore_merges: bool,
+    byte_char: [char; 256],
 }
 
 impl Tokenizer {
@@ -185,8 +334,15 @@ impl Tokenizer {
         }
         for path in candidates {
             if let Ok(text) = std::fs::read_to_string(&path) {
-                return Self::from_json(&text)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())));
+                let mut tk = Self::from_json(&text)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
+                let cfg = path.with_file_name("tokenizer_config.json");
+                if let Some(j) = std::fs::read_to_string(cfg).ok().and_then(|t| Json::parse(&t).ok()) {
+                    if let Some(eos) = j.get("eos_token").and_then(|e| e.as_str().or_else(|| e.get("content").and_then(|c| c.as_str()))) {
+                        tk.add_eos(eos);
+                    }
+                }
+                return Ok(tk);
             }
         }
         Err(io::Error::new(io::ErrorKind::NotFound, format!("no tokenizer.json under {}", dir.display())))
@@ -230,6 +386,9 @@ impl Tokenizer {
             byte_id: [0; 256],
             special,
             eos: Vec::new(),
+            split: SplitKind::from_json(&j),
+            ignore_merges: matches!(model.get("ignore_merges"), Some(Json::Bool(true))),
+            byte_char: enc,
         };
 
         for b in 0..256usize {
@@ -299,6 +458,26 @@ impl Tokenizer {
         Ok(tk)
     }
 
+    /// Add `content` (an added token or a vocabulary entry) to the stop set.
+    pub fn add_eos(&mut self, content: &str) {
+        let id = self.special.iter().find(|(c, _)| c == content).map(|&(_, id)| id).or_else(|| self.vocab.get(content).copied());
+        if let Some(id) = id {
+            if !self.eos.contains(&id) {
+                self.eos.push(id);
+            }
+        }
+    }
+
+    /// Whether `id` is an added (control) token.
+    pub fn is_special(&self, id: u32) -> bool {
+        self.special.iter().any(|&(_, s)| s == id)
+    }
+
+    /// The id of an added token, by its text.
+    pub fn special_id(&self, content: &str) -> Option<u32> {
+        self.special.iter().find(|(c, _)| c == content).map(|&(_, id)| id)
+    }
+
     pub fn vocab_len(&self) -> usize {
         self.id_bytes.len()
     }
@@ -330,7 +509,11 @@ impl Tokenizer {
                     break;
                 }
             }
-            for piece in split_pieces(&rest[..end]) {
+            let pieces = match self.split {
+                SplitKind::Qwen => split_pieces(&rest[..end]),
+                SplitKind::O200k => split_pieces_o200k(&rest[..end]),
+            };
+            for piece in pieces {
                 out.extend(self.bpe(piece));
             }
             rest = &rest[end..];
@@ -339,6 +522,12 @@ impl Tokenizer {
     }
 
     fn bpe(&self, piece: &str) -> Vec<u32> {
+        if self.ignore_merges {
+            let mapped: String = piece.bytes().map(|b| self.byte_char[b as usize]).collect();
+            if let Some(&id) = self.vocab.get(&mapped) {
+                return vec![id];
+            }
+        }
         let mut ids: Vec<u32> = piece.bytes().map(|b| self.byte_id[b as usize]).collect();
         while ids.len() > 1 {
             // Lowest-rank pair, then merge every occurrence of it, as BPE does.

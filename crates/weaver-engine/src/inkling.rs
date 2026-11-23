@@ -1,0 +1,1458 @@
+//! The depth-mixed decoder family (Thinking Machines' Inkling 2 text model,
+//! `inkling2` / `inkling2_loop`).
+//!
+//! It shares little with the rest of the engine's layer shape, so it is its own
+//! model rather than a set of flags on [`crate::model::Model`]:
+//!
+//! * **Depth mixing instead of a residual sum.** Every `n_layers_per_attn_res_block`
+//!   layers the running residual is sealed into a *block*; each attention and
+//!   MoE input is a softmax mixture over the blocks so far, scored by a learned
+//!   per-layer query (`residual_mix`). Full-attention layers mix three streams,
+//!   one each for Q, K and V.
+//! * **Short causal convolutions** (width 4) after attention, after the MoE, and
+//!   on K and V; the full layers' K/V taps are generated per token.
+//! * **Attention**: GQA with L2-clipped Q/K, RMS-normalised V, a learned
+//!   relative-position bias over 1024 distances, a per-head *sink* logit with a
+//!   zero value, a sigmoid output gate, and length scaling of Q on full layers.
+//!   Local layers see a 1024-token window.
+//! * **MoE**: sigmoid router with a selection-only correction bias, top-8 of 128,
+//!   normalised and scaled by `route_scale`; capped SwiGLU
+//!   (`cg·tanh(g/cg)·σ(g) · cu·tanh(u/cu)`). Experts are carried in the author's
+//!   NVFP4 / MXFP8 encoding and expanded inside the dot product — nothing is
+//!   re-rounded (the P2-1b principle).
+//! * **A loop**: layers `core_start..core_end` run `num_passes` times with
+//!   shared weights; each later pass restarts from the state that entered the
+//!   core and reads the previous pass only through low-rank *message
+//!   controllers*.
+//!
+//! Everything is read from `config.json`; the family is recognised by its
+//! fields, not by a name. The semantics are transcribed from NVIDIA NeMo
+//! Automodel's eager reference; `bench/ref_inkling2.py` is an independent f32
+//! transcription the tests compare against.
+//!
+//! Decode is incremental: per (layer, pass) the engine keeps the attention KV
+//! (a ring of `window` rows on local layers) and three rows of convolution
+//! history for each of the four convolutions. The depth mixture is per token,
+//! so it needs no cross-token state.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use weaver_model::json::Json;
+use weaver_model::safetensors::{DType, SafeTensors};
+
+use crate::math::{bf16_to_f32, dot, threads};
+
+fn bad(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct LoopCfg {
+    pub start: usize,
+    pub end: usize,
+    pub passes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct InkConfig {
+    pub hidden: usize,
+    pub n_layers: usize,
+    pub vocab: usize,
+    pub unpadded_vocab: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub local_heads: usize,
+    pub local_kv_heads: usize,
+    pub local_head_dim: usize,
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    pub window: usize,
+    pub local: Vec<bool>,
+    pub block: usize,
+    pub normalize_values: bool,
+    pub eps: f32,
+    pub value_norm: bool,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    pub conv_width: usize,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub inter: usize,
+    pub gate_cap: f32,
+    pub up_cap: f32,
+    pub route_scale: f32,
+    pub gate_bias: bool,
+    pub softcap: f32,
+    pub max_ctx: usize,
+    pub looped: Option<LoopCfg>,
+    pub eos: Vec<u32>,
+}
+
+impl InkConfig {
+    /// `Ok(None)` when `dir` is a checkpoint of some other family.
+    pub fn from_dir(dir: &Path) -> io::Result<Option<InkConfig>> {
+        let text = std::fs::read_to_string(dir.join("config.json"))?;
+        let j = Json::parse(&text).map_err(bad)?;
+        Self::from_json(&j).map_err(bad)
+    }
+
+    pub fn from_json(j: &Json) -> Result<Option<InkConfig>, String> {
+        let t = j.get("text_config").unwrap_or(j);
+        // The family is its fields: depth-mixing blocks and a learned
+        // relative-position width. Nothing else in the engine has either.
+        if t.get("n_layers_per_attn_res_block").is_none() || t.get("d_rel").is_none() {
+            return Ok(None);
+        }
+        let u = |k: &str| -> Result<usize, String> {
+            t.get(k).and_then(|v| v.as_usize()).ok_or_else(|| format!("config: missing {k}"))
+        };
+        let uo = |k: &str, d: usize| t.get(k).and_then(|v| v.as_usize()).unwrap_or(d);
+        let f = |k: &str| -> Result<f32, String> {
+            t.get(k).and_then(|v| v.as_f64()).map(|v| v as f32).ok_or_else(|| format!("config: missing {k}"))
+        };
+        let b = |k: &str, d: bool| match t.get(k) {
+            Some(Json::Bool(v)) => *v,
+            _ => d,
+        };
+        let n_layers = u("num_hidden_layers")?;
+        let mut local = vec![false; n_layers];
+        for v in t.get("local_layer_ids").and_then(|a| a.as_array()).unwrap_or(&[]) {
+            let i = v.as_usize().ok_or("config: bad local_layer_ids")?;
+            if i >= n_layers {
+                return Err("config: local_layer_ids out of range".into());
+            }
+            local[i] = true;
+        }
+        let heads = u("num_attention_heads")?;
+        let kv_heads = u("num_key_value_heads")?;
+        let head_dim = u("head_dim")?;
+        let looped = match t.get("loop_config") {
+            Some(l @ Json::Obj(_)) => {
+                let g = |k: &str| l.get(k).and_then(|v| v.as_usize()).ok_or_else(|| format!("loop_config: missing {k}"));
+                let lc = LoopCfg { start: g("core_start")?, end: g("core_end")?, passes: g("num_passes")? };
+                if !(lc.start < lc.end && lc.end <= n_layers && lc.passes >= 1) {
+                    return Err("loop_config: bad core range".into());
+                }
+                Some(lc)
+            }
+            _ => None,
+        };
+        let mut eos = Vec::new();
+        for src in [j.get("eos_token_id"), t.get("eos_token_id")] {
+            match src {
+                Some(Json::Num(n)) => eos.push(*n as u32),
+                Some(Json::Arr(a)) => eos.extend(a.iter().filter_map(|v| v.as_u64()).map(|v| v as u32)),
+                _ => {}
+            }
+        }
+        eos.dedup();
+        let vocab = u("vocab_size")?;
+        let cfg = InkConfig {
+            hidden: u("hidden_size")?,
+            n_layers,
+            vocab,
+            unpadded_vocab: uo("unpadded_vocab_size", vocab),
+            heads,
+            kv_heads,
+            head_dim,
+            local_heads: uo("swa_num_attention_heads", heads),
+            local_kv_heads: uo("swa_num_key_value_heads", kv_heads),
+            local_head_dim: uo("swa_head_dim", head_dim),
+            d_rel: u("d_rel")?,
+            rel_extent: u("rel_extent")?,
+            window: u("sliding_window_size")?,
+            local,
+            block: u("n_layers_per_attn_res_block")?,
+            normalize_values: b("attn_res_normalize_values", true),
+            eps: f("rms_norm_eps")?,
+            value_norm: b("use_value_norm_no_gamma", true),
+            qk_clip: f("qk_l2_clip_threshold")?,
+            rel_clip: f("rel_l2_clip_threshold")?,
+            log_floor: f("log_scaling_n_floor")?,
+            log_alpha: f("log_scaling_alpha")?,
+            conv_width: u("sconv_kernel_size")?,
+            n_experts: u("n_routed_experts")?,
+            top_k: u("num_experts_per_tok")?,
+            inter: u("intermediate_size")?,
+            gate_cap: f("mlp_gate_softcap")?,
+            up_cap: f("mlp_up_softcap")?,
+            route_scale: f("route_scale")?,
+            gate_bias: b("use_gate_bias", true),
+            softcap: t.get("final_logit_softcapping").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            max_ctx: uo("model_max_length", uo("max_position_embeddings", 1 << 20)),
+            looped,
+            eos,
+        };
+        if cfg.block == 0 || cfg.conv_width == 0 || cfg.top_k == 0 || cfg.top_k > cfg.n_experts {
+            return Err("config: degenerate depth block, conv width or top-k".into());
+        }
+        Ok(Some(cfg))
+    }
+
+    /// Layer applications in execution order: `(layer, pass)`.
+    pub fn schedule(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        match &self.looped {
+            None => out.extend((0..self.n_layers).map(|i| (i, 0))),
+            Some(l) => {
+                out.extend((0..l.start).map(|i| (i, 0)));
+                for p in 0..l.passes {
+                    out.extend((l.start..l.end).map(|i| (i, p)));
+                }
+                out.extend((l.end..self.n_layers).map(|i| (i, 0)));
+            }
+        }
+        out
+    }
+
+    fn geom(&self, layer: usize) -> (usize, usize, usize) {
+        if self.local[layer] {
+            (self.local_heads, self.local_kv_heads, self.local_head_dim)
+        } else {
+            (self.heads, self.kv_heads, self.head_dim)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weights
+// ---------------------------------------------------------------------------
+
+/// A bf16 projection `[rows, cols]`, mirrored on the GPU when one is present.
+pub struct Lin {
+    pub w: Vec<u16>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl Lin {
+    pub fn mv(&self, x: &[f32], out: &mut [f32]) {
+        debug_assert_eq!(x.len(), self.cols);
+        if crate::gpu::gemv_bf16(&self.w, self.rows, self.cols, x, None, out) {
+            return;
+        }
+        bf16_matvec(&self.w, self.rows, self.cols, x, &mut out[..self.rows]);
+    }
+
+    pub fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0; self.rows];
+        self.mv(x, &mut out);
+        out
+    }
+}
+
+/// Host bf16 matvec, split over rows. Narrow rows go one per dot; the widening
+/// happens 1 KiB at a time on the stack.
+fn bf16_matvec(w: &[u16], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    let row = |r: usize| -> f32 {
+        let src = &w[r * cols..(r + 1) * cols];
+        let mut acc = 0.0f32;
+        let mut buf = [0.0f32; 256];
+        for (cs, xs) in src.chunks(256).zip(x.chunks(256)) {
+            for (b, h) in buf.iter_mut().zip(cs) {
+                *b = bf16_to_f32(*h);
+            }
+            acc += dot(&buf[..cs.len()], xs);
+        }
+        acc
+    };
+    let nt = threads().max(1);
+    if rows * cols < (1 << 17) || nt == 1 {
+        for (r, o) in out.iter_mut().enumerate() {
+            *o = row(r);
+        }
+        return;
+    }
+    let chunk = rows.div_ceil(nt);
+    std::thread::scope(|s| {
+        for (ci, part) in out.chunks_mut(chunk).enumerate() {
+            let row = &row;
+            s.spawn(move || {
+                for (k, o) in part.iter_mut().enumerate() {
+                    *o = row(ci * chunk + k);
+                }
+            });
+        }
+    });
+}
+
+/// A width-W causal convolution.
+pub enum Conv {
+    /// `w[c * W + j]`, oldest tap first (conv1d order).
+    Static { w: Vec<f32>, channels: usize },
+    /// Lag-indexed taps: `static_w[lag * C + c] + proj(dyn)[head * W + lag]`.
+    Dynamic { static_w: Vec<f32>, proj: Lin, channels: usize, heads: usize },
+}
+
+impl Conv {
+    fn channels(&self) -> usize {
+        match self {
+            Conv::Static { channels, .. } | Conv::Dynamic { channels, .. } => *channels,
+        }
+    }
+
+    /// `hist` holds the previous `W - 1` inputs, oldest first, `C` each; it is
+    /// advanced by one row. `dynamic` is the generating input for dynamic taps.
+    fn step(&self, x: &[f32], hist: &mut [f32], width: usize, dynamic: Option<&[f32]>) -> Vec<f32> {
+        let c = self.channels();
+        let h = width - 1;
+        // lagged(l) = x_{t-l}: lag 0 is the current input, lag l >= 1 is
+        // hist[(h - l) * C ..].
+        let lag = |l: usize, i: usize| -> f32 { if l == 0 { x[i] } else { hist[(h - l) * c + i] } };
+        let mut out = vec![0.0f32; c];
+        match self {
+            Conv::Static { w, .. } => {
+                let scale = ((width + 1) as f32).powf(-0.5);
+                for i in 0..c {
+                    let mut f = 0.0f32;
+                    for j in 0..width {
+                        // tap j multiplies x_{t - (W - 1) + j}
+                        f += w[i * width + j] * lag(width - 1 - j, i);
+                    }
+                    out[i] = (x[i] + f) * scale;
+                }
+            }
+            Conv::Dynamic { static_w, proj, heads, .. } => {
+                let gen = proj.apply(dynamic.expect("dynamic taps need their input"));
+                let per = c / heads;
+                let scale = ((2 * width + 1) as f32).powf(-0.5);
+                for i in 0..c {
+                    let hd = i / per;
+                    let mut f = 0.0f32;
+                    for l in 0..width {
+                        f += lag(l, i) * (static_w[l * c + i] + gen[hd * width + l]);
+                    }
+                    out[i] = (x[i] + f) * scale;
+                }
+            }
+        }
+        if h > 0 {
+            hist.copy_within(c.., 0);
+            hist[(h - 1) * c..].copy_from_slice(x);
+        }
+        out
+    }
+}
+
+pub struct Controller {
+    down: Lin,
+    gain: Lin,
+    forget: Lin,
+}
+
+impl Controller {
+    fn apply(&self, dest: &[f32], msg: &[f32]) -> Vec<f32> {
+        let mut cat = rms(dest, None, 1e-6);
+        cat.extend(rms(msg, None, 1e-6));
+        let h = self.down.apply(&cat);
+        let g = self.gain.apply(&h);
+        let f = self.forget.apply(&h);
+        (0..dest.len()).map(|i| (1.0 - f[i].tanh()) * dest[i] + g[i].tanh() * msg[i]).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertFmt {
+    /// E2M1 nibbles (low first), E4M3 scale per 16, outer `amax / denominator`.
+    Nvfp4,
+    /// E4M3 values, UE8M0 scale per 32.
+    Mxfp8,
+}
+
+/// One layer's routed experts, read from the checkpoint an expert at a time.
+pub struct Experts {
+    fmt: ExpertFmt,
+    w13: String,
+    w2: String,
+    /// NVFP4 outer scales, per expert, for w13 and w2.
+    outer13: Vec<f32>,
+    outer2: Vec<f32>,
+    rows13: usize,
+    cols13: usize,
+    rows2: usize,
+    cols2: usize,
+}
+
+impl Experts {
+    fn block(&self) -> usize {
+        match self.fmt {
+            ExpertFmt::Nvfp4 => 16,
+            ExpertFmt::Mxfp8 => 32,
+        }
+    }
+
+    /// `(packed bytes, scale bytes)` of one expert's `rows x cols` matrix.
+    fn sizes(&self, rows: usize, cols: usize) -> (usize, usize) {
+        let packed = match self.fmt {
+            ExpertFmt::Nvfp4 => rows * cols / 2,
+            ExpertFmt::Mxfp8 => rows * cols,
+        };
+        (packed, rows * cols / self.block())
+    }
+
+    /// Bytes of one expert (both matrices, values and scales).
+    pub fn expert_bytes(&self) -> usize {
+        let (a, b) = self.sizes(self.rows13, self.cols13);
+        let (c, d) = self.sizes(self.rows2, self.cols2);
+        a + b + c + d
+    }
+}
+
+pub struct InkLayer {
+    local: bool,
+    boundary: bool,
+    /// `[nq * D]`; `None` on layer 0, which reads the partial block directly.
+    attn_q: Option<Vec<f32>>,
+    mlp_q: Vec<f32>,
+    /// One norm (local) or three (Q, K, V).
+    norms: Vec<Vec<f32>>,
+    mlp_norm: Vec<f32>,
+    wq: Lin,
+    wk: Lin,
+    wv: Lin,
+    wr: Lin,
+    wg: Lin,
+    ws: Lin,
+    wo: Lin,
+    /// `[d_rel * rel_extent]`
+    table: Vec<f32>,
+    rel_extent: usize,
+    qscale: Vec<f32>,
+    rscale: Vec<f32>,
+    kconv: Conv,
+    vconv: Conv,
+    attn_conv: Conv,
+    mlp_conv: Conv,
+    router: Lin,
+    router_bias: Vec<f32>,
+    pub experts: Experts,
+    /// attn, k, v, mlp — loop-core layers only.
+    ctrl: Option<[Controller; 4]>,
+}
+
+pub struct InkModel {
+    pub cfg: InkConfig,
+    pub dir: PathBuf,
+    st: Arc<SafeTensors>,
+    embed_name: String,
+    embed_norm: Vec<f32>,
+    pub layers: Vec<InkLayer>,
+    msg_q: Vec<f32>,
+    msg_kv_q: Vec<f32>,
+    output_q: Vec<f32>,
+    norm: Vec<f32>,
+    unembed: Lin,
+    on_gpu: bool,
+    /// Routed experts cached in VRAM, in their stored encoding.
+    gpu_experts: Option<std::sync::Mutex<GpuExperts>>,
+}
+
+/// The checkpoint's tensors, across shards.
+struct Ckpt {
+    files: Vec<Arc<SafeTensors>>,
+}
+
+impl Ckpt {
+    fn open(dir: &Path) -> io::Result<Ckpt> {
+        let mut names: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
+            .filter(|p| {
+                // The MTP draft head ships beside the text weights; it is not ours.
+                p.file_name().and_then(|n| n.to_str()).map_or(true, |n| !n.starts_with("mtp"))
+            })
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            return Err(bad(format!("no *.safetensors in {}", dir.display())));
+        }
+        let files = names.iter().map(|p| SafeTensors::open(p).map(Arc::new)).collect::<io::Result<_>>()?;
+        Ok(Ckpt { files })
+    }
+
+    fn file(&self, name: &str) -> io::Result<&Arc<SafeTensors>> {
+        self.files
+            .iter()
+            .find(|f| f.info(name).is_some())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("checkpoint has no '{name}'")))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.files.iter().any(|f| f.info(name).is_some())
+    }
+
+    fn f32(&self, name: &str) -> io::Result<Vec<f32>> {
+        self.file(name)?.read_f32(name)
+    }
+
+    fn lin(&self, name: &str) -> io::Result<Lin> {
+        let f = self.file(name)?;
+        let info = f.info(name).expect("present");
+        if info.shape.len() != 2 {
+            return Err(bad(format!("{name}: expected a matrix, shape {:?}", info.shape)));
+        }
+        let (rows, cols) = (info.shape[0], info.shape[1]);
+        let w = match info.dtype {
+            DType::Bf16 => f.read_bf16_raw(name)?,
+            _ => f.read_f32(name)?.into_iter().map(crate::math::f32_to_bf16).collect(),
+        };
+        Ok(Lin { w, rows, cols })
+    }
+}
+
+impl InkModel {
+    pub fn load(dir: &Path) -> io::Result<InkModel> {
+        let cfg = InkConfig::from_dir(dir)?.ok_or_else(|| bad("not a depth-mixed (Inkling 2) checkpoint"))?;
+        let ck = Ckpt::open(dir)?;
+        let p = "model.llm.";
+        let d = cfg.hidden;
+        let embed_name = format!("{p}embed.weight");
+        let st = ck.file(&embed_name)?.clone();
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            layers.push(Self::load_layer(&ck, &cfg, i)?);
+        }
+        let (msg_q, msg_kv_q) = if cfg.looped.is_some() {
+            (ck.f32(&format!("{p}middle_cycle_cross_pass_queries"))?, ck.f32(&format!("{p}middle_cycle_cross_pass_kv_queries"))?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let unembed = ck.lin(&format!("{p}unembed.weight"))?;
+        if unembed.cols != d || unembed.rows != cfg.vocab {
+            return Err(bad("unembed shape does not match the config"));
+        }
+        let mut m = InkModel {
+            embed_norm: ck.f32(&format!("{p}embed_norm.weight"))?,
+            output_q: ck.f32(&format!("{p}attn_res.output_query"))?,
+            norm: ck.f32(&format!("{p}norm.weight"))?,
+            msg_q,
+            msg_kv_q,
+            unembed,
+            layers,
+            embed_name,
+            st,
+            dir: dir.to_path_buf(),
+            cfg,
+            on_gpu: false,
+            gpu_experts: None,
+        };
+        let gpu_on = std::env::var("WEAVER_GPU").map(|v| v != "0").unwrap_or(true);
+        if gpu_on {
+            m.on_gpu = m.upload_to_gpu();
+            if m.on_gpu && std::env::var("WEAVER_INK_GPU_EXPERTS").map_or(true, |v| v != "0") {
+                m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers).map(std::sync::Mutex::new);
+            }
+        }
+        Ok(m)
+    }
+
+    fn load_layer(ck: &Ckpt, cfg: &InkConfig, i: usize) -> io::Result<InkLayer> {
+        let p = format!("model.llm.layers.{i}.");
+        let a = format!("{p}attn.");
+        let local = cfg.local[i];
+        let (h, kvh, hd) = cfg.geom(i);
+        let d = cfg.hidden;
+        let nq = if local { 1 } else { 3 };
+        let attn_q = if i == 0 {
+            None
+        } else {
+            let q = ck.f32(&format!("model.llm.attn_res.attn_queries.{}", i - 1))?;
+            if q.len() != nq * d {
+                return Err(bad(format!("layer {i}: attention query has {} values, want {}", q.len(), nq * d)));
+            }
+            Some(q)
+        };
+        let norms = if local {
+            vec![ck.f32(&format!("{p}attn_norm.weight"))?]
+        } else {
+            vec![
+                ck.f32(&format!("{p}q_input_norm.weight"))?,
+                ck.f32(&format!("{p}k_input_norm.weight"))?,
+                ck.f32(&format!("{p}v_input_norm.weight"))?,
+            ]
+        };
+        let w = cfg.conv_width;
+        let static_conv = |name: &str, channels: usize| -> io::Result<Conv> {
+            let v = ck.f32(name)?;
+            if v.len() != channels * w {
+                return Err(bad(format!("{name}: {} taps, want {}", v.len(), channels * w)));
+            }
+            Ok(Conv::Static { w: v, channels })
+        };
+        let kv = kvh * hd;
+        let (kconv, vconv) = if local {
+            (static_conv(&format!("{a}k_sconv.weight"), kv)?, static_conv(&format!("{a}v_sconv.weight"), kv)?)
+        } else {
+            let dync = |which: &str| -> io::Result<Conv> {
+                Ok(Conv::Dynamic {
+                    static_w: ck.f32(&format!("{a}{which}_sconv.static_w"))?,
+                    proj: ck.lin(&format!("{a}{which}_sconv.weight_proj"))?,
+                    channels: kv,
+                    heads: kvh,
+                })
+            };
+            (dync("k")?, dync("v")?)
+        };
+        let ctrl = match &cfg.looped {
+            Some(l) if (l.start..l.end).contains(&i) => {
+                let c = |n: &str| -> io::Result<Controller> {
+                    Ok(Controller {
+                        down: ck.lin(&format!("{p}controllers.{n}.down_weight"))?,
+                        gain: ck.lin(&format!("{p}controllers.{n}.gain_weight"))?,
+                        forget: ck.lin(&format!("{p}controllers.{n}.forget_weight"))?,
+                    })
+                };
+                Some([c("attn")?, c("k")?, c("v")?, c("mlp")?])
+            }
+            _ => None,
+        };
+        let rel_extent = if local { cfg.window } else { cfg.rel_extent };
+        let table = ck.f32(&format!("{a}rel_logits_proj.proj"))?;
+        if table.len() != cfg.d_rel * rel_extent {
+            return Err(bad(format!("layer {i}: relative table has {} values", table.len())));
+        }
+        let e = format!("{p}mlp.experts.");
+        let w13 = format!("{e}w13_weight");
+        let w2 = format!("{e}w2_weight");
+        let f13 = ck.file(&w13)?;
+        let i13 = f13.info(&w13).expect("present").clone();
+        let i2 = ck.file(&w2)?.info(&w2).expect("present").clone();
+        let fmt = match i13.dtype {
+            DType::U8 => ExpertFmt::Nvfp4,
+            DType::F8E4M3 => ExpertFmt::Mxfp8,
+            other => return Err(bad(format!("{w13}: expert dtype {other:?} is not NVFP4 or MXFP8"))),
+        };
+        let widen = |c: usize| if fmt == ExpertFmt::Nvfp4 { c * 2 } else { c };
+        let (rows13, cols13) = (i13.shape[1], widen(i13.shape[2]));
+        let (rows2, cols2) = (i2.shape[1], widen(i2.shape[2]));
+        if rows13 != 2 * cfg.inter || cols13 != d || rows2 != d || cols2 != cfg.inter || i13.shape[0] != cfg.n_experts {
+            return Err(bad(format!("layer {i}: expert shapes {:?} / {:?} do not match the config", i13.shape, i2.shape)));
+        }
+        let (outer13, outer2) = if fmt == ExpertFmt::Nvfp4 {
+            let o = |n: &str| -> io::Result<Vec<f32>> {
+                let amax = ck.f32(&format!("{n}_amax"))?;
+                let den = ck.f32(&format!("{n}_outer_scale_denominator"))?;
+                let den = *den.first().ok_or_else(|| bad("empty outer-scale denominator"))?;
+                if !(den > 0.0) {
+                    return Err(bad("NVFP4 outer-scale denominator must be positive"));
+                }
+                Ok(amax.into_iter().map(|a| a / den).collect())
+            };
+            (o(&w13)?, o(&w2)?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(InkLayer {
+            local,
+            boundary: i % cfg.block == 0,
+            attn_q,
+            mlp_q: ck.f32(&format!("model.llm.attn_res.mlp_queries.{i}"))?,
+            norms,
+            mlp_norm: ck.f32(&format!("{p}mlp_norm.weight"))?,
+            wq: ck.lin(&format!("{a}wq_du.weight"))?,
+            wk: ck.lin(&format!("{a}wk_dv.weight"))?,
+            wv: ck.lin(&format!("{a}wv_dv.weight"))?,
+            wr: ck.lin(&format!("{a}wr_du.weight"))?,
+            wg: ck.lin(&format!("{a}gate_attn.weight"))?,
+            ws: ck.lin(&format!("{a}attn_sink_proj.weight"))?,
+            wo: ck.lin(&format!("{a}wo_ud.weight"))?,
+            table,
+            rel_extent,
+            qscale: ck.f32(&format!("{a}q_l2_clip.scale"))?,
+            rscale: ck.f32(&format!("{a}rel_l2_clip.scale"))?,
+            kconv,
+            vconv,
+            attn_conv: static_conv(&format!("{p}attn_sconv.weight"), d)?,
+            mlp_conv: static_conv(&format!("{p}mlp_sconv.weight"), d)?,
+            router: ck.lin(&format!("{p}mlp.gate.weight"))?,
+            router_bias: if ck.has(&format!("{p}mlp.gate.bias")) {
+                ck.f32(&format!("{p}mlp.gate.bias"))?
+            } else {
+                vec![0.0; cfg.n_experts]
+            },
+            experts: Experts { fmt, w13, w2, outer13, outer2, rows13, cols13, rows2, cols2 },
+            ctrl,
+        }
+        .check(cfg, h, hd))
+    }
+
+    /// Mirror every dense projection on the card at bf16. The experts stay on
+    /// the host: 14 GB of them do not fit an 8 GB card.
+    fn upload_to_gpu(&mut self) -> bool {
+        if !crate::gpu::init() {
+            return false;
+        }
+        let mut ok = crate::gpu::upload_bf16_raw(&self.unembed.w);
+        for l in &self.layers {
+            for lin in l.lins() {
+                ok &= crate::gpu::upload_bf16_raw(&lin.w);
+            }
+        }
+        ok
+    }
+
+    pub fn on_gpu(&self) -> bool {
+        self.on_gpu
+    }
+
+    /// `(slots, hits, misses, bytes uploaded)` of the VRAM expert cache.
+    pub fn expert_cache_stats(&self) -> Option<(usize, u64, u64, u64)> {
+        self.gpu_experts.as_ref().map(|g| {
+            let g = g.lock().expect("expert cache");
+            (g.pools.iter().map(|p| p.slots.len()).sum(), g.hits, g.misses, g.bytes)
+        })
+    }
+
+    pub fn n_params(&self) -> u64 {
+        let c = &self.cfg;
+        let dense: u64 = self.layers.iter().map(|l| l.lins().map(|x| x.w.len() as u64).sum::<u64>()).sum();
+        let experts = c.n_layers as u64 * c.n_experts as u64 * 3 * c.hidden as u64 * c.inter as u64;
+        dense + experts + 2 * c.vocab as u64 * c.hidden as u64
+    }
+
+    pub fn new_state(&self, ctx: usize) -> InkState {
+        let c = &self.cfg;
+        let sched = c.schedule();
+        let h = c.conv_width - 1;
+        let apps = sched
+            .iter()
+            .map(|&(i, _)| {
+                let (_, kvh, hd) = c.geom(i);
+                let kv = kvh * hd;
+                let cap = if c.local[i] { c.window.min(ctx.max(1)) } else { ctx.max(1) };
+                AppState {
+                    cap,
+                    pushed: 0,
+                    k: Vec::with_capacity(cap.min(4096) * kv),
+                    v: Vec::with_capacity(cap.min(4096) * kv),
+                    k_hist: vec![0.0; h * kv],
+                    v_hist: vec![0.0; h * kv],
+                    attn_hist: vec![0.0; h * c.hidden],
+                    mlp_hist: vec![0.0; h * c.hidden],
+                }
+            })
+            .collect();
+        InkState { pos: 0, apps, ctx }
+    }
+
+    fn embed_row(&self, id: u32) -> io::Result<Vec<f32>> {
+        let d = self.cfg.hidden;
+        if id as usize >= self.cfg.vocab {
+            return Err(bad(format!("token {id} is outside the vocabulary")));
+        }
+        let mut raw = vec![0u8; d * 2];
+        self.st.read_raw_at(&self.embed_name, (id as u64) * (d as u64) * 2, &mut raw)?;
+        Ok(raw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect())
+    }
+
+    /// Run one token through the model at the state's next position. Returns
+    /// the softcapped logits when `want_logits`.
+    pub fn step(&self, st: &mut InkState, id: u32, want_logits: bool) -> io::Result<Option<Vec<f32>>> {
+        let c = &self.cfg;
+        if st.pos >= st.ctx {
+            return Err(bad(format!("context full ({} tokens)", st.ctx)));
+        }
+        let pos = st.pos;
+        let x = rms(&self.embed_row(id)?, Some(&self.embed_norm), c.eps);
+        let mut state = Depth { blocks: Vec::new(), partial: x };
+        let sched = c.schedule();
+        let mut app = 0usize;
+        let mut run = |state: &mut Depth, i: usize, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, app: &mut usize| -> io::Result<()> {
+            let r = self.layer(i, &mut st.apps[*app], state, bank, mq, pos);
+            *app += 1;
+            r
+        };
+        match &c.looped {
+            None => {
+                for &(i, _) in &sched {
+                    run(&mut state, i, None, None, &mut app)?;
+                }
+            }
+            Some(l) => {
+                for i in 0..l.start {
+                    run(&mut state, i, None, None, &mut app)?;
+                }
+                let prelude = state.clone();
+                let d = c.hidden;
+                for pass in 0..l.passes {
+                    let bank = if pass > 0 {
+                        let b = Depth { blocks: state.blocks[prelude.blocks.len() + 1..].to_vec(), partial: state.partial.clone() };
+                        state = prelude.clone();
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    for (off, i) in (l.start..l.end).enumerate() {
+                        let (a, b) = (2 * off, 2 * off + 1);
+                        let mq = bank.as_ref().map(|_| {
+                            [
+                                &self.msg_q[a * d..(a + 1) * d],
+                                &self.msg_kv_q[a * d..(a + 1) * d],
+                                &self.msg_kv_q[b * d..(b + 1) * d],
+                                &self.msg_q[b * d..(b + 1) * d],
+                            ]
+                        });
+                        run(&mut state, i, bank.as_ref(), mq, &mut app)?;
+                    }
+                }
+                for i in l.end..c.n_layers {
+                    run(&mut state, i, None, None, &mut app)?;
+                }
+            }
+        }
+        st.pos += 1;
+        if !want_logits {
+            return Ok(None);
+        }
+        let h = mix(&state.blocks, &state.partial, &self.output_q, 1, c.normalize_values).remove(0);
+        let h = rms(&h, Some(&self.norm), c.eps);
+        let mut logits = vec![0.0f32; c.vocab];
+        self.unembed.mv(&h, &mut logits);
+        if c.softcap > 0.0 {
+            for v in logits.iter_mut() {
+                *v = c.softcap * (*v / c.softcap).tanh();
+            }
+        }
+        for v in logits[c.unpadded_vocab.min(c.vocab)..].iter_mut() {
+            *v = f32::NEG_INFINITY;
+        }
+        Ok(Some(logits))
+    }
+
+    fn layer(
+        &self,
+        i: usize,
+        app: &mut AppState,
+        state: &mut Depth,
+        bank: Option<&Depth>,
+        mq: Option<[&[f32]; 4]>,
+        pos: usize,
+    ) -> io::Result<()> {
+        let c = &self.cfg;
+        let l = &self.layers[i];
+        let nq = if l.local { 1 } else { 3 };
+        let mut streams: Vec<Vec<f32>> = match &l.attn_q {
+            None => vec![state.partial.clone(); nq],
+            Some(q) => mix(&state.blocks, &state.partial, q, nq, c.normalize_values),
+        };
+        let mut norms: Vec<&Vec<f32>> = l.norms.iter().collect();
+        let mut messages = None;
+        if let (Some(bank), Some(mq)) = (bank, mq) {
+            let ctrl = l.ctrl.as_ref().ok_or_else(|| bad(format!("layer {i} has no loop controllers")))?;
+            let mut qs = Vec::with_capacity(4 * c.hidden);
+            for q in mq {
+                qs.extend_from_slice(q);
+            }
+            let msg = mix(&bank.blocks, &bank.partial, &qs, 4, true);
+            if l.local {
+                streams = vec![streams[0].clone(), streams[0].clone(), streams[0].clone()];
+                norms = vec![norms[0], norms[0], norms[0]];
+            }
+            streams = (0..3).map(|k| ctrl[k].apply(&streams[k], &msg[k])).collect();
+            messages = Some(msg);
+        }
+        let normed: Vec<Vec<f32>> = streams.iter().zip(&norms).map(|(s, n)| rms(s, Some(n), c.eps)).collect();
+        let (xq, xk, xv) = if normed.len() == 1 { (&normed[0], &normed[0], &normed[0]) } else { (&normed[0], &normed[1], &normed[2]) };
+        let att = self.attention(i, app, xq, xk, xv, pos);
+        let att = l.attn_conv.step(&att, &mut app.attn_hist, c.conv_width, None);
+        if l.boundary {
+            let sealed = std::mem::replace(&mut state.partial, att);
+            state.blocks.push(sealed);
+        } else {
+            for (p, a) in state.partial.iter_mut().zip(&att) {
+                *p += a;
+            }
+        }
+        let mut ms = mix(&state.blocks, &state.partial, &l.mlp_q, 1, c.normalize_values).remove(0);
+        if let (Some(msg), Some(ctrl)) = (&messages, &l.ctrl) {
+            ms = ctrl[3].apply(&ms, &msg[3]);
+        }
+        let mi = rms(&ms, Some(&l.mlp_norm), c.eps);
+        let mo = self.moe(i, l, &mi)?;
+        let mo = l.mlp_conv.step(&mo, &mut app.mlp_hist, c.conv_width, None);
+        for (p, m) in state.partial.iter_mut().zip(&mo) {
+            *p += m;
+        }
+        Ok(())
+    }
+
+    fn attention(&self, i: usize, app: &mut AppState, xq: &[f32], xk: &[f32], xv: &[f32], pos: usize) -> Vec<f32> {
+        let c = &self.cfg;
+        let l = &self.layers[i];
+        let (h, kvh, hd) = c.geom(i);
+        let kv = kvh * hd;
+        let q = l.wq.apply(xq);
+        let k_raw = l.wk.apply(xk);
+        let v_raw = l.wv.apply(xv);
+        let r = l.wr.apply(xq);
+        let gate = l.wg.apply(xq);
+        let sink = l.ws.apply(xq);
+        let mut k = l.kconv.step(&k_raw, &mut app.k_hist, c.conv_width, Some(xk));
+        let mut v = l.vconv.step(&v_raw, &mut app.v_hist, c.conv_width, Some(xv));
+        let tau = if l.local { 1.0 } else { 1.0 + c.log_alpha * (((pos as f32 + 1.0) / c.log_floor).max(1.0)).ln() };
+        let mut q = q;
+        for hh in 0..h {
+            l2clip(&mut q[hh * hd..(hh + 1) * hd], Some(&l.qscale[hh * hd..(hh + 1) * hd]), c.qk_clip, tau);
+        }
+        for kh in 0..kvh {
+            l2clip(&mut k[kh * hd..(kh + 1) * hd], None, c.qk_clip, 1.0);
+            if c.value_norm {
+                let n = rms(&v[kh * hd..(kh + 1) * hd], None, c.eps);
+                v[kh * hd..(kh + 1) * hd].copy_from_slice(&n);
+            }
+        }
+        let dr = c.d_rel;
+        let mut r = r;
+        for hh in 0..h {
+            l2clip(&mut r[hh * dr..(hh + 1) * dr], Some(&l.rscale[hh * dr..(hh + 1) * dr]), c.rel_clip, tau);
+        }
+        // Append this position, as a ring on local layers.
+        app.push(&k, &v, kv);
+        let n = app.len(kv);
+        let first = pos + 1 - n; // absolute position of the oldest kept row
+        let g = h / kvh;
+        let scale = (hd as f32).powf(-0.5);
+        let ext = l.rel_extent;
+        let mut ctx = vec![0.0f32; h * hd];
+        let mut scores = vec![0.0f32; n];
+        for hh in 0..h {
+            let kh = hh / g;
+            let qh = &q[hh * hd..(hh + 1) * hd];
+            let rh = &r[hh * dr..(hh + 1) * dr];
+            let mut best = sink[hh];
+            for (s, sc) in scores.iter_mut().enumerate() {
+                let p = first + s;
+                let dist = pos - p;
+                let row = app.row(p, kv);
+                let mut v_ = dot(qh, &app.k[row + kh * hd..row + (kh + 1) * hd]) * scale;
+                if dist < ext {
+                    let mut b = 0.0f32;
+                    for (ri, rv) in rh.iter().enumerate() {
+                        b += rv * l.table[ri * ext + dist];
+                    }
+                    v_ += b;
+                }
+                *sc = v_;
+                if v_ > best {
+                    best = v_;
+                }
+            }
+            let mut sum = (sink[hh] - best).exp();
+            for sc in scores.iter_mut() {
+                *sc = (*sc - best).exp();
+                sum += *sc;
+            }
+            let out = &mut ctx[hh * hd..(hh + 1) * hd];
+            for (s, w) in scores.iter().enumerate() {
+                let row = app.row(first + s, kv);
+                let vr = &app.v[row + kh * hd..row + (kh + 1) * hd];
+                let w = w / sum;
+                for (o, x) in out.iter_mut().zip(vr) {
+                    *o += w * x;
+                }
+            }
+        }
+        for (x, gt) in ctx.iter_mut().zip(&gate) {
+            *x *= crate::math::sigmoid(*gt);
+        }
+        l.wo.apply(&ctx)
+    }
+
+    fn moe(&self, i: usize, l: &InkLayer, x: &[f32]) -> io::Result<Vec<f32>> {
+        let c = &self.cfg;
+        let logits = l.router.apply(x);
+        let s: Vec<f32> = logits.iter().map(|&v| crate::math::sigmoid(v)).collect();
+        let mut order: Vec<usize> = (0..c.n_experts).collect();
+        let choice = |e: usize| if c.gate_bias { s[e] + l.router_bias[e] } else { s[e] };
+        order.sort_by(|&a, &b| choice(b).partial_cmp(&choice(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        let picked = &order[..c.top_k];
+        let total: f32 = picked.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
+        let weights: Vec<f32> = picked.iter().map(|&e| s[e] / total * c.route_scale).collect();
+        if let Some(g) = &self.gpu_experts {
+            let mut g = g.lock().expect("expert cache");
+            if let Some(y) = g.run(&self.st, c, i, &l.experts, picked, &weights, x)? {
+                return Ok(y);
+            }
+        }
+        let outs = self.run_experts(l, picked, &weights, x)?;
+        let mut y = vec![0.0f32; c.hidden];
+        for o in outs {
+            for (a, b) in y.iter_mut().zip(&o) {
+                *a += b;
+            }
+        }
+        Ok(y)
+    }
+
+    /// The selected experts' weighted outputs, one per expert, in `picked`
+    /// order (summed by the caller in that fixed order, so the result does not
+    /// depend on which thread finished first).
+    fn run_experts(&self, l: &InkLayer, picked: &[usize], weights: &[f32], x: &[f32]) -> io::Result<Vec<Vec<f32>>> {
+        let ex = &l.experts;
+        let nt = threads().max(1).min(picked.len());
+        let mut outs: Vec<io::Result<Vec<f32>>> = (0..picked.len()).map(|_| Ok(Vec::new())).collect();
+        std::thread::scope(|s| {
+            let per = picked.len().div_ceil(nt);
+            for (ci, slot) in outs.chunks_mut(per).enumerate() {
+                let st = &self.st;
+                let c = &self.cfg;
+                s.spawn(move || {
+                    for (k, o) in slot.iter_mut().enumerate() {
+                        let idx = ci * per + k;
+                        *o = expert_forward(st, ex, picked[idx], weights[idx], x, c);
+                    }
+                });
+            }
+        });
+        outs.into_iter().collect()
+    }
+}
+
+impl InkLayer {
+    fn lins(&self) -> impl Iterator<Item = &Lin> {
+        let mut v: Vec<&Lin> = vec![&self.wq, &self.wk, &self.wv, &self.wr, &self.wg, &self.ws, &self.wo, &self.router];
+        for c in [&self.kconv, &self.vconv] {
+            if let Conv::Dynamic { proj, .. } = c {
+                v.push(proj);
+            }
+        }
+        if let Some(ctrl) = &self.ctrl {
+            for c in ctrl {
+                v.extend([&c.down, &c.gain, &c.forget]);
+            }
+        }
+        v.into_iter()
+    }
+
+    fn check(self, cfg: &InkConfig, h: usize, hd: usize) -> InkLayer {
+        debug_assert_eq!(self.wq.rows, h * hd);
+        debug_assert_eq!(self.wr.rows, h * cfg.d_rel);
+        debug_assert_eq!(self.qscale.len(), h * hd);
+        self
+    }
+}
+
+impl Drop for InkModel {
+    fn drop(&mut self) {
+        if let Some(g) = self.gpu_experts.take() {
+            for p in g.into_inner().map(|g| g.pools).unwrap_or_default() {
+                for a in p.slots {
+                    crate::gpu::free_ptr(a);
+                }
+            }
+        }
+        if !self.on_gpu {
+            return;
+        }
+        let f = |w: &Vec<u16>| crate::gpu::forget(w.as_ptr() as usize, w.len());
+        f(&self.unembed.w);
+        for l in &self.layers {
+            for lin in l.lins() {
+                f(&lin.w);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Experts: the author's encodings, expanded inside the dot product
+// ---------------------------------------------------------------------------
+
+/// OCP E4M3 (bias 7, no infinities; 0x7F/0xFF are NaN).
+pub fn e4m3_to_f32(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let e = ((b >> 3) & 0x0F) as i32;
+    let m = (b & 0x07) as f32;
+    if e == 0x0F && (b & 0x07) == 0x07 {
+        return f32::NAN;
+    }
+    if e == 0 {
+        sign * (m / 8.0) * 2f32.powi(-6)
+    } else {
+        sign * (1.0 + m / 8.0) * 2f32.powi(e - 7)
+    }
+}
+
+fn e4m3_table() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (b, v) in t.iter_mut().enumerate() {
+            *v = e4m3_to_f32(b as u8);
+        }
+        t
+    })
+}
+
+const FP4: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+
+/// One packed byte as its two E2M1 values, low nibble first.
+fn fp4_pairs() -> &'static [[f32; 2]; 256] {
+    static T: std::sync::OnceLock<[[f32; 2]; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [[0.0f32; 2]; 256];
+        for (b, v) in t.iter_mut().enumerate() {
+            *v = [FP4[b & 15], FP4[b >> 4]];
+        }
+        t
+    })
+}
+
+/// `out[r] = sum_c W[r, c] x[c]` for one expert matrix in its packed encoding.
+fn packed_gemv(fmt: ExpertFmt, packed: &[u8], scales: &[u8], rows: usize, cols: usize, outer: f32, x: &[f32], out: &mut [f32]) {
+    let e4 = e4m3_table();
+    match fmt {
+        ExpertFmt::Nvfp4 => {
+            let pairs = fp4_pairs();
+            let bpr = cols / 2;
+            let spr = cols / 16;
+            for r in 0..rows {
+                let pr = &packed[r * bpr..(r + 1) * bpr];
+                let sr = &scales[r * spr..(r + 1) * spr];
+                let mut acc = 0.0f32;
+                for (bi, s) in sr.iter().enumerate() {
+                    let bytes = &pr[bi * 8..bi * 8 + 8];
+                    let xs = &x[bi * 16..bi * 16 + 16];
+                    let mut blk = 0.0f32;
+                    for (j, b) in bytes.iter().enumerate() {
+                        let [lo, hi] = pairs[*b as usize];
+                        blk += lo * xs[2 * j] + hi * xs[2 * j + 1];
+                    }
+                    acc += e4[*s as usize] * blk;
+                }
+                out[r] = acc * outer;
+            }
+        }
+        ExpertFmt::Mxfp8 => {
+            let spr = cols / 32;
+            for r in 0..rows {
+                let pr = &packed[r * cols..(r + 1) * cols];
+                let sr = &scales[r * spr..(r + 1) * spr];
+                let mut acc = 0.0f32;
+                for (bi, s) in sr.iter().enumerate() {
+                    let mut blk = 0.0f32;
+                    for j in 0..32 {
+                        blk += e4[pr[bi * 32 + j] as usize] * x[bi * 32 + j];
+                    }
+                    acc += 2f32.powi(*s as i32 - 127) * blk;
+                }
+                out[r] = acc;
+            }
+        }
+    }
+}
+
+fn read_expert(st: &SafeTensors, ex: &Experts, name: &str, e: usize, rows: usize, cols: usize) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let (pb, sb) = ex.sizes(rows, cols);
+    let mut packed = vec![0u8; pb];
+    let mut scales = vec![0u8; sb];
+    st.read_raw_at(name, (e * pb) as u64, &mut packed)?;
+    st.read_raw_at(&format!("{name}_scale"), (e * sb) as u64, &mut scales)?;
+    Ok((packed, scales))
+}
+
+fn expert_forward(st: &SafeTensors, ex: &Experts, e: usize, weight: f32, x: &[f32], c: &InkConfig) -> io::Result<Vec<f32>> {
+    let (p13, s13) = read_expert(st, ex, &ex.w13, e, ex.rows13, ex.cols13)?;
+    let o13 = if ex.fmt == ExpertFmt::Nvfp4 { ex.outer13[e] } else { 1.0 };
+    let mut gu = vec![0.0f32; ex.rows13];
+    packed_gemv(ex.fmt, &p13, &s13, ex.rows13, ex.cols13, o13, x, &mut gu);
+    let (gc, uc) = (c.gate_cap, c.up_cap);
+    let act: Vec<f32> = (0..ex.rows13 / 2)
+        .map(|j| {
+            // Rows are interleaved: even = gate, odd = up.
+            let (g, u) = (gu[2 * j], gu[2 * j + 1]);
+            gc * (g / gc).tanh() * crate::math::sigmoid(g) * (uc * (u / uc).tanh()) * weight
+        })
+        .collect();
+    let (p2, s2) = read_expert(st, ex, &ex.w2, e, ex.rows2, ex.cols2)?;
+    let o2 = if ex.fmt == ExpertFmt::Nvfp4 { ex.outer2[e] } else { 1.0 };
+    let mut y = vec![0.0f32; ex.rows2];
+    packed_gemv(ex.fmt, &p2, &s2, ex.rows2, ex.cols2, o2, &act, &mut y);
+    Ok(y)
+}
+
+// ---------------------------------------------------------------------------
+// State and small kernels
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Depth {
+    blocks: Vec<Vec<f32>>,
+    partial: Vec<f32>,
+}
+
+/// One layer application's decode state.
+pub struct AppState {
+    cap: usize,
+    pushed: usize,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    k_hist: Vec<f32>,
+    v_hist: Vec<f32>,
+    attn_hist: Vec<f32>,
+    mlp_hist: Vec<f32>,
+}
+
+impl AppState {
+    /// Append the next position's K and V. Rows live at `position % cap`, so a
+    /// local layer's cache is a ring of its window.
+    fn push(&mut self, k: &[f32], v: &[f32], kv: usize) {
+        if self.k.len() / kv < self.cap {
+            self.k.extend_from_slice(k);
+            self.v.extend_from_slice(v);
+        } else {
+            let slot = self.pushed % self.cap;
+            self.k[slot * kv..(slot + 1) * kv].copy_from_slice(k);
+            self.v[slot * kv..(slot + 1) * kv].copy_from_slice(v);
+        }
+        self.pushed += 1;
+    }
+
+    /// Rows held.
+    fn len(&self, kv: usize) -> usize {
+        self.k.len() / kv
+    }
+
+    /// Start of absolute position `p`'s row.
+    fn row(&self, p: usize, kv: usize) -> usize {
+        (p % self.cap) * kv
+    }
+}
+
+pub struct InkState {
+    pos: usize,
+    apps: Vec<AppState>,
+    ctx: usize,
+}
+
+impl InkState {
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Bytes of KV and convolution history held.
+    pub fn bytes(&self) -> usize {
+        self.apps.iter().map(|a| 4 * (a.k.len() + a.v.len() + a.k_hist.len() + a.v_hist.len() + a.attn_hist.len() + a.mlp_hist.len())).sum()
+    }
+}
+
+/// `x / rms(x) * w`, with the reference's epsilon placement.
+fn rms(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ms + eps).sqrt();
+    match w {
+        Some(w) => x.iter().zip(w).map(|(v, g)| v * inv * g).collect(),
+        None => x.iter().map(|v| v * inv).collect(),
+    }
+}
+
+/// Clip a head vector to L2 norm `thr` (after an optional per-channel scale),
+/// then multiply by `tau`.
+fn l2clip(x: &mut [f32], scale: Option<&[f32]>, thr: f32, tau: f32) {
+    if let Some(s) = scale {
+        for (v, s) in x.iter_mut().zip(s) {
+            *v *= s;
+        }
+    }
+    let n = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let f = (thr / (n + 1e-6)).min(1.0) * tau;
+    for v in x.iter_mut() {
+        *v *= f;
+    }
+}
+
+/// The depth mixture: for each of `nq` queries, a softmax over the sources
+/// (blocks, then the partial) of `normed · q / sqrt(D)`, applied to the
+/// normalised (or raw) sources.
+fn mix(blocks: &[Vec<f32>], partial: &[f32], queries: &[f32], nq: usize, normalize_values: bool) -> Vec<Vec<f32>> {
+    let d = partial.len();
+    let sources: Vec<&[f32]> = blocks.iter().map(|b| b.as_slice()).chain(std::iter::once(partial)).collect();
+    let normed: Vec<Vec<f32>> = sources.iter().map(|s| rms(s, None, 1e-6)).collect();
+    let inv = (d as f32).powf(-0.5);
+    (0..nq)
+        .map(|qi| {
+            let q = &queries[qi * d..(qi + 1) * d];
+            let mut w: Vec<f32> = normed.iter().map(|n| dot(n, q) * inv).collect();
+            crate::math::softmax_inplace(&mut w);
+            let mut out = vec![0.0f32; d];
+            for (k, wk) in w.iter().enumerate() {
+                let src: &[f32] = if normalize_values { &normed[k] } else { sources[k] };
+                for (o, s) in out.iter_mut().zip(src) {
+                    *o += wk * s;
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// VRAM expert cache
+// ---------------------------------------------------------------------------
+
+/// Slots for one encoding's experts (all such layers share a shape).
+#[derive(Default)]
+struct Pool {
+    slot_bytes: usize,
+    slots: Vec<u64>,
+    owner: Vec<Option<(usize, usize)>>,
+    last_use: Vec<u64>,
+}
+
+/// Experts resident on the card in their stored encoding, LRU over
+/// `(layer, expert)`. A miss reads the expert's four tensors from the
+/// checkpoint and copies them into a slot; nothing is re-encoded.
+pub struct GpuExperts {
+    pools: Vec<Pool>,
+    map: std::collections::HashMap<(usize, usize), (usize, usize)>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    bytes: u64,
+    staging: Vec<u8>,
+}
+
+/// Byte offsets of `(scale13, packed2, scale2)` in a slot, 256-aligned.
+fn slot_layout(ex: &Experts) -> (usize, usize, usize, usize) {
+    let al = |v: usize| v.div_ceil(256) * 256;
+    let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+    let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+    let o_s13 = al(p13);
+    let o_p2 = o_s13 + al(s13);
+    let o_s2 = o_p2 + al(p2);
+    (o_s13, o_p2, o_s2, o_s2 + al(s2))
+}
+
+fn fmt_index(f: ExpertFmt) -> usize {
+    match f {
+        ExpertFmt::Nvfp4 => 0,
+        ExpertFmt::Mxfp8 => 1,
+    }
+}
+
+impl GpuExperts {
+    /// Size the pools from free VRAM (less a reserve for staging and the
+    /// driver), split by each encoding's share of the expert bytes.
+    /// `WEAVER_INK_EXPERT_MIB` sets the budget explicitly.
+    fn new(cfg: &InkConfig, layers: &[InkLayer]) -> Option<GpuExperts> {
+        let mut bytes_by = [0usize; 2];
+        let mut slot_by = [0usize; 2];
+        let mut count_by = [0usize; 2];
+        for l in layers {
+            let k = fmt_index(l.experts.fmt);
+            let sz = slot_layout(&l.experts).3;
+            slot_by[k] = slot_by[k].max(sz);
+            bytes_by[k] += sz * cfg.n_experts;
+            count_by[k] += cfg.n_experts;
+        }
+        let budget = match std::env::var("WEAVER_INK_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(mib) => mib << 20,
+            None => {
+                let (free, _) = crate::gpu::mem_info()?;
+                (free.max(0) as usize).saturating_sub(768 << 20)
+            }
+        };
+        let total: usize = bytes_by.iter().sum();
+        if total == 0 || budget < 64 << 20 {
+            return None;
+        }
+        let mut pools = Vec::new();
+        for k in 0..2 {
+            let mut p = Pool { slot_bytes: slot_by[k], ..Default::default() };
+            if slot_by[k] > 0 {
+                let share = (budget as f64 * bytes_by[k] as f64 / total as f64) as usize;
+                let want = (share / slot_by[k]).min(count_by[k]);
+                for _ in 0..want {
+                    match crate::gpu::alloc(slot_by[k]) {
+                        Some(a) => p.slots.push(a),
+                        None => break,
+                    }
+                }
+                p.owner = vec![None; p.slots.len()];
+                p.last_use = vec![0; p.slots.len()];
+            }
+            pools.push(p);
+        }
+        if pools.iter().all(|p| p.slots.is_empty()) {
+            return None;
+        }
+        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new() })
+    }
+
+    /// The device address of `(layer, e)`, loading it on a miss. Slots used in
+    /// the current call (`last_use == clock`) are never evicted.
+    fn fetch(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, e: usize) -> io::Result<Option<u64>> {
+        let k = fmt_index(ex.fmt);
+        if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
+            self.pools[pk].last_use[slot] = self.clock;
+            self.hits += 1;
+            return Ok(Some(self.pools[pk].slots[slot]));
+        }
+        let pool = &mut self.pools[k];
+        let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else {
+            return Ok(None);
+        };
+        let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+        if total > pool.slot_bytes {
+            return Ok(None);
+        }
+        let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+        let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+        self.staging.clear();
+        self.staging.resize(total, 0);
+        st.read_raw_at(&ex.w13, (e * p13) as u64, &mut self.staging[..p13])?;
+        st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut self.staging[o_s13..o_s13 + s13])?;
+        st.read_raw_at(&ex.w2, (e * p2) as u64, &mut self.staging[o_p2..o_p2 + p2])?;
+        st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut self.staging[o_s2..o_s2 + s2])?;
+        let addr = pool.slots[slot];
+        if !crate::gpu::copy_in(addr, &self.staging) {
+            return Ok(None);
+        }
+        if let Some(old) = pool.owner[slot].take() {
+            self.map.remove(&old);
+        }
+        pool.owner[slot] = Some((layer, e));
+        pool.last_use[slot] = self.clock;
+        self.map.insert((layer, e), (k, slot));
+        self.misses += 1;
+        self.bytes += total as u64;
+        Ok(Some(addr))
+    }
+
+    /// One MoE application on the card; `Ok(None)` sends it to the host path.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, st: &SafeTensors, c: &InkConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32]) -> io::Result<Option<Vec<f32>>> {
+        self.clock += 1;
+        let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
+        let mut tab = Vec::with_capacity(picked.len());
+        for (&e, &w) in picked.iter().zip(weights) {
+            let Some(a) = self.fetch(st, layer, ex, e)? else { return Ok(None) };
+            let nv = ex.fmt == ExpertFmt::Nvfp4;
+            tab.push(crate::gpu::InkExpertDev {
+                p13: a,
+                s13: a + o_s13 as u64,
+                p2: a + o_p2 as u64,
+                s2: a + o_s2 as u64,
+                o13: if nv { ex.outer13[e] } else { 1.0 },
+                o2: if nv { ex.outer2[e] } else { 1.0 },
+                w,
+            });
+        }
+        let mut out = vec![0.0f32; c.hidden];
+        let fmt = fmt_index(ex.fmt) as i32;
+        if !crate::gpu::ink_moe(fmt, &tab, c.hidden, c.inter, c.gate_cap, c.up_cap, x, &mut out) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+}

@@ -157,3 +157,18 @@ mod tests {
         );
     }
 }
+
+pub use ffi::InkExpertDev;
+
+/// One routed-MoE application of a depth-mixed (Inkling 2) layer on the card:
+/// `out = sum_e w_e * down_e(act(gate_up_e(x)))` over `tab`, with the experts
+/// in their stored NVFP4 (`fmt` 0) or MXFP8 (`fmt` 1) encoding.
+pub fn ink_moe(fmt: i32, tab: &[InkExpertDev], d: usize, inter: usize, gate_cap: f32, up_cap: f32, x: &[f32], out: &mut [f32]) -> bool {
+    if tab.is_empty() || x.len() < d || out.len() < d || !init() {
+        return false;
+    }
+    let rc = unsafe {
+        ffi::wg_ink_moe(fmt, tab.as_ptr(), tab.len() as i32, d as i32, inter as i32, gate_cap, up_cap, x.as_ptr(), out.as_mut_ptr())
+    };
+    rc == 0
+}

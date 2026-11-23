@@ -38,6 +38,17 @@ extern "C" {
     pub(crate) fn wg_last_error() -> *const std::ffi::c_char;
     pub(crate) fn wg_alloc(bytes: usize) -> *mut u8;
     pub(crate) fn wg_free(p: *mut u8);
+    pub(crate) fn wg_ink_moe(
+        fmt: i32,
+        tab: *const InkExpertDev,
+        n: i32,
+        d: i32,
+        inter: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        x: *const f32,
+        out: *mut f32,
+    ) -> i32;
     pub(crate) fn wg_copy_in(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_copy_out(host: *mut u8, src: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_gemv_q4(
@@ -251,4 +262,19 @@ extern "C" {
         hd: i32,
         reps: i32,
     ) -> f32;
+}
+
+/// One selected expert for `wg_ink_moe`: device addresses of its packed
+/// gate/up and down matrices and their block scales, the NVFP4 outer scales
+/// (1 for MXFP8), and its routing weight.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct InkExpertDev {
+    pub p13: u64,
+    pub s13: u64,
+    pub p2: u64,
+    pub s2: u64,
+    pub o13: f32,
+    pub o2: f32,
+    pub w: f32,
 }

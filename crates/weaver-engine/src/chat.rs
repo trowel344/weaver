@@ -33,6 +33,7 @@ use crate::cfg::AttnKind;
 use crate::expert::{ExpertSource, NoExperts, PagingStats, Q4Paged};
 use crate::gen::{resume_prefix, sample, GenConfig, Rng};
 use crate::gpu;
+use crate::inkling::{InkConfig, InkModel, InkState};
 use crate::model::Model;
 use crate::tokenizer::Tokenizer;
 use weaver_pager::q4;
@@ -308,7 +309,10 @@ fn number<T: std::str::FromStr>(s: &str, flag: &str) -> Result<T, String> {
 }
 
 struct Session {
-    model: Model,
+    /// The engine's general model; `None` when `ink` drives the session.
+    model: Option<Model>,
+    /// A depth-mixed (Inkling 2) checkpoint, which has its own decoder.
+    ink: Option<InkChat>,
     experts: Box<dyn ExpertSource>,
     tk: Tokenizer,
     name: String,
@@ -329,6 +333,14 @@ struct Session {
     top_p: f32,
     max_new: usize,
     seed: u64,
+}
+
+/// A depth-mixed checkpoint's decoder plus the exact ids its state covers.
+/// The state only ever grows: each turn feeds what the history added since.
+struct InkChat {
+    model: InkModel,
+    state: InkState,
+    fed: Vec<u32>,
 }
 
 struct TurnReport {
@@ -484,6 +496,14 @@ impl Session {
             && std::env::var("WEAVER_GPU")
                 .map(|v| v != "0")
                 .unwrap_or(true);
+
+        if opts.dense.is_none() {
+            if let Some(dir) = opts.model.clone().or_else(detect_model) {
+                if let Ok(Some(_)) = InkConfig::from_dir(&dir) {
+                    return Self::load_ink(opts, &dir, use_gpu);
+                }
+            }
+        }
 
         let (model, experts, name, slots) =
             if let (Some(dense), Some(container)) = (&opts.dense, &opts.experts) {
@@ -659,7 +679,8 @@ impl Session {
         }
 
         Ok(Session {
-            model,
+            model: Some(model),
+            ink: None,
             experts,
             tk,
             name: name.clone(),
@@ -678,17 +699,81 @@ impl Session {
         })
     }
 
+    /// A depth-mixed checkpoint: its own decoder, its own message format.
+    fn load_ink(opts: &Opts, dir: &Path, use_gpu: bool) -> Result<Session, String> {
+        if !use_gpu {
+            // Read once by the loader, before any thread exists.
+            std::env::set_var("WEAVER_GPU", "0");
+        }
+        if !opts.quiet {
+            eprintln!("loading {}…", dir.display());
+        }
+        let model = InkModel::load(dir).map_err(|e| format!("load {}: {e}", dir.display()))?;
+        let tk = Tokenizer::open(opts.tokenizer.as_deref().unwrap_or(dir)).map_err(|e| format!("tokenizer: {e}"))?;
+        for want in ["<|message_user|>", "<|content_text|>", "<|end_message|>"] {
+            if tk.special_id(want).is_none() {
+                return Err(format!("tokenizer: no {want} token; not an Inkling 2 tokenizer"));
+            }
+        }
+        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+        let on_gpu = model.on_gpu();
+        if !opts.quiet {
+            let c = &model.cfg;
+            eprintln!("weaver {} · {} · {} parameters", env!("CARGO_PKG_VERSION"), name, human_params(model.n_params()));
+            eprintln!(
+                "  depth-mixed · {} layers{} · ctx {} · {}{}",
+                c.n_layers,
+                c.looped.as_ref().map_or(String::new(), |l| format!(" ({}..{} x{})", l.start, l.end, l.passes)),
+                opts.ctx,
+                match model.expert_cache_stats() {
+                    Some((slots, ..)) => format!("experts: {slots} VRAM slots, rest read from disk"),
+                    None => "experts on host".to_string(),
+                },
+                if on_gpu { " · dense on GPU" } else { " · CPU" }
+            );
+            if opts.prompt.is_none() && !opts.serving {
+                eprintln!("  /help for commands; /quit or Ctrl-D to exit");
+            }
+        }
+        let state = model.new_state(opts.ctx);
+        Ok(Session {
+            model: None,
+            ink: Some(InkChat { model, state, fed: Vec::new() }),
+            experts: Box::new(NoExperts),
+            tk,
+            name,
+            on_gpu,
+            system: opts.system.clone(),
+            thinking: !opts.no_think,
+            eos: None,
+            history: Vec::new(),
+            cache: None,
+            last_stats: PagingStats::default(),
+            max_ctx: opts.ctx,
+            temperature: opts.temperature,
+            top_p: opts.top_p,
+            max_new: opts.max_new,
+            seed: opts.seed,
+        })
+    }
+
     fn clear(&mut self) {
         self.history.clear();
         self.cache = None;
-        self.model.reset();
+        if let Some(m) = self.model.as_mut() {
+            m.reset();
+        }
+        if let Some(ink) = self.ink.as_mut() {
+            ink.state = ink.model.new_state(self.max_ctx);
+            ink.fed.clear();
+        }
     }
 
     /// Park the conversation's cache and leave a usable empty one in its place.
     /// `std::mem::take` would leave a zero-layer cache, and the next forward
     /// pass indexes `cache.layers[i]`.
     fn take_cache(&mut self) -> KvCache {
-        self.model.take_cache()
+        self.model.as_mut().expect("general model").take_cache()
     }
 
     fn append_turn(&self, ids: &mut Vec<u32>, role: &str, content: &str) {
@@ -748,6 +833,9 @@ impl Session {
         if input.is_empty() {
             return Ok(None);
         }
+        if self.ink.is_some() {
+            return self.turn_ink(input, on_text);
+        }
 
         let mut ids = self.history.clone();
         if ids.is_empty() && !self.system.is_empty() {
@@ -773,11 +861,10 @@ impl Session {
         }
 
         let resume = self.cache.take();
-        let resumed = resume_prefix(&mut self.model, &ids, resume);
+        let model = self.model.as_mut().expect("general model");
+        let resumed = resume_prefix(model, &ids, resume);
         let t0 = Instant::now();
-        let mut logits = self
-            .model
-            .forward(&ids[resumed..], self.experts.as_mut());
+        let mut logits = model.forward(&ids[resumed..], self.experts.as_mut());
         let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_first = Instant::now();
 
@@ -828,7 +915,7 @@ impl Session {
             if step + 1 == self.max_new {
                 break;
             }
-            logits = self.model.forward(&[tok], self.experts.as_mut());
+            logits = self.model.as_mut().expect("general model").forward(&[tok], self.experts.as_mut());
         }
         splitter.finish(on_text);
 
@@ -856,7 +943,7 @@ impl Session {
 
         // The cache covers everything emitted except the last sampled token,
         // which is only fed if another step runs.
-        let context = self.model.cache_len();
+        let context = self.model.as_ref().expect("general model").cache_len();
         let prompt_tokens = ids.len();
         let mut ctx_ids = ids.clone();
         if !gen_ids.is_empty() {
@@ -902,6 +989,124 @@ impl Session {
             total_s,
         }))
     }
+}
+
+impl Session {
+    /// One turn on a depth-mixed checkpoint, in its own message format:
+    /// `<|message_ROLE|><|content_text|>…<|end_message|>`, a "Thinking effort
+    /// level" system message before the first non-system turn, and no
+    /// generation prompt — the model opens its own reply with
+    /// `<|message_model|>` and a `<|content_thinking|>` or `<|content_text|>`
+    /// part, and ends it with `<|end_message|><|content_model_end_sampling|>`.
+    fn turn_ink<F>(&mut self, input: &str, on_text: &mut F) -> Result<Option<TurnReport>, String>
+    where
+        F: FnMut(StreamKind, &str),
+    {
+        let mut ids = self.history.clone();
+        if ids.is_empty() {
+            if !self.system.is_empty() {
+                ids.extend(self.tk.encode(&format!("<|message_system|><|content_text|>{}<|end_message|>", self.system)));
+            }
+            let effort = if self.thinking { "0.9" } else { "0" };
+            ids.extend(self.tk.encode(&format!("<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>")));
+        }
+        ids.extend(self.tk.encode(&format!("<|message_user|><|content_text|>{input}<|end_message|>")));
+        if ids.len() + self.max_new > self.max_ctx {
+            return Err(format!(
+                "conversation is {} tokens and the budget is {}; use /clear or raise --ctx",
+                ids.len(),
+                self.max_ctx
+            ));
+        }
+        let ink = self.ink.as_mut().expect("ink session");
+        if !ids.starts_with(&ink.fed) {
+            ink.state = ink.model.new_state(self.max_ctx);
+            ink.fed.clear();
+        }
+        let resumed = ink.fed.len();
+        let t0 = Instant::now();
+        let mut scores = Vec::new();
+        for (k, &id) in ids[resumed..].iter().enumerate() {
+            let last = resumed + k + 1 == ids.len();
+            if let Some(l) = ink.model.step(&mut ink.state, id, last).map_err(|e| e.to_string())? {
+                scores = l;
+            }
+            ink.fed.push(id);
+        }
+        if scores.is_empty() {
+            return Err("nothing to continue from".into());
+        }
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_first = Instant::now();
+        let cfg = GenConfig { max_new: self.max_new, temperature: self.temperature, top_p: self.top_p, seed: self.seed };
+        let mut rng = Rng::new(self.seed);
+        let thinking_id = self.tk.special_id("<|content_thinking|>");
+        let text_id = self.tk.special_id("<|content_text|>");
+        let end_sampling = self.tk.special_id("<|content_model_end_sampling|>");
+        let mut kind = StreamKind::Answer;
+        let mut gen_ids: Vec<u32> = Vec::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut shown = 0usize;
+        for step in 0..self.max_new {
+            let tok = sample(&scores, &cfg, &mut rng);
+            gen_ids.push(tok);
+            if Some(tok) == end_sampling || self.tk.eos.contains(&tok) {
+                break;
+            }
+            if Some(tok) == thinking_id {
+                kind = StreamKind::Thinking;
+            } else if Some(tok) == text_id {
+                kind = StreamKind::Answer;
+            } else if !self.tk.is_special(tok) {
+                bytes.extend_from_slice(&self.tk.decode_bytes(&[tok]));
+                if let Some(text) = whole_chars(&bytes, &mut shown) {
+                    on_text(kind, &text);
+                }
+            }
+            if step + 1 == self.max_new {
+                break;
+            }
+            scores = ink.model.step(&mut ink.state, tok, true).map_err(|e| e.to_string())?.expect("scores");
+            ink.fed.push(tok);
+        }
+        let decode_s = t_first.elapsed().as_secs_f64();
+        let total_s = t0.elapsed().as_secs_f64();
+        let mut next = ids.clone();
+        next.extend_from_slice(&gen_ids);
+        if gen_ids.last() != end_sampling.as_ref() {
+            // Close a turn cut off at --max the way the template closes one.
+            next.extend(self.tk.encode("<|end_message|><|content_model_end_sampling|>"));
+        }
+        let context = ink.fed.len();
+        self.history = next;
+        let n = gen_ids.iter().filter(|t| !self.tk.is_special(**t)).count();
+        let tok_per_s = if decode_s > 0.0 && gen_ids.len() > 1 { (gen_ids.len() - 1) as f64 / decode_s } else { 0.0 };
+        Ok(Some(TurnReport {
+            n,
+            tok_per_s,
+            ttft_ms,
+            context,
+            resumed,
+            prompt_tokens: ids.len(),
+            stats: PagingStats::default(),
+            total_s,
+        }))
+    }
+}
+
+/// The complete UTF-8 characters in `bytes[*shown..]`, advancing `shown`.
+fn whole_chars(bytes: &[u8], shown: &mut usize) -> Option<String> {
+    let rest = &bytes[*shown..];
+    let good = match std::str::from_utf8(rest) {
+        Ok(s) => s.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    if good == 0 {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&rest[..good]).into_owned();
+    *shown += good;
+    Some(s)
 }
 
 fn repl(chat: &mut Session) -> Result<(), String> {

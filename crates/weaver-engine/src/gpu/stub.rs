@@ -571,3 +571,19 @@ pub fn test_refuse_grouped(_at: u64) {}
 pub fn test_refusal_pending() -> bool {
     false
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct InkExpertDev {
+    pub p13: u64,
+    pub s13: u64,
+    pub p2: u64,
+    pub s2: u64,
+    pub o13: f32,
+    pub o2: f32,
+    pub w: f32,
+}
+
+pub fn ink_moe(_fmt: i32, _tab: &[InkExpertDev], _d: usize, _inter: usize, _gc: f32, _uc: f32, _x: &[f32], _out: &mut [f32]) -> bool {
+    false
+}

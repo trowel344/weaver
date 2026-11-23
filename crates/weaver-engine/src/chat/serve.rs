@@ -1002,8 +1002,11 @@ fn generate(
 ) -> Result<Outcome, String> {
     let t0 = Instant::now();
     let resume = sess.cache.take();
-    let resumed = resume_prefix(&mut sess.model, ids, resume);
-    let mut logits = sess.model.forward(&ids[resumed..], sess.experts.as_mut());
+    let Some(model) = sess.model.as_mut() else {
+        return Err("serve does not support depth-mixed (Inkling 2) checkpoints yet; use the chat".into());
+    };
+    let resumed = resume_prefix(model, ids, resume);
+    let mut logits = model.forward(&ids[resumed..], sess.experts.as_mut());
 
     let cfg = GenConfig {
         max_new: params.max_new,
@@ -1062,7 +1065,7 @@ fn generate(
             finish = "length";
             break;
         }
-        logits = sess.model.forward(&[tok], sess.experts.as_mut());
+        logits = sess.model.as_mut().expect("general model").forward(&[tok], sess.experts.as_mut());
     }
     if alive {
         scanner.finish(emit);

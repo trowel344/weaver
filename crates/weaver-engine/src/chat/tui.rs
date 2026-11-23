@@ -2924,6 +2924,26 @@ fn runnable(dir: &Path, packed: bool) -> Result<(), String> {
 }
 
 fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
+    // The depth-mixed family (Inkling 2) has its own config shape and decoder;
+    // `ArchConfig` does not parse it, and should not have to.
+    if let Ok(Some(c)) = crate::inkling::InkConfig::from_dir(dir) {
+        return Ok(ModelInfo {
+            arch: format!("MoE · {} experts · depth-mixed", c.n_experts),
+            attention: "GQA + sliding window".into(),
+            layers: c.n_layers,
+            hidden: c.hidden,
+            vocab: c.vocab,
+            heads: c.heads,
+            // Only the full-attention layers keep a long KV; the window layers
+            // hold at most `window` rows, so the context-cost estimate counts
+            // the full layers' applications (loop passes included).
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            max_ctx: Some(c.max_ctx),
+            bytes: dir_bytes(dir).saturating_add(extra_bytes),
+            instruct: true,
+        });
+    }
     let cfg = ArchConfig::from_dir(dir).map_err(|e| e.to_string())?;
     cfg.validate()?;
 

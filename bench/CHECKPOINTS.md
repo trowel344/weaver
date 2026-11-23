@@ -25,6 +25,9 @@ of where things came from.
 | `target/qwen30b/dense/` | 5.8 G | 30B dense half, f32 per layer | packed from a GPTQ checkpoint that is **gone from this box** | **keep — irreplaceable** |
 | `target/qwen30b/experts.q4` | 15 G | 30B experts, 4-bit container | same | **keep — irreplaceable** |
 | `target/qwen30b/tokenizer.json`, `tokenizer_config.json` | 11 M | the 30B's tokenizer, which the packed dir lacked (chat could not load it) | `Qwen/Qwen3-30B-A3B` (fetched 2026-11-22; shared by every Qwen3-30B-A3B variant) | keep — re-fetchable |
+| `target/inkling2mini/` | 19.5 G | Inkling-2-Mini (26.4B, 3.4B active; depth-mixed, looped; NVFP4/MXFP8 experts as released), run directly — no packing step | `thinkingmachines/Inkling-2-Mini` (Apache 2.0 + AUP; fetched 2026-11-22, size = `x-linked-size` 19526019168) | keep — re-fetchable |
+| `target/hf/tiny-inkling2/` | 0.2 G | tiny-random/inkling-2 fixture + `ref_inkling.f32` / `tok_ref.json` dumps | `tiny-random/inkling-2` | keep — test fixture |
+| `target/hf/tiny-inkling2-loop/` | 0.2 G | looped variant built by `bench/make_inkling_loop_fixture.py` + `ref_inkling.f32` | derived | keep — test fixture |
 | `target/qwen30b/dense/dense_payload.wvq4` | 460 M | the 30B's own GPTQ rounding, recovered | recovered from `dense/` | **keep** — this is the 30B's quality |
 | `target/hf/` | 1.3 G | test fixtures | see below | **keep** — the test suite needs them |
 | `target/hf/Qwen2.5-0.5B/` | 954 M | the quality fixture | `Qwen/Qwen2.5-0.5B` | **keep** |
