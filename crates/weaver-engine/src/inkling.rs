@@ -44,6 +44,39 @@ use weaver_model::safetensors::{DType, SafeTensors};
 
 use crate::math::{bf16_to_f32, dot, threads};
 
+/// Wall time per stage, nanoseconds: attention, routed MoE, everything else
+/// in a layer. Read with [`prof`]; reset with [`prof_reset`].
+static PROF: [std::sync::atomic::AtomicU64; 6] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// `(expert loading, of which reading from the checkpoint, of which copying to the card)` seconds.
+pub fn prof_load() -> (f64, f64, f64) {
+    let g = |i: usize| PROF[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+    (g(3), g(4), g(5))
+}
+
+/// `(attention, moe, layer total)` seconds since the last reset.
+pub fn prof() -> (f64, f64, f64) {
+    let g = |i: usize| PROF[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+    (g(0), g(1), g(2))
+}
+
+pub fn prof_reset() {
+    for p in &PROF {
+        p.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn prof_add(i: usize, t: std::time::Instant) {
+    PROF[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -248,6 +281,87 @@ impl Lin {
         self.mv(x, &mut out);
         out
     }
+
+    /// `n` rows at once: `out[t * rows + r] = W[r] . x_t`. On the card this is
+    /// the tensor-core GEMM (activations rounded to fp16 once, bounded at
+    /// 2^-11 relative); on the host every weight row is widened once and
+    /// dotted with all `n` inputs.
+    pub fn mm(&self, xs: &[f32], n: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; n * self.rows];
+        if n == 1 {
+            self.mv(xs, &mut out);
+            return out;
+        }
+        // In sub-batches of GEMM_ROWS, so the card's GEMM staging stays bounded
+        // whatever the prompt length (an 8k-row call grew it until attention
+        // could not allocate).
+        if gemm_on() {
+            let mut ok = true;
+            let mut r0 = 0;
+            while ok && r0 < n {
+                let m = GEMM_ROWS.min(n - r0);
+                ok = crate::gpu::matmul_bf16(&self.w, self.rows, self.cols, &xs[r0 * self.cols..(r0 + m) * self.cols], m, None, &mut out[r0 * self.rows..(r0 + m) * self.rows]);
+                r0 += m;
+            }
+            if ok {
+                return out;
+            }
+        }
+        if crate::gpu::resident() > 0 && !gemm_on() {
+            // On the card without the GEMM: one f32 GEMV per row.
+            let mut ok = true;
+            for t in 0..n {
+                ok &= crate::gpu::gemv_bf16(&self.w, self.rows, self.cols, &xs[t * self.cols..(t + 1) * self.cols], None, &mut out[t * self.rows..(t + 1) * self.rows]);
+            }
+            if ok {
+                return out;
+            }
+        }
+        bf16_matmul_host(&self.w, self.rows, self.cols, xs, n, &mut out);
+        out
+    }
+}
+
+/// `WEAVER_INK_GEMM=0`: batched projections as per-row f32 GEMVs instead of
+/// the tensor-core GEMM (fp16 activations).
+fn gemm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WEAVER_INK_GEMM").map_or(true, |v| v != "0"))
+}
+
+fn bf16_matmul_host(w: &[u16], rows: usize, cols: usize, xs: &[f32], n: usize, out: &mut [f32]) {
+    let nt = cores().min(rows).max(1);
+    let per = rows.div_ceil(nt);
+    let parts: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..nt)
+            .map(|ti| {
+                s.spawn(move || {
+                    let (r0, r1) = (ti * per, ((ti + 1) * per).min(rows));
+                    let mut buf = vec![0.0f32; cols];
+                    let mut part = vec![0.0f32; n * (r1.saturating_sub(r0))];
+                    for r in r0..r1 {
+                        for (b, h) in buf.iter_mut().zip(&w[r * cols..(r + 1) * cols]) {
+                            *b = bf16_to_f32(*h);
+                        }
+                        for t in 0..n {
+                            part[t * (r1 - r0) + (r - r0)] = dot(&buf, &xs[t * cols..(t + 1) * cols]);
+                        }
+                    }
+                    part
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("matmul thread")).collect()
+    });
+    for (ti, part) in parts.iter().enumerate() {
+        let (r0, r1) = (ti * per, ((ti + 1) * per).min(rows));
+        if r1 <= r0 {
+            continue;
+        }
+        for t in 0..n {
+            out[t * rows + r0..t * rows + r1].copy_from_slice(&part[t * (r1 - r0)..(t + 1) * (r1 - r0)]);
+        }
+    }
 }
 
 /// Host bf16 matvec, split over rows. Narrow rows go one per dot; the widening
@@ -294,6 +408,23 @@ pub enum Conv {
 }
 
 impl Conv {
+    /// `n` rows in order, advancing the history row by row. Dynamic taps are
+    /// generated for all rows in one GEMM of `dynamic` (`n x hidden`).
+    fn step_rows(&self, x: &[f32], hist: &mut [f32], width: usize, dynamic: Option<&[f32]>, n: usize) -> Vec<f32> {
+        let c = self.channels();
+        let gen = match self {
+            Conv::Dynamic { proj, .. } => Some(proj.mm(dynamic.expect("dynamic taps need their input"), n)),
+            Conv::Static { .. } => None,
+        };
+        let gw = gen.as_ref().map(|g| g.len() / n);
+        let mut out = Vec::with_capacity(n * c);
+        for t in 0..n {
+            let g = gen.as_ref().map(|g| &g[t * gw.unwrap()..(t + 1) * gw.unwrap()]);
+            out.extend(self.step(&x[t * c..(t + 1) * c], hist, width, g));
+        }
+        out
+    }
+
     fn channels(&self) -> usize {
         match self {
             Conv::Static { channels, .. } | Conv::Dynamic { channels, .. } => *channels,
@@ -302,7 +433,7 @@ impl Conv {
 
     /// `hist` holds the previous `W - 1` inputs, oldest first, `C` each; it is
     /// advanced by one row. `dynamic` is the generating input for dynamic taps.
-    fn step(&self, x: &[f32], hist: &mut [f32], width: usize, dynamic: Option<&[f32]>) -> Vec<f32> {
+    fn step(&self, x: &[f32], hist: &mut [f32], width: usize, gen: Option<&[f32]>) -> Vec<f32> {
         let c = self.channels();
         let h = width - 1;
         // lagged(l) = x_{t-l}: lag 0 is the current input, lag l >= 1 is
@@ -321,8 +452,8 @@ impl Conv {
                     out[i] = (x[i] + f) * scale;
                 }
             }
-            Conv::Dynamic { static_w, proj, heads, .. } => {
-                let gen = proj.apply(dynamic.expect("dynamic taps need their input"));
+            Conv::Dynamic { static_w, heads, .. } => {
+                let gen = gen.expect("dynamic taps need their generated coefficients");
                 let per = c / heads;
                 let scale = ((2 * width + 1) as f32).powf(-0.5);
                 for i in 0..c {
@@ -350,6 +481,22 @@ pub struct Controller {
 }
 
 impl Controller {
+    fn apply_rows(&self, dest: &[f32], msg: &[f32], n: usize) -> Vec<f32> {
+        if n == 1 {
+            return self.apply(dest, msg);
+        }
+        let d = dest.len() / n;
+        let mut cat = Vec::with_capacity(2 * n * d);
+        for t in 0..n {
+            cat.extend(rms(&dest[t * d..(t + 1) * d], None, 1e-6));
+            cat.extend(rms(&msg[t * d..(t + 1) * d], None, 1e-6));
+        }
+        let h = self.down.mm(&cat, n);
+        let g = self.gain.mm(&h, n);
+        let f = self.forget.mm(&h, n);
+        (0..n * d).map(|i| (1.0 - f[i].tanh()) * dest[i] + g[i].tanh() * msg[i]).collect()
+    }
+
     fn apply(&self, dest: &[f32], msg: &[f32]) -> Vec<f32> {
         let mut cat = rms(dest, None, 1e-6);
         cat.extend(rms(msg, None, 1e-6));
@@ -425,6 +572,8 @@ pub struct InkLayer {
     wo: Lin,
     /// `[d_rel * rel_extent]`
     table: Vec<f32>,
+    /// The table on the card, when attention runs there.
+    table_dev: u64,
     rel_extent: usize,
     qscale: Vec<f32>,
     rscale: Vec<f32>,
@@ -452,6 +601,8 @@ pub struct InkModel {
     norm: Vec<f32>,
     unembed: Lin,
     on_gpu: bool,
+    /// Round the host KV to f16 (see [`InkModel::set_host_kv_f16`]).
+    host_kv_f16: bool,
     /// Routed experts cached in VRAM, in their stored encoding.
     gpu_experts: Option<std::sync::Mutex<GpuExperts>>,
 }
@@ -512,6 +663,31 @@ impl Ckpt {
 
 impl InkModel {
     pub fn load(dir: &Path) -> io::Result<InkModel> {
+        let gpu_on = std::env::var("WEAVER_GPU").map(|v| v != "0").unwrap_or(true);
+        Self::load_opts(dir, gpu_on)
+    }
+
+    /// `gpu: false` keeps every weight on the host (the exact f32 path).
+    pub fn load_opts(dir: &Path, gpu: bool) -> io::Result<InkModel> {
+        Self::load_with(dir, gpu, 4096)
+    }
+
+    /// Bytes of device KV a context of `ctx` tokens takes (f16 K and V per
+    /// layer application; window layers hold `window + chunk` rows).
+    pub fn device_kv_bytes(cfg: &InkConfig, ctx: usize) -> usize {
+        cfg.schedule()
+            .iter()
+            .map(|&(i, _)| {
+                let (_, kvh, hd) = cfg.geom(i);
+                let cap = if cfg.local[i] { (cfg.window + ATTN_ROWS).min(ctx) } else { ctx };
+                cap * kvh * hd * 2 * 2
+            })
+            .sum()
+    }
+
+    /// As [`load_opts`](Self::load_opts), with the card's expert pool sized
+    /// to leave room for a `ctx`-token device KV.
+    pub fn load_with(dir: &Path, gpu: bool, ctx: usize) -> io::Result<InkModel> {
         let cfg = InkConfig::from_dir(dir)?.ok_or_else(|| bad("not a depth-mixed (Inkling 2) checkpoint"))?;
         let ck = Ckpt::open(dir)?;
         let p = "model.llm.";
@@ -544,13 +720,14 @@ impl InkModel {
             dir: dir.to_path_buf(),
             cfg,
             on_gpu: false,
+            host_kv_f16: false,
             gpu_experts: None,
         };
-        let gpu_on = std::env::var("WEAVER_GPU").map(|v| v != "0").unwrap_or(true);
-        if gpu_on {
+        if gpu {
             m.on_gpu = m.upload_to_gpu();
             if m.on_gpu && std::env::var("WEAVER_INK_GPU_EXPERTS").map_or(true, |v| v != "0") {
-                m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers).map(std::sync::Mutex::new);
+                let kv = if m.gpu_attention() { Self::device_kv_bytes(&m.cfg, ctx) } else { 0 };
+                m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers, kv).map(std::sync::Mutex::new);
             }
         }
         Ok(m)
@@ -667,6 +844,7 @@ impl InkModel {
             ws: ck.lin(&format!("{a}attn_sink_proj.weight"))?,
             wo: ck.lin(&format!("{a}wo_ud.weight"))?,
             table,
+            table_dev: 0,
             rel_extent,
             qscale: ck.f32(&format!("{a}q_l2_clip.scale"))?,
             rscale: ck.f32(&format!("{a}rel_l2_clip.scale"))?,
@@ -698,11 +876,50 @@ impl InkModel {
                 ok &= crate::gpu::upload_bf16_raw(&lin.w);
             }
         }
+        if ok {
+            for l in &mut self.layers {
+                let bytes: Vec<u8> = l.table.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if let Some(a) = crate::gpu::alloc(bytes.len()) {
+                    if crate::gpu::copy_in(a, &bytes) {
+                        l.table_dev = a;
+                    } else {
+                        crate::gpu::free_ptr(a);
+                    }
+                }
+            }
+        }
         ok
     }
 
     pub fn on_gpu(&self) -> bool {
         self.on_gpu
+    }
+
+    /// Store the host KV at f16 precision, as the card does, so a host model
+    /// can check the card's arithmetic like for like. Applies to new states.
+    pub fn set_host_kv_f16(&mut self, on: bool) {
+        self.host_kv_f16 = on;
+    }
+
+    /// Attention runs on the card: the dense half is there, every relative
+    /// table uploaded, and the geometry fits the kernel (head_dim 128,
+    /// extent <= 1024). `WEAVER_INK_GPU_ATTN=0` keeps it on the host.
+    pub fn gpu_attention(&self) -> bool {
+        self.on_gpu
+            && std::env::var("WEAVER_INK_GPU_ATTN").map_or(true, |v| v != "0")
+            && self.layers.iter().enumerate().all(|(i, l)| {
+                let (h, kvh, hd) = self.cfg.geom(i);
+                l.table_dev != 0 && hd == 128 && l.rel_extent <= 1024 && h % kvh == 0
+            })
+    }
+
+    /// Free about `bytes` of expert slots (least recently used first) so a
+    /// scratch allocation can succeed. False when nothing could be freed.
+    fn release_experts(&self, bytes: usize) -> bool {
+        match &self.gpu_experts {
+            Some(g) => g.lock().expect("expert cache").release(bytes) > 0,
+            None => false,
+        }
     }
 
     /// `(slots, hits, misses, bytes uploaded)` of the VRAM expert cache.
@@ -729,10 +946,16 @@ impl InkModel {
             .map(|&(i, _)| {
                 let (_, kvh, hd) = c.geom(i);
                 let kv = kvh * hd;
-                let cap = if c.local[i] { c.window.min(ctx.max(1)) } else { ctx.max(1) };
+                // Window layers keep a chunk of slack beyond the window: a
+                // chunk's keys are appended before its rows attend.
+                let cap = if c.local[i] { (c.window + ATTN_ROWS).min(ctx.max(1)) } else { ctx.max(1) };
                 AppState {
                     cap,
                     pushed: 0,
+                    dev_k: 0,
+                    dev_v: 0,
+                    dev_tried: false,
+                    f16: self.host_kv_f16,
                     k: Vec::with_capacity(cap.min(4096) * kv),
                     v: Vec::with_capacity(cap.min(4096) * kv),
                     k_hist: vec![0.0; h * kv],
@@ -755,26 +978,61 @@ impl InkModel {
         Ok(raw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect())
     }
 
+    /// Run `ids` through the model from the state's next position, in chunks of
+    /// [`prefill_chunk`] rows: every layer application sees a chunk's rows
+    /// together (one GEMM per projection, the routed experts grouped). Returns
+    /// the softcapped scores for the last row, or for every row with `all`.
+    pub fn forward(&self, st: &mut InkState, ids: &[u32], all: bool) -> io::Result<Vec<Vec<f32>>> {
+        self.forward_chunked(st, ids, all, prefill_chunk())
+    }
+
+    /// [`forward`](Self::forward) with an explicit chunk (at most
+    /// [`prefill_chunk`], which sized the window rings).
+    pub fn forward_chunked(&self, st: &mut InkState, ids: &[u32], all: bool, chunk: usize) -> io::Result<Vec<Vec<f32>>> {
+        let chunk = chunk.max(1);
+        let mut out = Vec::new();
+        for (ci, part) in ids.chunks(chunk).enumerate() {
+            let last_chunk = (ci + 1) * chunk >= ids.len();
+            let mut got = self.forward_chunk(st, part, all, all || last_chunk)?;
+            out.append(&mut got);
+        }
+        Ok(out)
+    }
+
     /// Run one token through the model at the state's next position. Returns
-    /// the softcapped logits when `want_logits`.
-    pub fn step(&self, st: &mut InkState, id: u32, want_logits: bool) -> io::Result<Option<Vec<f32>>> {
+    /// the softcapped scores when `want`.
+    pub fn step(&self, st: &mut InkState, id: u32, want: bool) -> io::Result<Option<Vec<f32>>> {
+        let mut v = self.forward_chunk(st, &[id], false, want)?;
+        Ok(v.pop())
+    }
+
+    fn forward_chunk(&self, st: &mut InkState, ids: &[u32], all: bool, want: bool) -> io::Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
-        if st.pos >= st.ctx {
+        let n = ids.len();
+        let d = c.hidden;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if st.pos + n > st.ctx {
             return Err(bad(format!("context full ({} tokens)", st.ctx)));
         }
-        let pos = st.pos;
-        let x = rms(&self.embed_row(id)?, Some(&self.embed_norm), c.eps);
+        let p0 = st.pos;
+        let mut x = Vec::with_capacity(n * d);
+        for &id in ids {
+            x.extend(rms(&self.embed_row(id)?, Some(&self.embed_norm), c.eps));
+        }
         let mut state = Depth { blocks: Vec::new(), partial: x };
-        let sched = c.schedule();
         let mut app = 0usize;
         let mut run = |state: &mut Depth, i: usize, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, app: &mut usize| -> io::Result<()> {
-            let r = self.layer(i, &mut st.apps[*app], state, bank, mq, pos);
+            let tl = std::time::Instant::now();
+            let r = self.layer(i, &mut st.apps[*app], state, bank, mq, p0, n);
+            prof_add(2, tl);
             *app += 1;
             r
         };
         match &c.looped {
             None => {
-                for &(i, _) in &sched {
+                for i in 0..c.n_layers {
                     run(&mut state, i, None, None, &mut app)?;
                 }
             }
@@ -783,7 +1041,6 @@ impl InkModel {
                     run(&mut state, i, None, None, &mut app)?;
                 }
                 let prelude = state.clone();
-                let d = c.hidden;
                 for pass in 0..l.passes {
                     let bank = if pass > 0 {
                         let b = Depth { blocks: state.blocks[prelude.blocks.len() + 1..].to_vec(), partial: state.partial.clone() };
@@ -810,61 +1067,67 @@ impl InkModel {
                 }
             }
         }
-        st.pos += 1;
-        if !want_logits {
-            return Ok(None);
+        st.pos += n;
+        if !want {
+            return Ok(Vec::new());
         }
-        let h = mix(&state.blocks, &state.partial, &self.output_q, 1, c.normalize_values).remove(0);
-        let h = rms(&h, Some(&self.norm), c.eps);
-        let mut logits = vec![0.0f32; c.vocab];
-        self.unembed.mv(&h, &mut logits);
-        if c.softcap > 0.0 {
-            for v in logits.iter_mut() {
-                *v = c.softcap * (*v / c.softcap).tanh();
+        let rows: Vec<usize> = if all { (0..n).collect() } else { vec![n - 1] };
+        let m = rows.len();
+        let mut hs = Vec::with_capacity(m * d);
+        for &r in &rows {
+            let blocks: Vec<Vec<f32>> = state.blocks.iter().map(|b| b[r * d..(r + 1) * d].to_vec()).collect();
+            let h = mix(&blocks, &state.partial[r * d..(r + 1) * d], &self.output_q, 1, c.normalize_values).remove(0);
+            hs.extend(rms(&h, Some(&self.norm), c.eps));
+        }
+        let scores = self.unembed.mm(&hs, m);
+        let mut out = Vec::with_capacity(m);
+        for r in 0..m {
+            let mut l = scores[r * c.vocab..(r + 1) * c.vocab].to_vec();
+            if c.softcap > 0.0 {
+                for v in l.iter_mut() {
+                    *v = c.softcap * (*v / c.softcap).tanh();
+                }
             }
+            for v in l[c.unpadded_vocab.min(c.vocab)..].iter_mut() {
+                *v = f32::NEG_INFINITY;
+            }
+            out.push(l);
         }
-        for v in logits[c.unpadded_vocab.min(c.vocab)..].iter_mut() {
-            *v = f32::NEG_INFINITY;
-        }
-        Ok(Some(logits))
+        Ok(out)
     }
 
-    fn layer(
-        &self,
-        i: usize,
-        app: &mut AppState,
-        state: &mut Depth,
-        bank: Option<&Depth>,
-        mq: Option<[&[f32]; 4]>,
-        pos: usize,
-    ) -> io::Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn layer(&self, i: usize, app: &mut AppState, state: &mut Depth, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, p0: usize, n: usize) -> io::Result<()> {
         let c = &self.cfg;
+        let d = c.hidden;
         let l = &self.layers[i];
         let nq = if l.local { 1 } else { 3 };
         let mut streams: Vec<Vec<f32>> = match &l.attn_q {
             None => vec![state.partial.clone(); nq],
-            Some(q) => mix(&state.blocks, &state.partial, q, nq, c.normalize_values),
+            Some(q) => mix_rows(&state.blocks, &state.partial, q, nq, c.normalize_values, n, d),
         };
         let mut norms: Vec<&Vec<f32>> = l.norms.iter().collect();
         let mut messages = None;
         if let (Some(bank), Some(mq)) = (bank, mq) {
             let ctrl = l.ctrl.as_ref().ok_or_else(|| bad(format!("layer {i} has no loop controllers")))?;
-            let mut qs = Vec::with_capacity(4 * c.hidden);
+            let mut qs = Vec::with_capacity(4 * d);
             for q in mq {
                 qs.extend_from_slice(q);
             }
-            let msg = mix(&bank.blocks, &bank.partial, &qs, 4, true);
+            let msg = mix_rows(&bank.blocks, &bank.partial, &qs, 4, true, n, d);
             if l.local {
                 streams = vec![streams[0].clone(), streams[0].clone(), streams[0].clone()];
                 norms = vec![norms[0], norms[0], norms[0]];
             }
-            streams = (0..3).map(|k| ctrl[k].apply(&streams[k], &msg[k])).collect();
+            streams = (0..3).map(|k| ctrl[k].apply_rows(&streams[k], &msg[k], n)).collect();
             messages = Some(msg);
         }
-        let normed: Vec<Vec<f32>> = streams.iter().zip(&norms).map(|(s, n)| rms(s, Some(n), c.eps)).collect();
+        let normed: Vec<Vec<f32>> = streams.iter().zip(&norms).map(|(s, w)| rms_rows(s, Some(w), c.eps, d)).collect();
         let (xq, xk, xv) = if normed.len() == 1 { (&normed[0], &normed[0], &normed[0]) } else { (&normed[0], &normed[1], &normed[2]) };
-        let att = self.attention(i, app, xq, xk, xv, pos);
-        let att = l.attn_conv.step(&att, &mut app.attn_hist, c.conv_width, None);
+        let ta = std::time::Instant::now();
+        let att = self.attention(i, app, xq, xk, xv, p0, n)?;
+        prof_add(0, ta);
+        let att = l.attn_conv.step_rows(&att, &mut app.attn_hist, c.conv_width, None, n);
         if l.boundary {
             let sealed = std::mem::replace(&mut state.partial, att);
             state.blocks.push(sealed);
@@ -873,122 +1136,129 @@ impl InkModel {
                 *p += a;
             }
         }
-        let mut ms = mix(&state.blocks, &state.partial, &l.mlp_q, 1, c.normalize_values).remove(0);
+        let mut ms = mix_rows(&state.blocks, &state.partial, &l.mlp_q, 1, c.normalize_values, n, d).remove(0);
         if let (Some(msg), Some(ctrl)) = (&messages, &l.ctrl) {
-            ms = ctrl[3].apply(&ms, &msg[3]);
+            ms = ctrl[3].apply_rows(&ms, &msg[3], n);
         }
-        let mi = rms(&ms, Some(&l.mlp_norm), c.eps);
-        let mo = self.moe(i, l, &mi)?;
-        let mo = l.mlp_conv.step(&mo, &mut app.mlp_hist, c.conv_width, None);
+        let mi = rms_rows(&ms, Some(&l.mlp_norm), c.eps, d);
+        let tm = std::time::Instant::now();
+        let mo = self.moe(i, l, &mi, n)?;
+        prof_add(1, tm);
+        let mo = l.mlp_conv.step_rows(&mo, &mut app.mlp_hist, c.conv_width, None, n);
         for (p, m) in state.partial.iter_mut().zip(&mo) {
             *p += m;
         }
         Ok(())
     }
 
-    fn attention(&self, i: usize, app: &mut AppState, xq: &[f32], xk: &[f32], xv: &[f32], pos: usize) -> Vec<f32> {
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, i: usize, app: &mut AppState, xq: &[f32], xk: &[f32], xv: &[f32], p0: usize, n: usize) -> io::Result<Vec<f32>> {
         let c = &self.cfg;
         let l = &self.layers[i];
         let (h, kvh, hd) = c.geom(i);
         let kv = kvh * hd;
-        let q = l.wq.apply(xq);
-        let k_raw = l.wk.apply(xk);
-        let v_raw = l.wv.apply(xv);
-        let r = l.wr.apply(xq);
-        let gate = l.wg.apply(xq);
-        let sink = l.ws.apply(xq);
-        let mut k = l.kconv.step(&k_raw, &mut app.k_hist, c.conv_width, Some(xk));
-        let mut v = l.vconv.step(&v_raw, &mut app.v_hist, c.conv_width, Some(xv));
-        let tau = if l.local { 1.0 } else { 1.0 + c.log_alpha * (((pos as f32 + 1.0) / c.log_floor).max(1.0)).ln() };
-        let mut q = q;
-        for hh in 0..h {
-            l2clip(&mut q[hh * hd..(hh + 1) * hd], Some(&l.qscale[hh * hd..(hh + 1) * hd]), c.qk_clip, tau);
-        }
-        for kh in 0..kvh {
-            l2clip(&mut k[kh * hd..(kh + 1) * hd], None, c.qk_clip, 1.0);
-            if c.value_norm {
-                let n = rms(&v[kh * hd..(kh + 1) * hd], None, c.eps);
-                v[kh * hd..(kh + 1) * hd].copy_from_slice(&n);
-            }
-        }
         let dr = c.d_rel;
-        let mut r = r;
-        for hh in 0..h {
-            l2clip(&mut r[hh * dr..(hh + 1) * dr], Some(&l.rscale[hh * dr..(hh + 1) * dr]), c.rel_clip, tau);
-        }
-        // Append this position, as a ring on local layers.
-        app.push(&k, &v, kv);
-        let n = app.len(kv);
-        let first = pos + 1 - n; // absolute position of the oldest kept row
-        let g = h / kvh;
-        let scale = (hd as f32).powf(-0.5);
-        let ext = l.rel_extent;
-        let mut ctx = vec![0.0f32; h * hd];
-        let mut scores = vec![0.0f32; n];
-        for hh in 0..h {
-            let kh = hh / g;
-            let qh = &q[hh * hd..(hh + 1) * hd];
-            let rh = &r[hh * dr..(hh + 1) * dr];
-            let mut best = sink[hh];
-            for (s, sc) in scores.iter_mut().enumerate() {
-                let p = first + s;
-                let dist = pos - p;
-                let row = app.row(p, kv);
-                let mut v_ = dot(qh, &app.k[row + kh * hd..row + (kh + 1) * hd]) * scale;
-                if dist < ext {
-                    let mut b = 0.0f32;
-                    for (ri, rv) in rh.iter().enumerate() {
-                        b += rv * l.table[ri * ext + dist];
-                    }
-                    v_ += b;
-                }
-                *sc = v_;
-                if v_ > best {
-                    best = v_;
-                }
+        let mut q = l.wq.mm(xq, n);
+        let k_raw = l.wk.mm(xk, n);
+        let v_raw = l.wv.mm(xv, n);
+        let mut r = l.wr.mm(xq, n);
+        let gate = l.wg.mm(xq, n);
+        let sink = l.ws.mm(xq, n);
+        let mut k = l.kconv.step_rows(&k_raw, &mut app.k_hist, c.conv_width, Some(xk), n);
+        let mut v = l.vconv.step_rows(&v_raw, &mut app.v_hist, c.conv_width, Some(xv), n);
+        for t in 0..n {
+            let pos = p0 + t;
+            let tau = if l.local { 1.0 } else { 1.0 + c.log_alpha * (((pos as f32 + 1.0) / c.log_floor).max(1.0)).ln() };
+            for hh in 0..h {
+                let o = t * h * hd + hh * hd;
+                l2clip(&mut q[o..o + hd], Some(&l.qscale[hh * hd..(hh + 1) * hd]), c.qk_clip, tau);
+                let o = t * h * dr + hh * dr;
+                l2clip(&mut r[o..o + dr], Some(&l.rscale[hh * dr..(hh + 1) * dr]), c.rel_clip, tau);
             }
-            let mut sum = (sink[hh] - best).exp();
-            for sc in scores.iter_mut() {
-                *sc = (*sc - best).exp();
-                sum += *sc;
-            }
-            let out = &mut ctx[hh * hd..(hh + 1) * hd];
-            for (s, w) in scores.iter().enumerate() {
-                let row = app.row(first + s, kv);
-                let vr = &app.v[row + kh * hd..row + (kh + 1) * hd];
-                let w = w / sum;
-                for (o, x) in out.iter_mut().zip(vr) {
-                    *o += w * x;
+            for kh in 0..kvh {
+                let o = t * kv + kh * hd;
+                l2clip(&mut k[o..o + hd], None, c.qk_clip, 1.0);
+                if c.value_norm {
+                    let nv = rms(&v[o..o + hd], None, c.eps);
+                    v[o..o + hd].copy_from_slice(&nv);
                 }
             }
         }
-        for (x, gt) in ctx.iter_mut().zip(&gate) {
-            *x *= crate::math::sigmoid(*gt);
+        // Sub-chunks of at most ATTN_ROWS: append their keys, then attend. The
+        // window rings carry ATTN_ROWS of slack, so a prompt of any length goes
+        // through a layer without the ring growing.
+        let on_dev = self.gpu_attention() && app.device(kv);
+        let mut ctx = vec![0.0f32; n * h * hd];
+        let mut t0 = 0;
+        while t0 < n {
+            let m = ATTN_ROWS.min(n - t0);
+            let (qs, rs, ss) = (&q[t0 * h * hd..(t0 + m) * h * hd], &r[t0 * h * dr..(t0 + m) * h * dr], &sink[t0 * h..(t0 + m) * h]);
+            let out = &mut ctx[t0 * h * hd..(t0 + m) * h * hd];
+            if on_dev {
+                if !app.push_device(&k[t0 * kv..(t0 + m) * kv], &v[t0 * kv..(t0 + m) * kv], kv, m) {
+                    return Err(bad("device KV write failed"));
+                }
+                let held = app.pushed.min(app.cap);
+                let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.pushed - held];
+                let mut done = crate::gpu::ink_attn(qs, rs, ss, app.dev_k, app.dev_v, l.table_dev, m, geom, (hd as f32).powf(-0.5), out);
+                if !done && self.release_experts(512 << 20) {
+                    // The card was full: experts give way to the attention scratch.
+                    done = crate::gpu::ink_attn(qs, rs, ss, app.dev_k, app.dev_v, l.table_dev, m, geom, (hd as f32).powf(-0.5), out);
+                }
+                if !done {
+                    return Err(bad(format!("device attention failed (rc {}): {}", crate::gpu::ink_attn_rc(), crate::gpu::last_error())));
+                }
+            } else {
+                for t in t0..t0 + m {
+                    app.push(&k[t * kv..(t + 1) * kv], &v[t * kv..(t + 1) * kv], kv);
+                }
+                out.copy_from_slice(&attend_host(l.local.then_some(c.window), &l.table, l.rel_extent, dr, app, qs, rs, ss, p0 + t0, m, (h, kvh, hd)));
+            }
+            t0 += m;
         }
-        l.wo.apply(&ctx)
+        for (x, g) in ctx.iter_mut().zip(&gate) {
+            *x *= crate::math::sigmoid(*g);
+        }
+        Ok(l.wo.mm(&ctx, n))
     }
 
-    fn moe(&self, i: usize, l: &InkLayer, x: &[f32]) -> io::Result<Vec<f32>> {
+    fn moe(&self, i: usize, l: &InkLayer, x: &[f32], n: usize) -> io::Result<Vec<f32>> {
         let c = &self.cfg;
-        let logits = l.router.apply(x);
-        let s: Vec<f32> = logits.iter().map(|&v| crate::math::sigmoid(v)).collect();
-        let mut order: Vec<usize> = (0..c.n_experts).collect();
-        let choice = |e: usize| if c.gate_bias { s[e] + l.router_bias[e] } else { s[e] };
-        order.sort_by(|&a, &b| choice(b).partial_cmp(&choice(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-        let picked = &order[..c.top_k];
-        let total: f32 = picked.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
-        let weights: Vec<f32> = picked.iter().map(|&e| s[e] / total * c.route_scale).collect();
+        let d = c.hidden;
+        let scores = l.router.mm(x, n);
+        let mut picked = Vec::with_capacity(n * c.top_k);
+        let mut weights = Vec::with_capacity(n * c.top_k);
+        for t in 0..n {
+            let s: Vec<f32> = scores[t * c.n_experts..(t + 1) * c.n_experts].iter().map(|&v| crate::math::sigmoid(v)).collect();
+            let choice = |e: usize| if c.gate_bias { s[e] + l.router_bias[e] } else { s[e] };
+            let mut order: Vec<usize> = (0..c.n_experts).collect();
+            order.sort_by(|&a, &b| choice(b).partial_cmp(&choice(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+            let top = &order[..c.top_k];
+            let total: f32 = top.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
+            for &e in top {
+                picked.push(e);
+                weights.push(s[e] / total * c.route_scale);
+            }
+        }
         if let Some(g) = &self.gpu_experts {
             let mut g = g.lock().expect("expert cache");
-            if let Some(y) = g.run(&self.st, c, i, &l.experts, picked, &weights, x)? {
+            let got = if n == 1 {
+                g.run(&self.st, c, i, &l.experts, &picked, &weights, x)?
+            } else {
+                g.run_rows(&self.st, c, i, &l.experts, &picked, &weights, x, n)?
+            };
+            if let Some(y) = got {
                 return Ok(y);
             }
         }
-        let outs = self.run_experts(l, picked, &weights, x)?;
-        let mut y = vec![0.0f32; c.hidden];
-        for o in outs {
-            for (a, b) in y.iter_mut().zip(&o) {
-                *a += b;
+        let mut y = vec![0.0f32; n * d];
+        for t in 0..n {
+            let ks = t * c.top_k..(t + 1) * c.top_k;
+            let outs = self.run_experts(l, &picked[ks.clone()], &weights[ks], &x[t * d..(t + 1) * d])?;
+            for o in outs {
+                for (a, b) in y[t * d..(t + 1) * d].iter_mut().zip(&o) {
+                    *a += b;
+                }
             }
         }
         Ok(y)
@@ -1018,6 +1288,92 @@ impl InkModel {
     }
 }
 
+/// Rows per prefill chunk (`WEAVER_INK_CHUNK`). The window layers' KV rings
+/// carry this much slack beyond the window, so every row of a chunk still sees
+/// its whole window after the chunk's keys are appended.
+/// Rows per tensor-core GEMM call.
+const GEMM_ROWS: usize = 512;
+
+/// Rows attended per sub-chunk; also the window rings' slack beyond the window.
+const ATTN_ROWS: usize = 1024;
+
+/// Rows per grouped-expert launch (bounds the card's assignment scratch).
+const MOE_ROWS: usize = 1024;
+
+pub fn prefill_chunk() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("WEAVER_INK_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(8192))
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
+/// Host attention for `n` rows at positions `p0..p0+n` over the app's cache
+/// (which already holds them): GQA, relative bias over `rel_extent`, a sink
+/// logit with a zero value, and the window on local layers. Split over
+/// (row, head) pairs.
+#[allow(clippy::too_many_arguments)]
+fn attend_host(window: Option<usize>, table: &[f32], ext: usize, dr: usize, app: &AppState, q: &[f32], r: &[f32], sink: &[f32], p0: usize, n: usize, geom: (usize, usize, usize)) -> Vec<f32> {
+    let (h, kvh, hd) = geom;
+    let kv = kvh * hd;
+    let g = h / kvh;
+    let scale = (hd as f32).powf(-0.5);
+    let held = app.len(kv);
+    let first_kept = app.pushed - held;
+    let mut ctx = vec![0.0f32; n * h * hd];
+    let work = n * h;
+    let nt = cores().min(work).max(1);
+    let per = work.div_ceil(nt);
+    std::thread::scope(|s| {
+        for (ci, part) in ctx.chunks_mut(per * hd).enumerate() {
+            s.spawn(move || {
+                let mut scores = Vec::new();
+                for (k, out) in part.chunks_mut(hd).enumerate() {
+                    let job = ci * per + k;
+                    let (t, hh) = (job / h, job % h);
+                    let pos = p0 + t;
+                    let lo = window.map_or(0, |w| (pos + 1).saturating_sub(w)).max(first_kept);
+                    let kh = hh / g;
+                    let qh = &q[t * h * hd + hh * hd..t * h * hd + (hh + 1) * hd];
+                    let rh = &r[t * h * dr + hh * dr..t * h * dr + (hh + 1) * dr];
+                    let sk = sink[t * h + hh];
+                    scores.clear();
+                    let mut best = sk;
+                    for p in lo..=pos {
+                        let row = app.row(p, kv);
+                        let mut v_ = dot(qh, &app.k[row + kh * hd..row + (kh + 1) * hd]) * scale;
+                        let dist = pos - p;
+                        if dist < ext {
+                            let mut b = 0.0f32;
+                            for (ri, rv) in rh.iter().enumerate() {
+                                b += rv * table[ri * ext + dist];
+                            }
+                            v_ += b;
+                        }
+                        best = best.max(v_);
+                        scores.push(v_);
+                    }
+                    let mut sum = (sk - best).exp();
+                    for sc in scores.iter_mut() {
+                        *sc = (*sc - best).exp();
+                        sum += *sc;
+                    }
+                    for (j, w) in scores.iter().enumerate() {
+                        let row = app.row(lo + j, kv);
+                        let vr = &app.v[row + kh * hd..row + (kh + 1) * hd];
+                        let w = w / sum;
+                        for (o, x) in out.iter_mut().zip(vr) {
+                            *o += w * x;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    ctx
+}
+
 impl InkLayer {
     fn lins(&self) -> impl Iterator<Item = &Lin> {
         let mut v: Vec<&Lin> = vec![&self.wq, &self.wk, &self.wv, &self.wr, &self.wg, &self.ws, &self.wo, &self.router];
@@ -1044,6 +1400,9 @@ impl InkLayer {
 
 impl Drop for InkModel {
     fn drop(&mut self) {
+        for l in &self.layers {
+            crate::gpu::free_ptr(l.table_dev);
+        }
         if let Some(g) = self.gpu_experts.take() {
             for p in g.into_inner().map(|g| g.pools).unwrap_or_default() {
                 for a in p.slots {
@@ -1195,6 +1554,12 @@ struct Depth {
 pub struct AppState {
     cap: usize,
     pushed: usize,
+    /// f16 K and V rings on the card (0 = none); decided once, at first use.
+    dev_k: u64,
+    dev_v: u64,
+    dev_tried: bool,
+    /// Host KV rounded to f16, as the card stores it (for like-for-like checks).
+    f16: bool,
     k: Vec<f32>,
     v: Vec<f32>,
     k_hist: Vec<f32>,
@@ -1207,6 +1572,15 @@ impl AppState {
     /// Append the next position's K and V. Rows live at `position % cap`, so a
     /// local layer's cache is a ring of its window.
     fn push(&mut self, k: &[f32], v: &[f32], kv: usize) {
+        if self.f16 {
+            let r = |x: &[f32]| -> Vec<f32> { x.iter().map(|&v| crate::math::f16_to_f32(crate::math::f32_to_f16(v))).collect() };
+            let (k, v) = (r(k), r(v));
+            return self.push_exact(&k, &v, kv);
+        }
+        self.push_exact(k, v, kv)
+    }
+
+    fn push_exact(&mut self, k: &[f32], v: &[f32], kv: usize) {
         if self.k.len() / kv < self.cap {
             self.k.extend_from_slice(k);
             self.v.extend_from_slice(v);
@@ -1218,6 +1592,48 @@ impl AppState {
         self.pushed += 1;
     }
 
+    /// Whether this application's KV lives on the card, allocating it on
+    /// first use. Refused once means host for the life of the state.
+    fn device(&mut self, kv: usize) -> bool {
+        if !self.dev_tried {
+            self.dev_tried = true;
+            if self.pushed == 0 {
+                let bytes = self.cap * kv * 2;
+                let k = crate::gpu::alloc(bytes);
+                let v = crate::gpu::alloc(bytes);
+                match (k, v) {
+                    (Some(k), Some(v)) => {
+                        self.dev_k = k;
+                        self.dev_v = v;
+                    }
+                    (k, v) => {
+                        k.map(crate::gpu::free_ptr);
+                        v.map(crate::gpu::free_ptr);
+                    }
+                }
+            }
+        }
+        self.dev_k != 0
+    }
+
+    /// Append `n` rows to the device rings as f16, split at the wrap.
+    fn push_device(&mut self, k: &[f32], v: &[f32], kv: usize, n: usize) -> bool {
+        let kh: Vec<u16> = k.iter().map(|&x| crate::math::f32_to_f16(x)).collect();
+        let vh: Vec<u16> = v.iter().map(|&x| crate::math::f32_to_f16(x)).collect();
+        let mut t = 0;
+        while t < n {
+            let slot = (self.pushed + t) % self.cap;
+            let run = (self.cap - slot).min(n - t);
+            let off = (slot * kv * 2) as u64;
+            if !crate::gpu::ink_kv_put(self.dev_k + off, &kh[t * kv..(t + run) * kv]) || !crate::gpu::ink_kv_put(self.dev_v + off, &vh[t * kv..(t + run) * kv]) {
+                return false;
+            }
+            t += run;
+        }
+        self.pushed += n;
+        true
+    }
+
     /// Rows held.
     fn len(&self, kv: usize) -> usize {
         self.k.len() / kv
@@ -1226,6 +1642,13 @@ impl AppState {
     /// Start of absolute position `p`'s row.
     fn row(&self, p: usize, kv: usize) -> usize {
         (p % self.cap) * kv
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        crate::gpu::free_ptr(self.dev_k);
+        crate::gpu::free_ptr(self.dev_v);
     }
 }
 
@@ -1242,7 +1665,13 @@ impl InkState {
 
     /// Bytes of KV and convolution history held.
     pub fn bytes(&self) -> usize {
-        self.apps.iter().map(|a| 4 * (a.k.len() + a.v.len() + a.k_hist.len() + a.v_hist.len() + a.attn_hist.len() + a.mlp_hist.len())).sum()
+        self.apps
+            .iter()
+            .map(|a| {
+                let dev = if a.dev_k != 0 { 2 * a.pushed.min(a.cap) * (a.k_hist.len() / 3) * 2 } else { 0 };
+                dev + 4 * (a.k.len() + a.v.len() + a.k_hist.len() + a.v_hist.len() + a.attn_hist.len() + a.mlp_hist.len())
+            })
+            .sum()
     }
 }
 
@@ -1254,6 +1683,26 @@ fn rms(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
         Some(w) => x.iter().zip(w).map(|(v, g)| v * inv * g).collect(),
         None => x.iter().map(|v| v * inv).collect(),
     }
+}
+
+fn rms_rows(x: &[f32], w: Option<&[f32]>, eps: f32, d: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    for row in x.chunks(d) {
+        out.extend(rms(row, w, eps));
+    }
+    out
+}
+
+/// [`mix`] for `n` rows; each returned buffer is `n x d`.
+fn mix_rows(blocks: &[Vec<f32>], partial: &[f32], queries: &[f32], nq: usize, normalize_values: bool, n: usize, d: usize) -> Vec<Vec<f32>> {
+    let mut outs = vec![Vec::with_capacity(n * d); nq];
+    for t in 0..n {
+        let bs: Vec<Vec<f32>> = blocks.iter().map(|b| b[t * d..(t + 1) * d].to_vec()).collect();
+        for (k, m) in mix(&bs, &partial[t * d..(t + 1) * d], queries, nq, normalize_values).into_iter().enumerate() {
+            outs[k].extend(m);
+        }
+    }
+    outs
 }
 
 /// Clip a head vector to L2 norm `thr` (after an optional per-channel scale),
@@ -1344,7 +1793,7 @@ impl GpuExperts {
     /// Size the pools from free VRAM (less a reserve for staging and the
     /// driver), split by each encoding's share of the expert bytes.
     /// `WEAVER_INK_EXPERT_MIB` sets the budget explicitly.
-    fn new(cfg: &InkConfig, layers: &[InkLayer]) -> Option<GpuExperts> {
+    fn new(cfg: &InkConfig, layers: &[InkLayer], kv_reserve: usize) -> Option<GpuExperts> {
         let mut bytes_by = [0usize; 2];
         let mut slot_by = [0usize; 2];
         let mut count_by = [0usize; 2];
@@ -1359,7 +1808,10 @@ impl GpuExperts {
             Some(mib) => mib << 20,
             None => {
                 let (free, _) = crate::gpu::mem_info()?;
-                (free.max(0) as usize).saturating_sub(768 << 20)
+                // Beyond the KV: prefill scratch — the unembedding GEMM's
+                // output alone is `chunk x vocab` floats — plus staging.
+                let scratch = 8 * cfg.vocab * 4 + MOE_ROWS * cfg.top_k * (4 * cfg.inter + cfg.hidden) * 4 + ATTN_ROWS * cfg.heads * cfg.head_dim * 4 * 3;
+                (free.max(0) as usize).saturating_sub((640 << 20) + kv_reserve + scratch)
             }
         };
         let total: usize = bytes_by.iter().sum();
@@ -1387,6 +1839,98 @@ impl GpuExperts {
             return None;
         }
         Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new() })
+    }
+
+    /// Free least-recently-used slots, from the pool with the most, until about
+    /// `bytes` are released. Slots of the call in progress are kept.
+    fn release(&mut self, bytes: usize) -> usize {
+        let mut freed = 0usize;
+        while freed < bytes {
+            let Some(k) = (0..self.pools.len()).filter(|&k| !self.pools[k].slots.is_empty()).max_by_key(|&k| self.pools[k].slots.len()) else { break };
+            let pool = &mut self.pools[k];
+            let Some(s) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
+            if let Some(old) = pool.owner[s].take() {
+                self.map.remove(&old);
+            }
+            crate::gpu::free_ptr(pool.slots.swap_remove(s));
+            pool.owner.swap_remove(s);
+            pool.last_use.swap_remove(s);
+            // swap_remove moved the last slot into `s`: repoint its map entry.
+            if s < pool.slots.len() {
+                if let Some(o) = pool.owner[s] {
+                    self.map.insert(o, (k, s));
+                }
+            }
+            freed += pool.slot_bytes;
+        }
+        freed
+    }
+
+    /// Load every expert of `es` that is not resident, reading them from the
+    /// checkpoint in parallel (one reader per expert, up to eight at once)
+    /// before copying each into its slot. Each miss takes a distinct
+    /// least-recently-used slot outside the call in progress; when the pool
+    /// runs out, the rest are left to [`fetch`](Self::fetch).
+    fn load_many(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, es: &[usize]) -> io::Result<()> {
+        let k = fmt_index(ex.fmt);
+        let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+        if total > self.pools[k].slot_bytes {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut jobs: Vec<(usize, usize)> = Vec::new(); // (expert, slot)
+        for &e in es {
+            if !seen.insert(e) {
+                continue;
+            }
+            if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
+                self.pools[pk].last_use[slot] = self.clock;
+                continue;
+            }
+            let pool = &mut self.pools[k];
+            let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
+            pool.last_use[slot] = self.clock; // reserved for this call
+            if let Some(old) = pool.owner[slot].take() {
+                self.map.remove(&old);
+            }
+            jobs.push((e, slot));
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+        let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+        let read = |e: usize| -> io::Result<Vec<u8>> {
+            let mut b = vec![0u8; total];
+            st.read_raw_at(&ex.w13, (e * p13) as u64, &mut b[..p13])?;
+            st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut b[o_s13..o_s13 + s13])?;
+            st.read_raw_at(&ex.w2, (e * p2) as u64, &mut b[o_p2..o_p2 + p2])?;
+            st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut b[o_s2..o_s2 + s2])?;
+            Ok(b)
+        };
+        for batch in jobs.chunks(8) {
+            let tr = std::time::Instant::now();
+            let bufs: Vec<io::Result<Vec<u8>>> = std::thread::scope(|s| {
+                let hs: Vec<_> = batch.iter().map(|&(e, _)| s.spawn(move || read(e))).collect();
+                hs.into_iter().map(|h| h.join().expect("expert reader")).collect()
+            });
+            prof_add(4, tr);
+            let tc = std::time::Instant::now();
+            for (&(e, slot), buf) in batch.iter().zip(bufs) {
+                let buf = buf?;
+                let pool = &mut self.pools[k];
+                if !crate::gpu::copy_in(pool.slots[slot], &buf) {
+                    pool.last_use[slot] = 0;
+                    continue;
+                }
+                pool.owner[slot] = Some((layer, e));
+                self.map.insert((layer, e), (k, slot));
+                self.misses += 1;
+                self.bytes += total as u64;
+            }
+            prof_add(5, tc);
+        }
+        Ok(())
     }
 
     /// The device address of `(layer, e)`, loading it on a miss. Slots used in
@@ -1429,10 +1973,108 @@ impl GpuExperts {
         Ok(Some(addr))
     }
 
+    /// `n` rows' MoE on the card: the assignments sorted by expert, one group
+    /// per expert, launched in batches of resident experts. When the pool
+    /// cannot hold every expert the chunk needs at once, a batch is flushed
+    /// (the launch synchronises) and the call's slots become evictable again.
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows(&mut self, st: &SafeTensors, c: &InkConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
+        let (d, k) = (c.hidden, c.top_k);
+        // A layer's experts are loaded once for all the rows, then the rows go
+        // through in tiles that bound the card's assignment scratch.
+        self.clock += 1;
+        let mut all: Vec<usize> = picked.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        let t = std::time::Instant::now();
+        self.load_many(st, layer, ex, &all)?;
+        prof_add(3, t);
+        if n > MOE_ROWS {
+            let mut y = Vec::with_capacity(n * d);
+            for r0 in (0..n).step_by(MOE_ROWS) {
+                let m = MOE_ROWS.min(n - r0);
+                match self.run_rows_tile(st, c, layer, ex, &picked[r0 * k..(r0 + m) * k], &weights[r0 * k..(r0 + m) * k], &x[r0 * d..(r0 + m) * d], m)? {
+                    Some(o) => y.extend(o),
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(y));
+        }
+        self.run_rows_tile(st, c, layer, ex, picked, weights, x, n)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows_tile(&mut self, st: &SafeTensors, c: &InkConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
+        let (d, k) = (c.hidden, c.top_k);
+        let total = n * k;
+        // Assignment order: by expert, then by row.
+        let mut order: Vec<usize> = (0..total).collect();
+        order.sort_by_key(|&a| (picked[a], a));
+        let mut x_index = vec![0i32; total];
+        let mut wts = vec![0f32; total];
+        let mut asg = vec![0i32; total];
+        for (pos, &a) in order.iter().enumerate() {
+            x_index[pos] = (a / k) as i32;
+            wts[pos] = weights[a];
+            asg[a] = pos as i32;
+        }
+        if !crate::gpu::ink_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg) && (self.release(256 << 20) == 0 || !crate::gpu::ink_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg)) {
+            return Ok(None);
+        }
+        let fmt = fmt_index(ex.fmt) as i32;
+        let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
+        let nv = ex.fmt == ExpertFmt::Nvfp4;
+        let mut batch: Vec<crate::gpu::InkGroupDev> = Vec::new();
+        let mut a0 = 0usize;
+        while a0 < total {
+            let e = picked[order[a0]];
+            let mut a1 = a0;
+            while a1 < total && picked[order[a1]] == e {
+                a1 += 1;
+            }
+            let addr = match self.fetch(st, layer, ex, e)? {
+                Some(a) => a,
+                None => {
+                    // Pool full of this call's experts: run what is staged,
+                    // then let the call's slots be reused.
+                    if !crate::gpu::ink_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap) {
+                        return Ok(None);
+                    }
+                    batch.clear();
+                    self.clock += 1;
+                    match self.fetch(st, layer, ex, e)? {
+                        Some(a) => a,
+                        None => return Ok(None),
+                    }
+                }
+            };
+            batch.push(crate::gpu::InkGroupDev {
+                p13: addr,
+                s13: addr + o_s13 as u64,
+                p2: addr + o_p2 as u64,
+                s2: addr + o_s2 as u64,
+                o13: if nv { ex.outer13[e] } else { 1.0 },
+                o2: if nv { ex.outer2[e] } else { 1.0 },
+                a0: a0 as i32,
+                cnt: (a1 - a0) as i32,
+            });
+            a0 = a1;
+        }
+        if !crate::gpu::ink_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap) {
+            return Ok(None);
+        }
+        let mut out = vec![0.0f32; n * d];
+        if !crate::gpu::ink_rows_end(n, k, d, &mut out) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
     /// One MoE application on the card; `Ok(None)` sends it to the host path.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, st: &SafeTensors, c: &InkConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32]) -> io::Result<Option<Vec<f32>>> {
         self.clock += 1;
+        self.load_many(st, layer, ex, picked)?;
         let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
         let mut tab = Vec::with_capacity(picked.len());
         for (&e, &w) in picked.iter().zip(weights) {
@@ -1454,5 +2096,94 @@ impl GpuExperts {
             return Ok(None);
         }
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rnd(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    /// Every projection shape this family uses, many rows at once, on the card
+    /// (tensor-core GEMM) against the host. Needs a GPU (under the lock).
+    #[test]
+    fn device_projections_match_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_projections_match_host: no GPU");
+            return;
+        }
+        let mut seed = 11u64;
+        let n = 100;
+        for &(rows, cols) in &[(3072usize, 2304usize), (1024, 2304), (384, 2304), (24, 2304), (32, 2304), (128, 2304), (2304, 3072), (64, 4608), (2304, 64), (70000, 256), (201024, 64)] {
+            let w: Vec<u16> = (0..rows * cols).map(|_| crate::math::f32_to_bf16(rnd(&mut seed) * 0.05)).collect();
+            let lin = Lin { w, rows, cols };
+            let xs: Vec<f32> = (0..n * cols).map(|_| rnd(&mut seed)).collect();
+            let mut want = vec![0.0f32; n * rows];
+            bf16_matmul_host(&lin.w, rows, cols, &xs, n, &mut want);
+            assert!(crate::gpu::upload_bf16_raw(&lin.w));
+            let got = lin.mm(&xs, n);
+            crate::gpu::forget(lin.w.as_ptr() as usize, lin.w.len());
+            let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            let worst = got.iter().zip(&want).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+            eprintln!("mm {rows}x{cols}: worst |delta| {worst:.3e} of {scale:.3e}");
+            assert!(worst <= 2e-3 * scale, "mm {rows}x{cols} on the card differs by {worst} (scale {scale})");
+        }
+    }
+
+    /// The card's attention against the host's on identical f16-exact K/V:
+    /// windowed and full, with the ring wrapped. Needs a GPU (under the lock).
+    #[test]
+    fn device_attention_matches_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_attention_matches_host: no GPU");
+            return;
+        }
+        let (h, kvh, hd, dr, ext) = (8usize, 4usize, 128usize, 16usize, 24usize);
+        let kv = kvh * hd;
+        let mut seed = 7u64;
+        for &(window, cap, total, n) in &[(Some(16usize), 24usize, 40usize, 5usize), (None, 64, 50, 7)] {
+            let mut app = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            let mut dev = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            assert!(dev.device(kv));
+            let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
+            let tdev = crate::gpu::alloc(table.len() * 4).unwrap();
+            assert!(crate::gpu::copy_in(tdev, &table.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+            let mut worst = 0.0f32;
+            let mut p0 = 0;
+            while p0 < total {
+                let n = n.min(total - p0);
+                let k: Vec<f32> = (0..n * kv).map(|_| rnd(&mut seed) * 3.0).collect();
+                let v: Vec<f32> = (0..n * kv).map(|_| rnd(&mut seed)).collect();
+                let q: Vec<f32> = (0..n * h * hd).map(|_| rnd(&mut seed)).collect();
+                let r: Vec<f32> = (0..n * h * dr).map(|_| rnd(&mut seed)).collect();
+                let sink: Vec<f32> = (0..n * h).map(|_| rnd(&mut seed) * 4.0).collect();
+                for t in 0..n {
+                    app.push(&k[t * kv..(t + 1) * kv], &v[t * kv..(t + 1) * kv], kv);
+                }
+                let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, p0, n, (h, kvh, hd));
+                assert!(dev.push_device(&k, &v, kv, n));
+                let held = dev.pushed.min(dev.cap);
+                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, p0, dev.pushed - held];
+                let mut got = vec![0.0f32; n * h * hd];
+                assert!(crate::gpu::ink_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, n, geom, (hd as f32).powf(-0.5), &mut got));
+                for (g, w) in got.iter().zip(&want) {
+                    worst = worst.max((g - w).abs());
+                }
+                p0 += n;
+            }
+            crate::gpu::free_ptr(tdev);
+            eprintln!("device attention {:?}: worst |delta| {worst:.3e}", window);
+            assert!(worst < 1e-4, "device attention ({window:?}) differs from host by {worst}");
+        }
     }
 }

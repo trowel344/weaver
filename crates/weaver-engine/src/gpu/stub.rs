@@ -587,3 +587,40 @@ pub struct InkExpertDev {
 pub fn ink_moe(_fmt: i32, _tab: &[InkExpertDev], _d: usize, _inter: usize, _gc: f32, _uc: f32, _x: &[f32], _out: &mut [f32]) -> bool {
     false
 }
+
+/// One expert's group of assignments for `wg_ink_rows_groups`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct InkGroupDev {
+    pub p13: u64,
+    pub s13: u64,
+    pub p2: u64,
+    pub s2: u64,
+    pub o13: f32,
+    pub o2: f32,
+    pub a0: i32,
+    pub cnt: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ink_rows_begin(_x: &[f32], _n: usize, _d: usize, _inter: usize, _k: usize, _xi: &[i32], _w: &[f32], _asg: &[i32]) -> bool {
+    false
+}
+pub fn ink_rows_groups(_fmt: i32, _g: &[InkGroupDev], _d: usize, _inter: usize, _gc: f32, _uc: f32) -> bool {
+    false
+}
+pub fn ink_rows_end(_n: usize, _k: usize, _d: usize, _out: &mut [f32]) -> bool {
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ink_attn(_q: &[f32], _r: &[f32], _s: &[f32], _kc: u64, _vc: u64, _t: u64, _n: usize, _g: [usize; 9], _sc: f32, _ctx: &mut [f32]) -> bool {
+    false
+}
+pub fn ink_kv_put(_dst: u64, _src: &[u16]) -> bool {
+    false
+}
+
+pub fn ink_attn_rc() -> i32 {
+    0
+}

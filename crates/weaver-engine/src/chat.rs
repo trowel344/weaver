@@ -728,7 +728,7 @@ impl Session {
         if !opts.quiet {
             eprintln!("loading {}…", dir.display());
         }
-        let model = InkModel::load(dir).map_err(|e| format!("load {}: {e}", dir.display()))?;
+        let model = InkModel::load_with(dir, use_gpu, opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
         let tk = Tokenizer::open(opts.tokenizer.as_deref().unwrap_or(dir)).map_err(|e| format!("tokenizer: {e}"))?;
         for want in ["<|message_user|>", "<|content_text|>", "<|end_message|>"] {
             if tk.special_id(want).is_none() {
@@ -1061,12 +1061,14 @@ impl Session {
         let resumed = ink.fed.len();
         let t0 = Instant::now();
         let mut scores = Vec::new();
-        for (k, &id) in ids[resumed..].iter().enumerate() {
-            let last = resumed + k + 1 == ids.len();
-            if let Some(l) = ink.model.step(&mut ink.state, id, last).map_err(|e| e.to_string())? {
+        // The new part of the prompt in batched chunks: every layer sees a
+        // chunk's rows together; only the last row is scored.
+        if resumed < ids.len() {
+            let mut rows = ink.model.forward(&mut ink.state, &ids[resumed..], false).map_err(|e| e.to_string())?;
+            if let Some(l) = rows.pop() {
                 scores = l;
             }
-            ink.fed.push(id);
+            ink.fed.extend_from_slice(&ids[resumed..]);
         }
         if scores.is_empty() {
             return Err("nothing to continue from".into());

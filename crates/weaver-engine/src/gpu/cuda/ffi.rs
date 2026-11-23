@@ -38,6 +38,39 @@ extern "C" {
     pub(crate) fn wg_last_error() -> *const std::ffi::c_char;
     pub(crate) fn wg_alloc(bytes: usize) -> *mut u8;
     pub(crate) fn wg_free(p: *mut u8);
+    pub(crate) fn wg_ink_rows_begin(
+        x: *const f32,
+        n: i32,
+        d: i32,
+        inter: i32,
+        k: i32,
+        x_index: *const i32,
+        wts: *const f32,
+        asg: *const i32,
+    ) -> i32;
+    pub(crate) fn wg_ink_rows_groups(fmt: i32, groups: *const InkGroupDev, g: i32, d: i32, inter: i32, gc: f32, uc: f32) -> i32;
+    pub(crate) fn wg_ink_rows_end(n: i32, k: i32, d: i32, out: *mut f32) -> i32;
+    pub(crate) fn wg_ink_attn(
+        q: *const f32,
+        r: *const f32,
+        sink: *const f32,
+        kc: *const u8,
+        vc: *const u8,
+        table: *const f32,
+        n: i32,
+        h: i32,
+        kvh: i32,
+        hd: i32,
+        dr: i32,
+        ext: i32,
+        window: i32,
+        cap: i32,
+        pos0: i32,
+        first_kept: i32,
+        scale: f32,
+        ctx: *mut f32,
+    ) -> i32;
+    pub(crate) fn wg_ink_kv_put(dst: *mut u8, src: *const u16, halves: usize) -> i32;
     pub(crate) fn wg_ink_moe(
         fmt: i32,
         tab: *const InkExpertDev,
@@ -277,4 +310,18 @@ pub struct InkExpertDev {
     pub o13: f32,
     pub o2: f32,
     pub w: f32,
+}
+
+/// One expert's group of assignments for `wg_ink_rows_groups`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct InkGroupDev {
+    pub p13: u64,
+    pub s13: u64,
+    pub p2: u64,
+    pub s2: u64,
+    pub o13: f32,
+    pub o2: f32,
+    pub a0: i32,
+    pub cnt: i32,
 }

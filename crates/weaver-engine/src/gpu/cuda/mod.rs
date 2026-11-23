@@ -158,7 +158,7 @@ mod tests {
     }
 }
 
-pub use ffi::InkExpertDev;
+pub use ffi::{InkExpertDev, InkGroupDev};
 
 /// One routed-MoE application of a depth-mixed (Inkling 2) layer on the card:
 /// `out = sum_e w_e * down_e(act(gate_up_e(x)))` over `tab`, with the experts
@@ -171,4 +171,57 @@ pub fn ink_moe(fmt: i32, tab: &[InkExpertDev], d: usize, inter: usize, gate_cap:
         ffi::wg_ink_moe(fmt, tab.as_ptr(), tab.len() as i32, d as i32, inter as i32, gate_cap, up_cap, x.as_ptr(), out.as_mut_ptr())
     };
     rc == 0
+}
+
+/// Stage a chunk's rows for grouped expert launches (see `wg_ink_rows_begin`).
+#[allow(clippy::too_many_arguments)]
+pub fn ink_rows_begin(x: &[f32], n: usize, d: usize, inter: usize, k: usize, x_index: &[i32], wts: &[f32], asg: &[i32]) -> bool {
+    if !init() || x.len() < n * d || x_index.len() < n * k || wts.len() < n * k || asg.len() < n * k {
+        return false;
+    }
+    unsafe { ffi::wg_ink_rows_begin(x.as_ptr(), n as i32, d as i32, inter as i32, k as i32, x_index.as_ptr(), wts.as_ptr(), asg.as_ptr()) == 0 }
+}
+
+/// Run resident expert groups; synchronises before returning.
+pub fn ink_rows_groups(fmt: i32, groups: &[InkGroupDev], d: usize, inter: usize, gc: f32, uc: f32) -> bool {
+    groups.is_empty() || unsafe { ffi::wg_ink_rows_groups(fmt, groups.as_ptr(), groups.len() as i32, d as i32, inter as i32, gc, uc) == 0 }
+}
+
+/// Sum each row's assignments in router order and bring the rows home.
+pub fn ink_rows_end(n: usize, k: usize, d: usize, out: &mut [f32]) -> bool {
+    out.len() >= n * d && unsafe { ffi::wg_ink_rows_end(n as i32, k as i32, d as i32, out.as_mut_ptr()) == 0 }
+}
+
+/// Inkling 2 attention for `n` rows over a device f16 KV ring (see
+/// `wg_ink_attn`). `geom` is `(heads, kv_heads, head_dim, d_rel, extent,
+/// window (0 = full), cap, pos0, first_kept)`.
+#[allow(clippy::too_many_arguments)]
+pub fn ink_attn(q: &[f32], r: &[f32], sink: &[f32], kc: u64, vc: u64, table: u64, n: usize, geom: [usize; 9], scale: f32, ctx: &mut [f32]) -> bool {
+    let [h, kvh, hd, dr, ext, window, cap, pos0, first_kept] = geom;
+    if kc == 0 || vc == 0 || table == 0 || ctx.len() < n * h * hd {
+        return false;
+    }
+    let rc = unsafe {
+        ffi::wg_ink_attn(
+            q.as_ptr(), r.as_ptr(), sink.as_ptr(), kc as *const u8, vc as *const u8, table as *const f32,
+            n as i32, h as i32, kvh as i32, hd as i32, dr as i32, ext as i32, window as i32, cap as i32,
+            pos0 as i32, first_kept as i32, scale, ctx.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        INK_ATTN_RC.store(rc, std::sync::atomic::Ordering::Relaxed);
+    }
+    rc == 0
+}
+
+/// Copy f16 rows into device memory at `dst` (synchronous).
+pub fn ink_kv_put(dst: u64, src: &[u16]) -> bool {
+    dst != 0 && (src.is_empty() || unsafe { ffi::wg_ink_kv_put(dst as *mut u8, src.as_ptr(), src.len()) == 0 })
+}
+
+static INK_ATTN_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The last refusal code of [`ink_attn`] (see `wg_ink_attn`).
+pub fn ink_attn_rc() -> i32 {
+    INK_ATTN_RC.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -1,21 +1,28 @@
-//! Run a depth-mixed (Inkling 2) checkpoint on a prompt, one token at a time.
+//! Run a depth-mixed (Inkling 2) checkpoint on a prompt.
 //!
 //! ```text
-//! ink_probe <dir> (--text T | --ids 1,2,3) [--ref logits.f32] [--gen N] [--ctx N]
+//! ink_probe <dir> (--text T | --ids 1,2,3 | --file F --tokens N)
+//!           [--ref logits.f32] [--nll] [--decode] [--gen N] [--ctx N] [--chunk N] [--host]
 //! ```
 //!
-//! Prints the sequence NLL/PPL, the worst logit difference against a
-//! `bench/ref_inkling2.py` dump when `--ref` is given, prefill and decode speed,
-//! and a greedy continuation of `--gen` tokens.
+//! Prefill runs in chunks (`--chunk`, default the engine's), or one token at a
+//! time with `--decode`. `--nll` scores the prompt chunk by chunk (never holding
+//! more than a chunk of vocabulary rows); `--ref` compares every position with a
+//! `bench/ref_inkling2.py` dump. Then a greedy continuation of `--gen` tokens.
+//! Prints speeds, the stage profile, RSS, VRAM and the expert cache.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use weaver_engine::inkling::InkModel;
+use weaver_engine::inkling::{self, InkModel};
 use weaver_engine::tokenizer::Tokenizer;
 
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn flag(args: &[String], k: &str) -> bool {
+    args.iter().any(|a| a == k)
 }
 
 fn log_softmax_at(l: &[f32], i: usize) -> f32 {
@@ -38,9 +45,9 @@ fn rss_mib() -> f64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = PathBuf::from(args.get(1).expect("usage: ink_probe <dir> (--text T | --ids ...) [--ref F] [--gen N]"));
+    let dir = PathBuf::from(args.get(1).expect("usage: ink_probe <dir> (--text T | --ids ... | --file F --tokens N) [...]"));
     let t0 = Instant::now();
-    let m = InkModel::load(&dir).unwrap_or_else(|e| panic!("load {}: {e}", dir.display()));
+    let m = InkModel::load_opts(&dir, !flag(&args, "--host")).unwrap_or_else(|e| panic!("load {}: {e}", dir.display()));
     let tk = Tokenizer::open(&dir).ok();
     eprintln!(
         "loaded {} in {:.1}s: {:.1}B params, gpu={}, rss {:.0} MiB",
@@ -50,14 +57,22 @@ fn main() {
         m.on_gpu(),
         rss_mib()
     );
-    let ids: Vec<u32> = if let Some(s) = arg(&args, "--ids") {
+    let mut ids: Vec<u32> = if let Some(s) = arg(&args, "--ids") {
         s.split(',').map(|x| x.trim().parse().unwrap()).collect()
-    } else {
-        let text = arg(&args, "--text").expect("--text or --ids");
+    } else if let Some(f) = arg(&args, "--file") {
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{f}: {e}"));
         tk.as_ref().expect("tokenizer").encode(&text)
+    } else {
+        tk.as_ref().expect("tokenizer").encode(&arg(&args, "--text").expect("--text, --ids or --file"))
     };
+    if let Some(n) = arg(&args, "--tokens").map(|v| v.parse::<usize>().unwrap()) {
+        assert!(ids.len() >= n, "the file has only {} tokens", ids.len());
+        ids.truncate(n);
+    }
     let gen: usize = arg(&args, "--gen").map_or(0, |v| v.parse().unwrap());
     let ctx: usize = arg(&args, "--ctx").map_or(ids.len() + gen + 8, |v| v.parse().unwrap());
+    let chunk: usize = arg(&args, "--chunk").map_or(inkling::prefill_chunk(), |v| v.parse().unwrap());
+    let want_nll = flag(&args, "--nll");
     let reference = arg(&args, "--ref").map(|p| {
         let b = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
         let t = u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
@@ -65,62 +80,120 @@ fn main() {
         let d: Vec<f32> = b[8..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         (t, v, d)
     });
-    println!("ids {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
-    let mut st = m.new_state(ctx);
-    let mut nll = 0.0f64;
-    let mut worst = 0.0f32;
-    let mut agree = 0usize;
-    let mut last = Vec::new();
-    let tp = Instant::now();
-    for (p, &id) in ids.iter().enumerate() {
-        let need = reference.is_some() || p + 1 < ids.len() || p + 1 == ids.len();
-        let l = m.step(&mut st, id, need).expect("step").unwrap_or_default();
-        if let Some((t, v, d)) = &reference {
-            if p < *t {
-                let row = &d[p * v..(p + 1) * v];
-                let u = m.cfg.unpadded_vocab;
-                let scale = row[..u].iter().fold(0.0f32, |a, x| a.max(x.abs()));
-                let diff = l[..u].iter().zip(&row[..u]).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
-                worst = worst.max(diff / scale.max(1e-6));
-                agree += (argmax(&l[..u]) == argmax(&row[..u])) as usize;
+    if ids.len() <= 64 {
+        println!("ids {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    }
+    if let Some(n) = arg(&args, "--selfcheck").map(|v| v.parse::<usize>().unwrap()) {
+        // Prefill (one chunk) against decode, every position.
+        let ids = &ids[..n.min(ids.len())];
+        let mut a = m.new_state(ctx);
+        let dec: Vec<Vec<f32>> = ids.iter().map(|&id| m.step(&mut a, id, true).unwrap().unwrap()).collect();
+        let mut b = m.new_state(ctx);
+        let pre = m.forward_chunked(&mut b, ids, true, chunk).unwrap();
+        let u = m.cfg.unpadded_vocab;
+        let (mut worst, mut agree, mut nd, mut np) = (0.0f32, 0usize, 0.0f64, 0.0f64);
+        for p in 0..ids.len() {
+            let scale = dec[p][..u].iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            let diff = pre[p][..u].iter().zip(&dec[p][..u]).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+            worst = worst.max(diff / scale.max(1e-6));
+            agree += (argmax(&pre[p][..u]) == argmax(&dec[p][..u])) as usize;
+            if p + 1 < ids.len() {
+                nd -= log_softmax_at(&dec[p], ids[p + 1] as usize) as f64;
+                np -= log_softmax_at(&pre[p], ids[p + 1] as usize) as f64;
+            }
+            if p < 4 || p % 16 == 0 {
+                println!("  pos {p}: rel {:.3e}", diff / scale.max(1e-6));
             }
         }
-        if p + 1 < ids.len() {
-            nll -= log_softmax_at(&l, ids[p + 1] as usize) as f64;
+        let k = (ids.len() - 1) as f64;
+        println!("selfcheck {} tokens chunk {chunk}: prefill vs decode worst rel {worst:.3e}, argmax {agree}/{}, ppl decode {:.4} prefill {:.4}", ids.len(), ids.len(), (nd / k).exp(), (np / k).exp());
+        return;
+    }
+    let mut st = m.new_state(ctx);
+    let all = want_nll || reference.is_some();
+    let u = m.cfg.unpadded_vocab;
+    let (mut nll, mut scored, mut worst, mut agree) = (0.0f64, 0usize, 0.0f32, 0usize);
+    let mut last = Vec::new();
+    let mut prev: Option<Vec<f32>> = None;
+    inkling::prof_reset();
+    let tp = Instant::now();
+    let mut pos = 0usize;
+    let step_chunk = if flag(&args, "--decode") { 1 } else { chunk };
+    for part in ids.chunks(step_chunk) {
+        let rows = m.forward_chunked(&mut st, part, all, step_chunk).expect("forward");
+        if all {
+            for (j, l) in rows.iter().enumerate() {
+                let p = pos + j;
+                if let Some((t, v, d)) = &reference {
+                    if p < *t {
+                        let row = &d[p * v..(p + 1) * v];
+                        let scale = row[..u].iter().fold(0.0f32, |a, x| a.max(x.abs()));
+                        let diff = l[..u].iter().zip(&row[..u]).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+                        worst = worst.max(diff / scale.max(1e-6));
+                        agree += (argmax(&l[..u]) == argmax(&row[..u])) as usize;
+                    }
+                }
+                if let Some(pl) = prev.take() {
+                    nll -= log_softmax_at(&pl, ids[p] as usize) as f64;
+                    scored += 1;
+                }
+                prev = Some(l.clone());
+            }
         }
-        last = l;
+        if let Some(l) = rows.into_iter().last() {
+            last = l;
+        }
+        pos += part.len();
     }
     let pf = tp.elapsed().as_secs_f64();
-    if ids.len() > 1 {
-        let mean = nll / (ids.len() - 1) as f64;
-        println!("nll {mean:.6} ppl {:.4} over {} tokens", mean.exp(), ids.len() - 1);
+    let (pa, pm, pl) = inkling::prof();
+    let (ld, rd, cp) = inkling::prof_load();
+    println!("expert loading {ld:.1}s (reading {rd:.1}s, copying {cp:.1}s)");
+    if scored > 0 {
+        let mean = nll / scored as f64;
+        println!("nll {mean:.6} ppl {:.4} over {scored} tokens", mean.exp());
     }
     if let Some((t, _, _)) = &reference {
         println!("vs reference: worst relative logit error {worst:.3e}, argmax agreement {agree}/{}", t.min(&ids.len()));
     }
-    println!("prefill {} tokens in {pf:.2}s ({:.2} tok/s), rss {:.0} MiB, state {:.1} MiB", ids.len(), ids.len() as f64 / pf, rss_mib(), st.bytes() as f64 / 1048576.0);
+    println!(
+        "prefill {} tokens in {pf:.2}s ({:.1} tok/s, chunk {step_chunk}): attention {pa:.1}s, moe {pm:.1}s, rest {:.1}s; rss {:.0} MiB, state {:.1} MiB",
+        ids.len(),
+        ids.len() as f64 / pf,
+        pl - pa - pm,
+        rss_mib(),
+        st.bytes() as f64 / 1048576.0
+    );
     if gen > 0 {
+        inkling::prof_reset();
         let mut out = Vec::new();
         let td = Instant::now();
-        let mut next = argmax(&last[..m.cfg.unpadded_vocab]) as u32;
+        let mut next = argmax(&last[..u]) as u32;
         for _ in 0..gen {
             out.push(next);
             if m.cfg.eos.contains(&next) {
                 break;
             }
-            let l = m.step(&mut st, next, true).expect("step").expect("logits");
-            next = argmax(&l[..m.cfg.unpadded_vocab]) as u32;
+            let l = m.step(&mut st, next, true).expect("step").expect("scores");
+            next = argmax(&l[..u]) as u32;
         }
         let dt = td.elapsed().as_secs_f64();
-        println!("decode {} tokens in {dt:.2}s ({:.2} tok/s)", out.len(), out.len() as f64 / dt);
-        println!("gen ids {}", out.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        let (da, dm, dl) = inkling::prof();
+        println!(
+            "decode {} tokens in {dt:.2}s ({:.2} tok/s) at ctx {}: attention {da:.1}s, moe {dm:.1}s, rest {:.1}s",
+            out.len(),
+            out.len() as f64 / dt,
+            ids.len(),
+            dl - da - dm
+        );
         if let Some(tk) = &tk {
-            println!("gen text {:?}", tk.decode(&out));
+            let text = tk.decode(&out);
+            println!("gen text {:?}", if text.len() > 400 { &text[..text.char_indices().nth(400).map_or(text.len(), |c| c.0)] } else { &text });
         }
     }
     if let Some((slots, hits, misses, bytes)) = m.expert_cache_stats() {
         let rate = hits as f64 / (hits + misses).max(1) as f64;
-        println!("vram experts: {slots} slots, hit rate {:.3} ({hits} hits, {misses} misses), {:.0} MB uploaded", rate, bytes as f64 / 1e6);
+        println!("vram experts: {slots} slots, hit rate {rate:.3} ({hits} hits, {misses} misses), {:.0} MB uploaded", bytes as f64 / 1e6);
     }
     if let Some((free, total)) = weaver_engine::gpu::mem_info() {
         println!("vram used {:.0} MiB of {:.0}", (total - free) as f64 / 1048576.0, total as f64 / 1048576.0);

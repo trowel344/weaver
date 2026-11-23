@@ -5276,3 +5276,312 @@ int wg_ink_moe(int fmt, const WgInkExpert *tab_host, int n, int d, int inter, fl
 }
 
 }  // extern "C"
+
+// --- Inkling 2 experts, many rows: grouped by expert, tiled over tokens -------
+//
+// Prefill routes every row of a chunk; the rows that picked an expert form its
+// group, and one launch covers every resident group. A warp owns one weight
+// row and walks its group's rows eight at a time, decoding each weight block
+// once per eight tokens. Assignment-major buffers: `gu[a * 2I + r]`,
+// `act[a * I + j]`, `y[a * d + r]`; the combine sums each row's assignments in
+// router order, so the result does not depend on scheduling.
+
+extern "C" {
+typedef struct {
+    const uint8_t *p13, *s13, *p2, *s2;
+    float o13, o2;
+    int a0, cnt;  // this expert's assignments: a0 .. a0 + cnt
+} WgInkGroup;
+}
+
+#define INK_TT 8
+
+__global__ void ink_gemm_kernel(int fmt, const WgInkGroup *groups, int which, int rows, int cols,
+                                const float *x, const int *x_index, float *out) {
+    const WgInkGroup gr = groups[blockIdx.y];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    const uint8_t *p = which ? gr.p2 : gr.p13;
+    const uint8_t *s = which ? gr.s2 : gr.s13;
+    float outer = fmt == 0 ? (which ? gr.o2 : gr.o13) : 1.0f;
+    int blk = fmt == 0 ? 16 : 32;
+    int nb = cols / blk;
+    const uint8_t *pr = p + (size_t)r * (fmt == 0 ? cols / 2 : cols);
+    const uint8_t *sr = s + (size_t)r * nb;
+    for (int t0 = 0; t0 < gr.cnt; t0 += INK_TT) {
+        int tn = gr.cnt - t0 < INK_TT ? gr.cnt - t0 : INK_TT;
+        const float *xs[INK_TT];
+#pragma unroll
+        for (int j = 0; j < INK_TT; j++) {
+            int a = gr.a0 + t0 + (j < tn ? j : 0);
+            int row = x_index ? x_index[a] : a;
+            xs[j] = x + (size_t)row * cols;
+        }
+        float acc[INK_TT];
+#pragma unroll
+        for (int j = 0; j < INK_TT; j++) acc[j] = 0.0f;
+        for (int b = lane; b < nb; b += 32) {
+            float w[32];
+            if (fmt == 0) {
+                uint2 q = *reinterpret_cast<const uint2 *>(pr + b * 8);
+                float sc = ink_e4m3(sr[b]);
+#pragma unroll
+                for (int k = 0; k < 16; k++) {
+                    uint32_t word = k < 8 ? q.x : q.y;
+                    w[k] = c_ink_fp4[(word >> (4 * (k & 7))) & 15u] * sc;
+                }
+            } else {
+                const uint4 *q4 = reinterpret_cast<const uint4 *>(pr + b * 32);
+                float sc = exp2f((float)sr[b] - 127.0f);
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    uint4 q = q4[h];
+                    uint32_t wv[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                    for (int k = 0; k < 16; k++) w[h * 16 + k] = ink_e4m3((wv[k >> 2] >> (8 * (k & 3))) & 255u) * sc;
+                }
+            }
+            for (int j = 0; j < tn; j++) {
+                const float *xb = xs[j] + b * blk;
+                float sum = 0.0f;
+                if (fmt == 0) {
+#pragma unroll
+                    for (int k = 0; k < 16; k++) sum += w[k] * xb[k];
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 32; k++) sum += w[k] * xb[k];
+                }
+                acc[j] += sum;
+            }
+        }
+        for (int j = 0; j < INK_TT; j++) {
+            float v = wg_warp_reduce(acc[j]);
+            if (lane == 0 && j < tn) out[(size_t)(gr.a0 + t0 + j) * rows + r] = v * outer;
+        }
+    }
+}
+
+__global__ void ink_act_rows_kernel(int total, int inter, const float *gu, const float *wts, float gc, float uc,
+                                    float *act) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total * inter) return;
+    int a = i / inter, j = i % inter;
+    float g = gu[(size_t)a * 2 * inter + 2 * j], u = gu[(size_t)a * 2 * inter + 2 * j + 1];
+    float sg = 1.0f / (1.0f + expf(-g));
+    act[i] = gc * tanhf(g / gc) * sg * (uc * tanhf(u / uc)) * wts[a];
+}
+
+__global__ void ink_combine_kernel(int n, int k, int d, const int *asg, const float *y, float *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * d) return;
+    int r = i / d, c = i % d;
+    float s = 0.0f;
+    for (int j = 0; j < k; j++) s += y[(size_t)asg[r * k + j] * d + c];
+    out[i] = s;
+}
+
+static WgInkGroup *d_ink_groups = NULL;
+static int d_ink_groupcap = 0;
+static int *d_ink_idx = NULL, *d_ink_asg = NULL;
+static float *d_ink_wts = NULL, *d_ink_rgu = NULL, *d_ink_ract = NULL, *d_ink_ry = NULL;
+static size_t c_ink_idx = 0, c_ink_asg = 0, c_ink_wts = 0, c_ink_gu = 0, c_ink_act = 0, c_ink_y = 0;
+static int g_ink_total = 0;
+
+static int ink_grow(void **p, size_t *cap, size_t need) {
+    if (*cap >= need) return 0;
+    if (*p) cudaFree(*p);
+    *p = NULL;
+    *cap = 0;
+    if (cudaMalloc(p, need) != cudaSuccess) {
+        cudaGetLastError();
+        *p = NULL;
+        return -1;
+    }
+    *cap = need;
+    return 0;
+}
+
+extern "C" {
+
+// Stage a chunk's rows (n x d), each assignment's source row and routing
+// weight, and each row's assignments in router order (n x k).
+int wg_ink_rows_begin(const float *x_host, int n, int d, int inter, int k, const int *x_index, const float *wts,
+                      const int *asg) {
+    size_t total = (size_t)n * k;
+    if (wg_reserve((size_t)n * d, (size_t)n * d) != 0) return -1;
+    memcpy(h_x, x_host, (size_t)n * d * sizeof(float));
+    if (cudaMemcpyAsync(g_x, h_x, (size_t)n * d * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess)
+        return -1;
+    if (ink_grow((void **)&d_ink_idx, &c_ink_idx, total * sizeof(int)) ||
+        ink_grow((void **)&d_ink_asg, &c_ink_asg, total * sizeof(int)) ||
+        ink_grow((void **)&d_ink_wts, &c_ink_wts, total * sizeof(float)) ||
+        ink_grow((void **)&d_ink_rgu, &c_ink_gu, total * 2 * inter * sizeof(float)) ||
+        ink_grow((void **)&d_ink_ract, &c_ink_act, total * inter * sizeof(float)) ||
+        ink_grow((void **)&d_ink_ry, &c_ink_y, total * d * sizeof(float)))
+        return -1;
+    if (cudaMemcpyAsync(d_ink_idx, x_index, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_ink_asg, asg, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_ink_wts, wts, total * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess)
+        return -1;
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -1;
+    g_ink_total = (int)total;
+    return 0;
+}
+
+// Run `g` expert groups, all resident. Synchronises before returning, so the
+// caller may then refill any slot these groups read.
+int wg_ink_rows_groups(int fmt, const WgInkGroup *groups, int g, int d, int inter, float gc, float uc) {
+    if (g <= 0) return 0;
+    if (d_ink_groupcap < g) {
+        if (d_ink_groups) cudaFree(d_ink_groups);
+        if (cudaMalloc((void **)&d_ink_groups, (size_t)g * sizeof(WgInkGroup)) != cudaSuccess) {
+            cudaGetLastError();
+            d_ink_groups = NULL;
+            d_ink_groupcap = 0;
+            return -1;
+        }
+        d_ink_groupcap = g;
+    }
+    if (cudaMemcpyAsync(d_ink_groups, groups, (size_t)g * sizeof(WgInkGroup), cudaMemcpyHostToDevice, g_stream) !=
+        cudaSuccess)
+        return -1;
+    int rows13 = 2 * inter;
+    dim3 g1((rows13 + 7) / 8, g);
+    ink_gemm_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
+    int total = g_ink_total;
+    ink_act_rows_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_ink_rgu, d_ink_wts, gc,
+                                                                           uc, d_ink_ract);
+    dim3 g2((d + 7) / 8, g);
+    ink_gemm_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_ink_groups, 1, d, inter, d_ink_ract, NULL, d_ink_ry);
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    return (int)cudaStreamSynchronize(g_stream);
+}
+
+int wg_ink_rows_end(int n, int k, int d, float *out_host) {
+    ink_combine_kernel<<<(n * d + 255) / 256, 256, 0, g_stream>>>(n, k, d, d_ink_asg, d_ink_ry, g_out);
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    return wg_finish((size_t)n * d, out_host);
+}
+
+}  // extern "C"
+
+// --- Inkling 2 attention on the card -------------------------------------------
+//
+// K and V live in VRAM as f16, `cap` rows per layer application, row of
+// absolute position p at `p % cap` (a ring on window layers). One warp per
+// (query row, head): the relative-bias profile for the distances it can see is
+// built in shared memory first, then an online softmax runs over the keys with
+// the per-head sink as an extra logit whose value is zero. head_dim is 128:
+// each lane holds four dimensions.
+
+#define INK_AW 8          // warps per block
+
+// Every lane gets the sum (`wg_warp_reduce` leaves it in lane 0 only).
+__device__ __forceinline__ float ink_warp_allsum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+#define INK_PROF 1024     // max relative extent kept in shared memory
+
+__global__ void ink_attn_kernel(const float *q, const float *r, const float *sink, const __half *kc, const __half *vc,
+                                const float *table, int n, int h, int kvh, int dr, int ext, int window, int cap,
+                                int pos0, int first_kept, float scale, float *ctx) {
+    __shared__ float prof[INK_AW][INK_PROF];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int job = blockIdx.x * INK_AW + warp;
+    if (job >= n * h) return;
+    int t = job / h, hh = job % h, kh = hh / (h / kvh);
+    int pos = pos0 + t;
+    int lo = window > 0 ? pos + 1 - window : 0;
+    if (lo < first_kept) lo = first_kept;
+    if (lo < 0) lo = 0;
+    const int hd = 128;
+    const float *qh = q + ((size_t)t * h + hh) * hd;
+    const float *rh = r + ((size_t)t * h + hh) * dr;
+    int span = pos - lo + 1;
+    int np = span < ext ? span : ext;
+    if (np > INK_PROF) np = INK_PROF;
+    for (int dd = lane; dd < np; dd += 32) {
+        float b = 0.0f;
+        for (int k = 0; k < dr; k++) b += rh[k] * table[(size_t)k * ext + dd];
+        prof[warp][dd] = b;
+    }
+    __syncwarp();
+    float q0 = qh[lane * 4], q1 = qh[lane * 4 + 1], q2 = qh[lane * 4 + 2], q3 = qh[lane * 4 + 3];
+    float m = sink[(size_t)t * h + hh];
+    float l = 1.0f;  // the sink's own term, exp(sink - m) with m = sink
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    size_t kv = (size_t)kvh * hd;
+    for (int p = lo; p <= pos; p++) {
+        size_t row = (size_t)(p % cap) * kv + (size_t)kh * hd + lane * 4;
+        const __half2 *k2 = reinterpret_cast<const __half2 *>(kc + row);
+        float2 ka = __half22float2(k2[0]), kb = __half22float2(k2[1]);
+        float s = q0 * ka.x + q1 * ka.y + q2 * kb.x + q3 * kb.y;
+        s = ink_warp_allsum(s) * scale;
+        int dist = pos - p;
+        if (dist < np) s += prof[warp][dist];
+        float mn = fmaxf(m, s);
+        float c = __expf(m - mn), w = __expf(s - mn);
+        const __half2 *v2 = reinterpret_cast<const __half2 *>(vc + row);
+        float2 va = __half22float2(v2[0]), vb = __half22float2(v2[1]);
+        a0 = a0 * c + w * va.x;
+        a1 = a1 * c + w * va.y;
+        a2 = a2 * c + w * vb.x;
+        a3 = a3 * c + w * vb.y;
+        l = l * c + w;
+        m = mn;
+    }
+    float inv = 1.0f / l;
+    float *o = ctx + ((size_t)t * h + hh) * hd + lane * 4;
+    o[0] = a0 * inv;
+    o[1] = a1 * inv;
+    o[2] = a2 * inv;
+    o[3] = a3 * inv;
+}
+
+static float *d_ink_q = NULL, *d_ink_r = NULL, *d_ink_s = NULL, *d_ink_ctx = NULL;
+static size_t c_ink_q = 0, c_ink_r = 0, c_ink_s = 0, c_ink_ctx = 0;
+
+extern "C" {
+
+// ctx[n x h x 128] for rows at positions pos0..pos0+n, whose keys are already
+// in `kc`/`vc`. `window` 0 means full attention. Requires head_dim 128 and
+// a relative extent of at most 1024.
+int wg_ink_attn(const float *q, const float *r, const float *sink, const void *kc, const void *vc, const float *table,
+                int n, int h, int kvh, int hd, int dr, int ext, int window, int cap, int pos0, int first_kept, float scale,
+                float *ctx_host) {
+    // Distinct codes so a refusal says where: -2 geometry, -3 device scratch,
+    // -4 pinned staging, -5 copies, -6 launch, -7 sync.
+    if (hd != 128 || ext > INK_PROF || n <= 0 || h % kvh != 0) return -2;
+    if (wg_streams() != 0) return -6;
+    size_t nq = (size_t)n * h * hd, nr = (size_t)n * h * dr, ns = (size_t)n * h;
+    if (ink_grow((void **)&d_ink_q, &c_ink_q, nq * 4) || ink_grow((void **)&d_ink_r, &c_ink_r, nr * 4) ||
+        ink_grow((void **)&d_ink_s, &c_ink_s, ns * 4) || ink_grow((void **)&d_ink_ctx, &c_ink_ctx, nq * 4))
+        return -3;
+    if (wg_ensure_host(nq) != 0) return -4;
+    memcpy(h_x, q, nq * 4);
+    if (cudaMemcpyAsync(d_ink_q, h_x, nq * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
+    if (cudaMemcpyAsync(d_ink_r, r, nr * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
+    if (cudaMemcpyAsync(d_ink_s, sink, ns * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
+    int jobs = n * h;
+    ink_attn_kernel<<<(jobs + INK_AW - 1) / INK_AW, INK_AW * 32, 0, g_stream>>>(
+        d_ink_q, d_ink_r, d_ink_s, (const __half *)kc, (const __half *)vc, table, n, h, kvh, dr, ext, window, cap, pos0,
+        first_kept, scale, d_ink_ctx);
+    if (cudaGetLastError() != cudaSuccess) return -6;
+    if (cudaMemcpyAsync(h_out, d_ink_ctx, nq * 4, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -5;
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -7;
+    memcpy(ctx_host, h_out, nq * 4);
+    return 0;
+}
+
+// Write `rows` f16 rows of `kv` halves into a device ring at slot `slot0`
+// (no wrap inside one call; the caller splits).
+int wg_ink_kv_put(void *dst, const uint16_t *src, size_t halves) {
+    if (wg_streams() != 0) return -1;
+    if (cudaMemcpyAsync(dst, src, halves * 2, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+    return (int)cudaStreamSynchronize(g_stream);
+}
+
+}  // extern "C"
