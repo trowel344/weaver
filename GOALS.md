@@ -884,3 +884,50 @@ below, already measured as losses.
 - Back-to-back in one session per the A2 rule; no claim rests on two separate
   runs agreeing (this box spreads ~10% run to run).
 - Quality is still Gate C: no lever lands that moves PPL or the KL slope.
+
+### v3 results (measured 2026-11-24, branch `experiment/agent-prefix-cache`)
+
+Real-text bench that replaced the synthetic: `/tmp/real_ids.txt` (551864 Ornith
+ids from 1.8 MB of Rust source), prompt 4000 + decode 1500 at 48k context,
+1500 steps/token-positions replayed:
+
+| context | decode | wait | compute | hit rate | MB/token | drive |
+|---|---|---|---|---|---|---|
+| 48k real text | **10.5-10.8 tok/s** (93 ms) | 76 ms | 17 ms | 78.35% | 110.5 | 1.3 |
+| 95k synthetic | 18.6-18.9 tok/s (53-54 ms) | 34 ms | 18-19 ms | 90.4-90.5% | 48-49 | 0.95 |
+
+The synthetic number flatters by 8 points of hit rate. The real number is the goal.
+
+**The drive wall (measured, not inferred).** Raw O_DIRECT 1.6 MB random reads:
+1.17 ms (1.44 GB/s); buffered (page cache) 4.2 ms — O_DIRECT stays. In-path per
+miss 2.62 ms (pread) + 0.17 ms copy_in: the FS serializes concurrent reads, so
+with ~2 in flight each costs ~2.5 ms. 69 misses/token x 1.6 MB / 1.3 GB/s ~=
+76 ms wait. Readers 1/2/4/8: wait 102/87/81/76 ms; 16/32 flat — concurrency
+slices a fixed ~1.3 GB/s pie, it does not grow it.
+
+**Why 20 is out of reach at 4 bits (proof).** 20 tok/s = <= 50 ms/token =
+<= 41 MB/token at 1.3 GB/s = <= 27 misses of 320 = >= 91.6% hit rate. Belady
+OPT on a 480k-access real trace at our 3239 slots: 89.8% — above every online
+policy (LRU 78.4% = measured 78.35%, SLRU 78.9%, static-topK 70%). 91.6% >
+optimal: **impossible at 4-bit bytes-per-miss on this drive, regardless of
+policy.** Frequency/admission policies (S3-FIFO 78.3, W-TinyLFU ~65,
+SLRU+admit ~65) all lose to plain LRU. Reuse distances: median 1600 accesses,
+25%+ beyond 6000 — the working set is genuinely larger than the cache.
+
+**Killed 2026-11-24:** naive low-bit cold tier — per-group RTN 2-bit/3-bit on
+real blobs gives 740%/123% median MLP relative error (probe valid: 4-bit
+self-RTN = 0.0000); needs Hessian-aware (GPTQ-style) quantization, a research
+program, not a lever. Dynamic top-k — router is flat (rank-1 21.7%, bottom-2
+carry 17.8% of mass); dropping experts craters quality. Residency HashMap for
+`find()` — implemented, bit-identical outputs under `WEAVER_DETERMINISTIC=1`
+(identical argmax tops + NLL across runs, hit rate in the pre-change band),
+no measurable gain (host scans ~1 ms of 93) — reverted, tree kept clean.
+`WEAVER_ODIRECT=0`, reader scaling past 8, MTP/router-prefetch/deferral: prior
+or same-day losses, recorded above.
+
+**Honest ceiling on this box: ~12-14 tok/s at 100k real text** (lever 4
+attention trim + policy crumbs). 20 needs fewer bytes per miss (smart low-bit
+cold tier) or more drive (faster random reads / more VRAM for slots).
+Instruments kept in-tree: `WEAVER_A2_TRACE` demand trace, `WEAVER_ROUTE_TRACE`
+router weights, `A2IO` read/copy-ms split, reader pread/copy atomics
+(`reader_io_ns`), `read_lat` pager probe.

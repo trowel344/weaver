@@ -337,6 +337,13 @@ fn main() {
     // this is exactly the prefill's split. Printed under WEAVER_PROF below.
     let stage_prefill = weaver_engine::model::stage_prof();
     let after_prefill = experts.stats();
+    let (READ0, COPY0) = weaver_engine::expert::reader_io_ns();
+    // `WEAVER_A2_TRACE=<path>`: record every demand (layer, expert) access from
+    // here on — i.e. decode only — for offline cache-policy simulation.
+    if let Ok(path) = std::env::var("WEAVER_A2_TRACE") {
+        experts.trace_to(&path);
+        eprintln!("  expert trace: {path} (decode accesses only)");
+    }
     let rss_probe = std::env::var("WEAVER_A2_RSS").is_ok();
     if rss_probe {
         eprintln!("  rss after prefill: {:.0} MiB", rss_mib());
@@ -674,6 +681,18 @@ fn main() {
         d.prefetch_wasted_bytes as f64 / MIB / decode as f64
     );
 
+    // Reader-thread I/O split over the decode window: mean `pread` vs mean
+    // host->device copy per disk miss. Tells a slow drive from a slow copy.
+    {
+        let (r0, c0) = (READ0, COPY0);
+        let (r1, c1) = weaver_engine::expert::reader_io_ns();
+        let m = d.misses.max(1) as f64;
+        eprintln!(
+            "A2IO read_ms_per_miss={:.3} copy_ms_per_miss={:.3}",
+            (r1 - r0) as f64 / 1e6 / m,
+            (c1 - c0) as f64 / 1e6 / m
+        );
+    }
     // Per-layer view: the cache is shared across 48 layers, so a per-layer hit
     // rate is what tells you whether the hot set is stable or just thrashing.
     println!(

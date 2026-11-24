@@ -1466,6 +1466,27 @@ mod imp {
                             crate::lookahead::add_hint_ns(t0.elapsed().as_nanos() as u64);
                         }
                         let (sel, w) = moe::route_from_logits(p, pin_out.as_slice()[out_rl..out_rl + e].to_vec());
+                        // `WEAVER_ROUTE_TRACE=<path>`: one `layer id:weight ...` line
+                        // per routed row, for studying router skew (dynamic
+                        // top-k). Same format as the `moe_block` hook.
+                        if std::env::var("WEAVER_ROUTE_TRACE").is_ok() {
+                            static TRACE: std::sync::OnceLock<std::sync::Mutex<std::io::BufWriter<std::fs::File>>> =
+                                std::sync::OnceLock::new();
+                            let path = std::env::var("WEAVER_ROUTE_TRACE").unwrap();
+                            let mut t = TRACE
+                                .get_or_init(|| {
+                                    let f = std::fs::File::create(&path).expect("create route trace");
+                                    std::sync::Mutex::new(std::io::BufWriter::new(f))
+                                })
+                                .lock()
+                                .unwrap();
+                            use std::io::Write;
+                            write!(t, "{i}").ok();
+                            for (k, &ex) in sel.iter().enumerate() {
+                                write!(t, " {ex}:{:.6}", w[k]).ok();
+                            }
+                            writeln!(t).ok();
+                        }
                         let mut wanted = sel.clone();
                         wanted.sort_unstable();
                         wanted.dedup();

@@ -884,6 +884,30 @@ pub fn moe_block(
     let tp = std::time::Instant::now();
     let routes = route_rows(p, x, n, hidden);
     crate::pftrace::add(6, tp);
+    // `WEAVER_ROUTE_TRACE=<path>`: one `layer id:weight ...` line per routed
+    // row, for studying router skew (dynamic top-k). Gated to single-row calls
+    // so prefill chunks do not flood it; decode is one row per forward.
+    if n == 1 {
+        static TRACE: std::sync::OnceLock<
+            std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
+        > = std::sync::OnceLock::new();
+        if let Some(path) = std::env::var("WEAVER_ROUTE_TRACE").ok() {
+            let mut t = TRACE
+                .get_or_init(|| {
+                    let f = std::fs::File::create(&path).expect("create route trace");
+                    std::sync::Mutex::new(std::io::BufWriter::new(f))
+                })
+                .lock()
+                .unwrap();
+            use std::io::Write;
+            let (sel, w) = &routes[0];
+            write!(t, "{layer}").ok();
+            for (i, &e) in sel.iter().enumerate() {
+                write!(t, " {e}:{:.6}", w[i]).ok();
+            }
+            writeln!(t).ok();
+        }
+    }
 
     // Deferral is decided before `begin_layer`, which would make every selected
     // expert look resident. A deferred expert is still announced (its read must

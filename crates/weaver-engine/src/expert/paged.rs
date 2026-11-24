@@ -158,6 +158,20 @@ struct Pool {
     next: usize,
 }
 
+/// Reader-thread I/O split: nanoseconds in `pread` vs host->device copy,
+/// summed over all readers. Two relaxed atomic adds per miss — invisible next
+/// to a millisecond read — and the only way to tell a slow drive from a copy.
+static READ_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static COPY_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `(pread_ns, copy_ns)` across all reader threads since process start.
+pub fn reader_io_ns() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (READ_NS.load(Relaxed), COPY_NS.load(Relaxed))
+}
+
 impl Pool {
     /// Hand a job to the next reader, round-robin.
     fn submit(&mut self, job: Job) {
@@ -252,6 +266,10 @@ pub struct Q4Paged {
     /// compute with a late one's read, ~20% of decode at 32k); on with
     /// `WEAVER_DETERMINISTIC=1` or `set_request_order`.
     request_order: bool,
+    /// Decode-phase access trace (`trace_to`): one `layer expert` line per
+    /// demand access, for offline policy simulation. `None` (the default) costs
+    /// one branch per access; a set file gets a buffered line each.
+    trace: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 /// `WEAVER_DETERMINISTIC=1`: bit-reproducible runs, at the cost of overlap.
@@ -329,7 +347,9 @@ impl Q4Paged {
                     while let Ok(job) = rx.recv() {
                         let (idx, ok) = match job {
                             Job::Disk { idx, ram, dst } => {
+                                let t0 = std::time::Instant::now();
                                 let read = c.read_blob(idx, &mut buf).is_ok();
+                                READ_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                                 if read && ram != 0 {
                                     // SAFETY: `ram` is a slot in the pager's RAM
                                     // arena claimed for this blob and marked busy,
@@ -342,7 +362,10 @@ impl Q4Paged {
                                         )
                                     };
                                 }
-                                (idx, read && gpu::copy_in(dst, buf.as_slice()))
+                                let t1 = std::time::Instant::now();
+                                let ok = read && gpu::copy_in(dst, buf.as_slice());
+                                COPY_NS.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                                (idx, ok)
                             }
                             Job::Promote { idx, src, dst } => {
                                 // SAFETY: as above; a promoted slot is busy until
@@ -411,7 +434,17 @@ impl Q4Paged {
             stage_used: Vec::new(),
             is_stage: Vec::new(),
             n_layers,
+            trace: None,
         }
+    }
+
+    /// Record every demand access to `path` from now on (started after prefill
+    /// by instruments that want a decode-only trace). One line per access:
+    /// `layer expert`. The buffered writer flushes on drop; a killed run loses
+    /// only the tail still in the buffer.
+    pub fn trace_to(&mut self, path: impl AsRef<std::path::Path>) {
+        let f = std::fs::File::create(path.as_ref()).expect("create expert trace");
+        self.trace = Some(std::io::BufWriter::new(f));
     }
 
     /// Prefetch `m` predicted next-layer experts into a staging window.
@@ -966,6 +999,10 @@ impl Q4Paged {
     /// path report more waiting than the wall clock it was measured over.
     fn resolve_dev(&mut self, layer: usize, expert: usize) -> u64 {
         self.tick += 1;
+        if let Some(t) = self.trace.as_mut() {
+            use std::io::Write;
+            writeln!(t, "{layer} {expert}").ok();
+        }
         let idx = self.blob_index(layer, expert);
         if self.pending.contains_key(&idx) {
             // Reserved by begin_layer: finish its read and hand back the slot. The
