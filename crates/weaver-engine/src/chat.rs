@@ -329,6 +329,11 @@ struct Session {
     history: Vec<u32>,
     /// A parked cache plus the exact ids it covers.
     cache: Option<(KvCache, Vec<u32>)>,
+    /// `weaver serve` only: earlier conversations' caches, most recent first.
+    /// An agent harness interleaves side requests (titles, summaries) with its
+    /// main conversation; with a single cache each side request evicted the
+    /// main one and the next step re-read its whole system prompt.
+    parked: Vec<serve::Parked>,
     last_stats: PagingStats,
     max_ctx: usize,
     temperature: f32,
@@ -596,7 +601,29 @@ impl Session {
                     .max(1);
                 let cont = Container::open(container, layout.blob_bytes())
                     .map_err(|e| format!("open {}: {e}", container.display()))?;
-                let paged = Q4Paged::new(cont, layout, c.n_experts, slots, use_gpu);
+                // Host-RAM second tier for experts evicted from VRAM. The pager
+                // reads with O_DIRECT, so without it every miss goes to the SSD
+                // — and an agent's short tool-result prefills touch nearly every
+                // expert, many of them cold. `WEAVER_RAM_GIB=<GiB>|auto`; auto
+                // keeps 3 GiB of headroom (this box has been OOM-killed before).
+                let ram_slots = match std::env::var("WEAVER_RAM_GIB") {
+                    Ok(v) if use_gpu => {
+                        let bytes = if v == "auto" {
+                            crate::budget::mem_available_bytes().unwrap_or(0).saturating_sub(3 << 30)
+                        } else {
+                            (v.parse::<f64>().unwrap_or(0.0) * (1u64 << 30) as f64) as u64
+                        };
+                        ((bytes / layout.blob_bytes() as u64) as usize).min(c.n_layers * c.n_experts)
+                    }
+                    _ => 0,
+                };
+                let paged = Q4Paged::new(cont, layout, c.n_experts, slots, use_gpu).with_ram(ram_slots);
+                if ram_slots > 0 {
+                    note!(
+                        "  experts: + {ram_slots} ram slots ({:.1} GiB)",
+                        (ram_slots * layout.blob_bytes()) as f64 / (1u64 << 30) as f64
+                    );
+                }
                 let name = dense
                     .parent()
                     .and_then(|p| p.file_name())
@@ -710,6 +737,7 @@ impl Session {
             eos,
             history: Vec::new(),
             cache: None,
+            parked: Vec::new(),
             last_stats: PagingStats::default(),
             max_ctx: opts.ctx,
             temperature: opts.temperature,
@@ -768,6 +796,7 @@ impl Session {
             eos: None,
             history: Vec::new(),
             cache: None,
+            parked: Vec::new(),
             last_stats: PagingStats::default(),
             max_ctx: opts.ctx,
             temperature: opts.temperature,

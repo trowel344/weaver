@@ -209,3 +209,44 @@ fn qwen3_5_hybrid_checkpoint_loads_and_decodes() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `weaver serve` resumes a parked conversation from the end of its prompt when
+/// the harness re-sends the model's reply as different tokens. On a hybrid
+/// model that needs the recurrent state as it was at the prompt's end: a
+/// rewind must give exactly what a fresh read of the new sequence gives.
+#[test]
+fn rewind_to_a_prompt_snapshot_matches_a_fresh_prefill() {
+    let dir = fixture();
+    let prompt = [3u32, 7, 11, 5, 2, 9];
+    let reply = [4u32, 8];
+    let next = [6u32, 1, 10];
+
+    let mut a = load(&dir);
+    let _ = forward(&mut a, &prompt);
+    let snap = a.model.recurrent_snapshot();
+    for &t in &reply {
+        let _ = forward(&mut a, &[t]);
+    }
+    assert!(a.model.rewind_to(prompt.len(), &snap), "rewind refused");
+    let got = forward(&mut a, &next);
+
+    let mut b = load(&dir);
+    let full: Vec<u32> = prompt.iter().chain(next.iter()).copied().collect();
+    let want = forward(&mut b, &full);
+
+    let worst = got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-4, "rewound logits differ from a fresh prefill by {worst}");
+
+    // Control: cutting only the attention layers (keeping the recurrent state
+    // that has seen the reply) does not reproduce it, so the test can fail.
+    let mut c = load(&dir);
+    let _ = forward(&mut c, &prompt);
+    for &t in &reply {
+        let _ = forward(&mut c, &[t]);
+    }
+    let stale = c.model.recurrent_snapshot();
+    assert!(c.model.rewind_to(prompt.len(), &stale));
+    let wrong = forward(&mut c, &next);
+    let off = wrong.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(off > 1e-3, "control should differ, got {off}");
+}

@@ -19,6 +19,7 @@
 //! The KV cache is parked between requests, so an agent that resends the whole
 //! conversation every turn only prefills what it appended.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +36,22 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_BODY: usize = 32 * 1024 * 1024;
 
+/// Conversations kept per model: the agent's main thread plus a couple of
+/// side requests. Each costs host RAM in proportion to its length (~10 KB a
+/// token for the 35B at 8-bit, plus its recurrent state).
+const PARKED_MAX: usize = 3;
+
+/// A conversation's cache between requests, with the point a mismatched reply
+/// can still resume from: the end of its prompt, and the recurrent state there.
+pub(super) struct Parked {
+    cache: crate::attn::KvCache,
+    /// Prompt plus every generated token the cache covers.
+    ctx: Vec<u32>,
+    /// Length of the prompt part of `ctx`.
+    prompt_len: usize,
+    /// Recurrent-layer state at `prompt_len` (see `Model::recurrent_snapshot`).
+    snap: Vec<(Vec<f32>, Vec<f32>)>,
+}
 const CALL_OPEN: &str = "\u{3c}tool_call\u{3e}";
 const CALL_CLOSE: &str = "\u{3c}/tool_call\u{3e}";
 const THINK_OPEN: &str = "\u{3c}think\u{3e}";
@@ -281,6 +298,8 @@ struct Slot {
     /// Vocabulary the checkpoint's embedding matrix has, used to find a
     /// compatible tokenizer when it does not ship one.
     vocab: usize,
+    /// How this checkpoint's chat template writes tool calls.
+    style: ToolStyle,
     session: Option<Session>,
 }
 
@@ -288,6 +307,8 @@ struct Server {
     opts: super::Opts,
     slots: Vec<Slot>,
     resident: Option<usize>,
+    /// Slots whose requests were redirected to the loaded model (logged once).
+    redirect_noted: Vec<usize>,
 }
 
 impl Server {
@@ -336,6 +357,7 @@ impl Server {
                 tokenizer,
                 ctx,
                 vocab: vocab,
+                style: ToolStyle::Json,
                 session: None,
             });
         }
@@ -364,6 +386,9 @@ impl Server {
             }
         }
 
+        for slot in &mut slots {
+            slot.style = tool_style(slot.tokenizer.as_deref());
+        }
         if slots.is_empty() {
             return Err("no checkpoints found; pass --model DIR".into());
         }
@@ -371,6 +396,7 @@ impl Server {
             opts,
             slots,
             resident: None,
+            redirect_noted: Vec::new(),
         })
     }
 
@@ -427,8 +453,32 @@ impl Server {
         Ok(())
     }
 
-    fn session(&mut self, want: Option<&str>) -> Result<&mut Session, String> {
+    /// The slot that will actually serve a request. Once a model is loaded,
+    /// a request naming another one is answered by the loaded model: agent
+    /// harnesses send side requests (titles, summaries) to a configured "small
+    /// model", and swapping a 35B out and back for each of those cost two
+    /// loads, a cold expert cache and a full re-read of the conversation.
+    /// `WEAVER_SERVE_SWITCH=1` swaps models per request as before.
+    fn effective(&mut self, want: Option<&str>) -> usize {
         let idx = self.pick(want);
+        let switch = std::env::var("WEAVER_SERVE_SWITCH").map(|v| v == "1").unwrap_or(false);
+        match self.resident {
+            Some(r) if r != idx && !switch => {
+                if !self.redirect_noted.contains(&idx) {
+                    eprintln!(
+                        "  requests for {:?} are served by the loaded {:?} (set WEAVER_SERVE_SWITCH=1 to swap models per request)",
+                        self.slots[idx].id, self.slots[r].id
+                    );
+                    self.redirect_noted.push(idx);
+                }
+                r
+            }
+            _ => idx,
+        }
+    }
+
+    fn session(&mut self, want: Option<&str>) -> Result<&mut Session, String> {
+        let idx = self.effective(want);
         self.load(idx)?;
         Ok(self.slots[idx].session.as_mut().unwrap())
     }
@@ -449,11 +499,12 @@ fn slot_dir<'a>(
 /// picks the widest cache width the remainder allows. This only has to keep the
 /// request from being hopeless, and [`suggested_ctx`] catches the rest.
 fn planned_ctx(dir: Option<&std::path::Path>, near_max: usize, packed: bool) -> usize {
-    // A packed checkpoint's expert pager allocates staging buffers on top of the
-    // KV cache, sized from VRAM, and none of that is visible to the pre-load
-    // budget. Asking for a near-max window there does not fail cleanly: the
-    // kernel kills the process mid-prefill. So the cache is kept small instead.
-    const PACKED_KV_BUDGET: u64 = 1_610_612_736; // 1.5 GiB
+    // A packed checkpoint loads with an 8-bit KV cache (see Session::load), and
+    // its VRAM mirror is reserved before the expert cache is sized, so the
+    // budget here is really "how much expert cache to give up for context":
+    // 768 MiB is ~75k tokens on the 35B (10 attention layers) and ~16k on the
+    // 30B (48). It was 1.5 GiB sized for f32, which capped the 35B at 37,713.
+    const PACKED_KV_BUDGET: u64 = 768 << 20;
 
     let Some(dir) = dir else {
         return near_max;
@@ -471,7 +522,7 @@ fn planned_ctx(dir: Option<&std::path::Path>, near_max: usize, packed: bool) -> 
         mem.free_for_kv()
     };
     let width = if packed {
-        crate::attn::KvWidth::F32
+        crate::attn::KvWidth::I8
     } else {
         crate::attn::KvWidth::BF16
     };
@@ -683,6 +734,224 @@ fn tools_section(tools: &Json) -> String {
 /// `thinking` says whether the checkpoint has a reasoning template. A server
 /// turn always closes the block empty: an agent wants the answer, and a
 /// reasoning trace would only burn the token budget and confuse the harness.
+/// The tool-call format a checkpoint was trained on, read from its chat
+/// template. Qwen2.5 and Qwen3 write `<tool_call>{"name":..,"arguments":..}`;
+/// Qwen3.5-family templates (Ornith, Qwen3-Coder) write
+/// `<tool_call><function=NAME><parameter=K>V</parameter></function>` and put
+/// the tool list *before* the system prompt. Prompting a model in the other
+/// family's format made it answer in a shape the scanner could not parse, so
+/// agent harnesses received an empty reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolStyle {
+    Json,
+    Xml,
+}
+
+fn tool_style(dir: Option<&std::path::Path>) -> ToolStyle {
+    let Some(dir) = dir else {
+        return ToolStyle::Json;
+    };
+    let mut text = std::fs::read_to_string(dir.join("tokenizer_config.json")).unwrap_or_default();
+    text.push_str(&std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap_or_default());
+    if text.contains("<function=") {
+        ToolStyle::Xml
+    } else {
+        ToolStyle::Json
+    }
+}
+
+fn render_prompt(req: &ChatRequest, thinking: bool, style: ToolStyle) -> String {
+    match style {
+        ToolStyle::Json => render_chatml(req, thinking),
+        ToolStyle::Xml => render_xml(req, thinking),
+    }
+}
+
+/// The Qwen3.5 template's instructions, verbatim.
+const XML_TOOL_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+
+/// The Qwen3.5 chat template, rendered without a Jinja engine. Assistant turns
+/// after the last user message keep an empty reasoning block, exactly as the
+/// generation prompt left it, so the text a tool chain re-sends matches what
+/// the model generated and the cached prefix keeps matching step to step.
+fn render_xml(req: &ChatRequest, thinking: bool) -> String {
+    let mut out = String::new();
+    let system: Vec<&str> = req
+        .messages
+        .iter()
+        .filter(|m| m.role == "system" || m.role == "developer")
+        .map(|m| m.content.as_str())
+        .collect();
+    let sys_text = system.join("\n\n");
+    let sys_text = sys_text.trim();
+    let tools: Vec<&Json> = req
+        .tools
+        .as_ref()
+        .and_then(|t| t.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    if !tools.is_empty() {
+        out.push_str("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for t in &tools {
+            out.push('\n');
+            out.push_str(&dump_spaced(t));
+        }
+        out.push_str("\n</tools>");
+        out.push_str(XML_TOOL_RULES);
+        if !sys_text.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(sys_text);
+        }
+        out.push_str("<|im_end|>\n");
+    } else if !sys_text.is_empty() {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(sys_text);
+        out.push_str("<|im_end|>\n");
+    }
+
+    let msgs: Vec<&Msg> = req
+        .messages
+        .iter()
+        .filter(|m| m.role != "system" && m.role != "developer")
+        .collect();
+    let last_query = msgs.iter().rposition(|m| m.role == "user");
+    for (i, m) in msgs.iter().enumerate() {
+        let content = m.content.trim();
+        match m.role.as_str() {
+            "assistant" => {
+                out.push_str("<|im_start|>assistant\n");
+                if last_query.is_some_and(|q| i > q) {
+                    out.push_str("<think>\n\n</think>\n\n");
+                }
+                out.push_str(content);
+                for (k, c) in m.calls.iter().enumerate() {
+                    if k == 0 {
+                        out.push_str(if content.is_empty() { "<tool_call>\n<function=" } else { "\n\n<tool_call>\n<function=" });
+                    } else {
+                        out.push_str("\n<tool_call>\n<function=");
+                    }
+                    out.push_str(&c.name);
+                    out.push_str(">\n");
+                    if let Ok(Json::Obj(args)) = Json::parse(&c.arguments) {
+                        for (k, v) in args.iter() {
+                            out.push_str("<parameter=");
+                            out.push_str(k);
+                            out.push_str(">\n");
+                            match v {
+                                Json::Str(s) => out.push_str(s),
+                                other => out.push_str(&dump_spaced(other)),
+                            }
+                            out.push_str("\n</parameter>\n");
+                        }
+                    }
+                    out.push_str("</function>\n</tool_call>");
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                if i == 0 || msgs[i - 1].role != "tool" {
+                    out.push_str("<|im_start|>user");
+                }
+                out.push_str("\n<tool_response>\n");
+                out.push_str(content);
+                out.push_str("\n</tool_response>");
+                if i + 1 == msgs.len() || msgs[i + 1].role != "tool" {
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            _ => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(content);
+                out.push_str("<|im_end|>\n");
+            }
+        }
+    }
+    out.push_str("<|im_start|>assistant\n");
+    if thinking {
+        out.push_str("<think>\n\n</think>\n\n");
+    }
+    out
+}
+
+/// JSON with `", "` and `": "` separators, as Jinja's `tojson` writes it.
+fn dump_spaced(j: &Json) -> String {
+    match j {
+        Json::Arr(a) => {
+            let items: Vec<String> = a.iter().map(dump_spaced).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Json::Obj(o) => {
+            let items: Vec<String> = o
+                .iter()
+                .map(|(k, v)| format!("{}: {}", quote(k), dump_spaced(v)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
+        other => dump(other),
+    }
+}
+
+/// `<function=NAME><parameter=K>V</parameter>...</function>` to a name and a
+/// JSON arguments object. A value is kept as a string when the tool's schema
+/// says so (or the schema is unknown and it is not valid JSON); otherwise it is
+/// parsed, the way the template wrote non-string values with `tojson`.
+fn parse_xml_call(block: &str, types: &HashMap<String, HashMap<String, String>>) -> Option<(String, String)> {
+    let rest = block.trim().strip_prefix("<function=")?;
+    let gt = rest.find('>')?;
+    let name = rest[..gt].trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut body = &rest[gt + 1..];
+    if let Some(end) = body.rfind("</function>") {
+        body = &body[..end];
+    }
+    let schema = types.get(&name);
+    let mut fields: Vec<String> = Vec::new();
+    while let Some(at) = body.find("<parameter=") {
+        let after = &body[at + "<parameter=".len()..];
+        let Some(gt) = after.find('>') else { break };
+        let key = after[..gt].trim().to_string();
+        let val_start = &after[gt + 1..];
+        let (raw, next) = match val_start.find("</parameter>") {
+            Some(e) => (&val_start[..e], &val_start[e + "</parameter>".len()..]),
+            None => (val_start, ""),
+        };
+        let raw = raw.strip_prefix('\n').unwrap_or(raw);
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let ty = schema.and_then(|m| m.get(&key)).map(|s| s.as_str());
+        let value = match ty {
+            Some("string") => quote(raw),
+            _ => match Json::parse(raw.trim()) {
+                Ok(j) => dump(&j),
+                Err(_) => quote(raw),
+            },
+        };
+        fields.push(format!("{}:{}", quote(&key), value));
+        body = next;
+    }
+    Some((name, format!("{{{}}}", fields.join(","))))
+}
+
+/// Parameter types per tool, from the request's `tools` schema.
+fn param_types(tools: Option<&Json>) -> HashMap<String, HashMap<String, String>> {
+    let mut out = HashMap::new();
+    for t in tools.and_then(|t| t.as_array()).into_iter().flatten() {
+        let f = t.get("function").unwrap_or(t);
+        let Some(name) = f.get("name").and_then(|v| v.as_str()) else { continue };
+        let mut m = HashMap::new();
+        if let Some(Json::Obj(props)) = f.get("parameters").and_then(|p| p.get("properties")) {
+            for (k, v) in props.iter() {
+                if let Some(ty) = v.get("type").and_then(|t| t.as_str()) {
+                    m.insert(k.clone(), ty.to_string());
+                }
+            }
+        }
+        out.insert(name.to_string(), m);
+    }
+    out
+}
+
 fn render_chatml(req: &ChatRequest, thinking: bool) -> String {
     let mut out = String::new();
 
@@ -777,6 +1046,8 @@ struct Params {
     top_p: f32,
     seed: u64,
     stop: Vec<String>,
+    /// Parameter types per tool, for parsing XML-style calls.
+    types: HashMap<String, HashMap<String, String>>,
 }
 
 struct Outcome {
@@ -786,6 +1057,8 @@ struct Outcome {
     finish: &'static str,
     resumed: usize,
     elapsed_ms: f64,
+    /// Time to read the uncached part of the prompt (time to first token).
+    prefill_ms: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -808,6 +1081,8 @@ struct Scanner {
     in_think: bool,
     stops: Vec<String>,
     stopped: bool,
+    /// Parameter types per tool, for XML-style calls.
+    types: HashMap<String, HashMap<String, String>>,
 }
 
 impl Scanner {
@@ -819,6 +1094,7 @@ impl Scanner {
             in_think: false,
             stops,
             stopped: false,
+            types: HashMap::new(),
         }
     }
 
@@ -963,6 +1239,16 @@ impl Scanner {
 
     fn push_call(&mut self, block: &str) {
         let block = block.trim();
+        if block.starts_with("<function=") {
+            if let Some((name, arguments)) = parse_xml_call(block, &self.types) {
+                self.calls.push(Call {
+                    id: format!("call_{}", self.calls.len()),
+                    name,
+                    arguments,
+                });
+            }
+            return;
+        }
         let Ok(j) = Json::parse(block) else {
             return;
         };
@@ -1001,12 +1287,49 @@ fn generate(
     emit: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Outcome, String> {
     let t0 = Instant::now();
-    let resume = sess.cache.take();
+    // Resume from the parked conversation that re-reads the least: its whole
+    // context when that is a prefix of this prompt, or else the end of its
+    // prompt (re-reading only the reply and what follows) when the harness
+    // re-sent the model's reply as text that tokenizes differently.
+    let mut best: Option<(usize, usize, bool)> = None; // (index, resumed, full)
+    for (i, p) in sess.parked.iter().enumerate() {
+        let full = !p.ctx.is_empty() && p.ctx.len() < ids.len() && ids[..p.ctx.len()] == p.ctx[..];
+        let at = if full {
+            p.ctx.len()
+        } else if p.prompt_len > 0 && p.prompt_len < ids.len() && ids[..p.prompt_len] == p.ctx[..p.prompt_len] {
+            p.prompt_len
+        } else {
+            0
+        };
+        if at > 0 && best.is_none_or(|(_, b, _)| at > b) {
+            best = Some((i, at, full));
+        }
+    }
+    let resume = match best {
+        Some((i, _, true)) => {
+            let p = sess.parked.remove(i);
+            Some((p.cache, p.ctx))
+        }
+        Some((i, at, false)) => {
+            let p = sess.parked.remove(i);
+            let model = sess.model.as_mut().expect("general model");
+            model.set_cache(p.cache);
+            if model.rewind_to(at, &p.snap) {
+                // Hand resume_prefix a cache whose context is exactly `at`.
+                Some((model.take_cache(), ids[..at].to_vec()))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     let Some(model) = sess.model.as_mut() else {
         return Err("serve does not support depth-mixed (Inkling 2) checkpoints yet; use the chat".into());
     };
     let resumed = resume_prefix(model, ids, resume);
     let mut logits = model.forward(&ids[resumed..], sess.experts.as_mut());
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let snap = model.recurrent_snapshot();
 
     let cfg = GenConfig {
         max_new: params.max_new,
@@ -1016,6 +1339,7 @@ fn generate(
     };
     let mut rng = Rng::new(params.seed);
     let mut scanner = Scanner::new(params.stop.clone());
+    scanner.types = params.types.clone();
     let mut gen_ids: Vec<u32> = Vec::with_capacity(params.max_new);
     let mut bytes: Vec<u8> = Vec::new();
     let mut shown = 0usize;
@@ -1078,13 +1402,32 @@ fn generate(
     if !gen_ids.is_empty() {
         ctx_ids.extend_from_slice(&gen_ids[..gen_ids.len() - 1]);
     }
+    if let Some(dir) = std::env::var_os("WEAVER_SERVE_TRACE") {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let text = String::from_utf8_lossy(&sess.tk.decode_bytes(&gen_ids)).to_string();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("gen-{n:04}.txt")), text);
+    }
     let parked = sess.take_cache();
     debug_assert_eq!(
         parked.len(),
         ctx_ids.len(),
         "cache and stored context disagree"
     );
-    sess.cache = Some((parked, ctx_ids));
+    // Most recent first; a cache whose context is a prefix of this one is now
+    // redundant (this one resumes everything it could), so it is dropped.
+    sess.parked.retain(|p| !(p.ctx.len() <= ctx_ids.len() && ctx_ids[..p.ctx.len()] == p.ctx[..]));
+    sess.parked.insert(
+        0,
+        Parked {
+            cache: parked,
+            ctx: ctx_ids,
+            prompt_len: ids.len(),
+            snap,
+        },
+    );
+    sess.parked.truncate(PARKED_MAX);
 
     let calls = scanner.calls;
     let finish = if !calls.is_empty() {
@@ -1100,6 +1443,7 @@ fn generate(
         finish,
         resumed,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        prefill_ms,
     })
 }
 
@@ -1116,13 +1460,31 @@ fn completions(
 
     // `req.model` decides which checkpoint serves this conversation. Switching
     // drops the previous one first; these models do not fit in RAM together.
+    let style = {
+        let idx = server.effective(req.model.as_deref());
+        server.slots[idx].style
+    };
     let sess = match server.session(req.model.as_deref()) {
         Ok(s) => s,
         Err(e) => return write_error(stream, 500, &e),
     };
 
-    let prompt = render_chatml(&req, sess.tk.supports_thinking());
+    let prompt = render_prompt(&req, sess.tk.supports_thinking(), style);
     let ids = sess.tk.encode(&prompt);
+    eprintln!(
+        "→ request #{seq} · model {:?} · {} messages · {} tools · {} prompt tokens",
+        req.model.as_deref().unwrap_or("-"),
+        req.messages.len(),
+        req.tools.as_ref().and_then(|t| t.as_array()).map_or(0, |a| a.len()),
+        ids.len()
+    );
+    // WEAVER_SERVE_TRACE=<dir>: keep every rendered prompt, so consecutive
+    // requests can be diffed to see why a cached prefix was or was not reused.
+    if let Some(dir) = std::env::var_os("WEAVER_SERVE_TRACE") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("req-{seq:04}.txt")), &prompt);
+    }
 
     if ids.len() + 1 > sess.max_ctx {
         return write_error(
@@ -1146,6 +1508,7 @@ fn completions(
             .seed
             .unwrap_or_else(|| now_secs().wrapping_mul(6364136223846793005).wrapping_add(seq)),
         stop: req.stop.clone(),
+        types: param_types(req.tools.as_ref()),
     };
     let model_id = sess.name.clone();
 
@@ -1265,11 +1628,20 @@ fn completions(
 }
 
 fn log_turn(o: &Outcome) {
+    let decode_ms = (o.elapsed_ms - o.prefill_ms).max(0.0);
+    let tps = if decode_ms > 0.0 && o.completion_tokens > 1 {
+        (o.completion_tokens - 1) as f64 * 1000.0 / decode_ms
+    } else {
+        0.0
+    };
     eprintln!(
-        "  {} + {} tokens · resumed {} · {:.0} ms · {}{}",
+        "  {} + {} tokens · resumed {} · prefill {} tokens in {:.0} ms · decode {:.1} tok/s · {:.0} ms · {}{}",
         o.prompt_tokens,
         o.completion_tokens,
         o.resumed,
+        o.prompt_tokens - o.resumed,
+        o.prefill_ms,
+        tps,
         o.elapsed_ms,
         o.finish,
         if o.calls.is_empty() {
@@ -1369,6 +1741,51 @@ mod tests {
 
     fn req(body: &str) -> ChatRequest {
         parse_request(body.as_bytes()).unwrap()
+    }
+
+    const TOOLS: &str = r#"[{"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}}]"#;
+
+    #[test]
+    fn xml_style_puts_tools_first_and_parses_calls_back() {
+        let r = req(&format!(
+            r#"{{"messages":[{{"role":"system","content":"be brief"}},{{"role":"user","content":"read a"}}],"tools":{TOOLS}}}"#
+        ));
+        let p = render_xml(&r, true);
+        assert!(p.starts_with("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\""), "{p}");
+        assert!(p.contains("</IMPORTANT>\n\nbe brief<|im_end|>\n<|im_start|>user\nread a<|im_end|>\n"), "{p}");
+        assert!(p.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{p}");
+
+        // What the model writes, scanned back into a structured call. A string
+        // parameter that looks like a number stays a string; an integer is typed.
+        let mut sc = Scanner::new(Vec::new());
+        sc.types = param_types(r.tools.as_ref());
+        let mut out = String::new();
+        let gen = "Reading it.\n\n<tool_call>\n<function=read>\n<parameter=path>\n007\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>";
+        sc.feed(gen, &mut |t| { out.push_str(t); true });
+        sc.finish(&mut |t| { out.push_str(t); true });
+        assert_eq!(sc.calls.len(), 1);
+        assert_eq!(sc.calls[0].name, "read");
+        assert_eq!(sc.calls[0].arguments, r#"{"path":"007","limit":20}"#);
+        assert_eq!(out.trim(), "Reading it.");
+    }
+
+    #[test]
+    fn xml_tool_chain_rerenders_its_own_generation() {
+        // Step 1: the prompt the server sends, plus what the model generated.
+        let step1 = req(&format!(
+            r#"{{"messages":[{{"role":"system","content":"sys"}},{{"role":"user","content":"read a"}}],"tools":{TOOLS}}}"#
+        ));
+        let gen = "<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+        let cached = format!("{}{}", render_xml(&step1, true), gen);
+        // Step 2: the harness sends the call back with its result.
+        let step2 = req(&format!(
+            r#"{{"messages":[{{"role":"system","content":"sys"}},{{"role":"user","content":"read a"}},{{"role":"assistant","content":"","tool_calls":[{{"id":"c0","type":"function","function":{{"name":"read","arguments":"{{\"path\":\"a\"}}"}}}}]}},{{"role":"tool","tool_call_id":"c0","content":"hello"}},{{"role":"tool","tool_call_id":"c1","content":"world"}}],"tools":{TOOLS}}}"#
+        ));
+        let p2 = render_xml(&step2, true);
+        // Everything the model already saw and wrote is an exact prefix, so the
+        // KV cache carries over and only the tool results are new.
+        assert!(p2.starts_with(&cached), "\n--cached--\n{cached}\n--next--\n{p2}");
+        assert!(p2.contains("</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nhello\n</tool_response>\n<tool_response>\nworld\n</tool_response><|im_end|>\n"), "{p2}");
     }
 
     #[test]

@@ -1526,6 +1526,73 @@ impl Model {
         true
     }
 
+    /// The recurrent layers' state as it is now: `(conv, state)` per layer,
+    /// empty for attention layers. With [`Model::rewind_to`] this lets a server
+    /// resume a parked conversation from the end of its *prompt* when the text a
+    /// harness re-sends for the model's own reply does not match what was
+    /// generated token for token, instead of re-reading the whole prompt.
+    pub fn recurrent_snapshot(&mut self) -> Vec<(Vec<f32>, Vec<f32>)> {
+        self.dev.sync_host(&mut self.cache);
+        self.layers
+            .iter()
+            .zip(&self.cache.layers)
+            .map(|(layer, c)| match &layer.attn {
+                Attn::Gdn(_) => (c.conv.clone(), c.state.clone()),
+                _ => (Vec::new(), Vec::new()),
+            })
+            .collect()
+    }
+
+    /// Cut the cache back to `len` positions: attention layers by length, the
+    /// recurrent layers to `snap`, which must have been taken at exactly `len`.
+    /// Returns `false`, changing nothing, if `snap` does not fit this model.
+    pub fn rewind_to(&mut self, len: usize, snap: &[(Vec<f32>, Vec<f32>)]) -> bool {
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        if snap.len() != self.layers.len() || self.cache.layers.len() != self.layers.len() {
+            return false;
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            if matches!(layer.attn, Attn::Gdn(_))
+                && (snap[i].1.len() != self.cache.layers[i].state.len()
+                    || snap[i].0.len() != self.cache.layers[i].conv.len())
+            {
+                return false;
+            }
+            if !matches!(layer.attn, Attn::Gdn(_)) && self.cache.layers[i].len < len {
+                return false;
+            }
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            let c = &mut self.cache.layers[i];
+            match &layer.attn {
+                Attn::Gqa(_) => {
+                    let per = self.cfg.n_kv_heads * self.cfg.head_dim;
+                    trim(&mut c.k, len * per);
+                    trim(&mut c.v, len * per);
+                    trim(&mut c.pe, 0);
+                    c.len = len;
+                    c.stable = c.stable.min(len);
+                }
+                Attn::Mla(_) => {
+                    let kper = self.cfg.n_heads * self.cfg.qk_nope;
+                    let vper = self.cfg.n_heads * self.cfg.v_head;
+                    trim(&mut c.k, len * kper);
+                    trim(&mut c.v, len * vper);
+                    trim(&mut c.pe, len * self.cfg.qk_rope);
+                    c.len = len;
+                    c.stable = c.stable.min(len);
+                }
+                Attn::Gdn(_) => {
+                    c.conv.copy_from_slice(&snap[i].0);
+                    c.state.copy_from_slice(&snap[i].1);
+                    c.len = len;
+                }
+            }
+        }
+        true
+    }
+
     /// Undo the tail of a checkpointed verification pass, hybrid models included.
     ///
     /// The last host forward ran `rows` rows with GDN checkpoints on
