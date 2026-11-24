@@ -46,7 +46,9 @@ use crate::math::{bf16_to_f32, dot, threads};
 
 /// Wall time per stage, nanoseconds: attention, routed MoE, everything else
 /// in a layer. Read with [`prof`]; reset with [`prof_reset`].
-static PROF: [std::sync::atomic::AtomicU64; 6] = [
+static PROF: [std::sync::atomic::AtomicU64; 8] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -54,6 +56,11 @@ static PROF: [std::sync::atomic::AtomicU64; 6] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// `(dense GEMV calls, n)`: time in single-row projections and how many.
+pub fn prof_gemv() -> (f64, u64) {
+    (PROF[6].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9, PROF[7].load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// `(expert loading, of which reading from the checkpoint, of which copying to the card)` seconds.
 pub fn prof_load() -> (f64, f64, f64) {
@@ -65,6 +72,11 @@ pub fn prof_load() -> (f64, f64, f64) {
 pub fn prof() -> (f64, f64, f64) {
     let g = |i: usize| PROF[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
     (g(0), g(1), g(2))
+}
+
+/// Same as [`prof_reset`]; kept so callers can say what they mean.
+pub fn prof_load_reset() {
+    prof_reset();
 }
 
 pub fn prof_reset() {
@@ -270,6 +282,13 @@ pub struct Lin {
 impl Lin {
     pub fn mv(&self, x: &[f32], out: &mut [f32]) {
         debug_assert_eq!(x.len(), self.cols);
+        let t = std::time::Instant::now();
+        self.mv_inner(x, out);
+        prof_add(6, t);
+        PROF[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn mv_inner(&self, x: &[f32], out: &mut [f32]) {
         // A 4-bit copy on the card (see `InkModel::shed_dense_to_q4`) first.
         if crate::gpu::q4_matvec_bf16(&self.w, self.rows, self.cols, x, out) {
             return;
@@ -764,7 +783,13 @@ impl InkModel {
                 crate::gpu::ink_set_attn_policy(p);
             }
             if m.on_gpu && std::env::var("WEAVER_INK_GPU_EXPERTS").map_or(true, |v| v != "0") {
-                if std::env::var("WEAVER_INK_DENSE_Q4").map_or(false, |v| v == "1") {
+                // The dense half at 4 bits by default: it nearly doubles the
+                // expert slots (438 -> 770 with 1.8 GB of the card taken by
+                // another program; hit rate 72.7% -> 82.3%, decode +35%) for
+                // +1.55% PPL on 512 wikitext tokens (6.675 -> 6.778). Speed
+                // first was the user's decision (2026-11-24);
+                // WEAVER_INK_DENSE_Q4=0 keeps the bf16 dense half.
+                if std::env::var("WEAVER_INK_DENSE_Q4").map_or(true, |v| v != "0") {
                     let head = std::env::var("WEAVER_HEAD_BITS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4) == 4;
                     m.shed_dense_to_q4(head);
                 }
@@ -1120,7 +1145,7 @@ impl InkModel {
         let mut app = 0usize;
         let mut run = |state: &mut Depth, i: usize, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, app: &mut usize| -> io::Result<()> {
             let tl = std::time::Instant::now();
-            let next = sched.get(*app + 1).map(|&(j, _)| j);
+            let next = [sched.get(*app + 1).map(|&(j, _)| j), sched.get(*app + 2).map(|&(j, _)| j)];
             let r = self.layer(i, &mut st.apps[*app], state, bank, mq, p0, n, next);
             prof_add(2, tl);
             *app += 1;
@@ -1194,7 +1219,7 @@ impl InkModel {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    fn layer(&self, i: usize, app: &mut AppState, state: &mut Depth, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, p0: usize, n: usize, next: Option<usize>) -> io::Result<()> {
+    fn layer(&self, i: usize, app: &mut AppState, state: &mut Depth, bank: Option<&Depth>, mq: Option<[&[f32]; 4]>, p0: usize, n: usize, next: [Option<usize>; 2]) -> io::Result<()> {
         let c = &self.cfg;
         let d = c.hidden;
         let l = &self.layers[i];
@@ -1319,7 +1344,7 @@ impl InkModel {
         Ok(l.wo.mm(&ctx, n))
     }
 
-    fn moe(&self, i: usize, l: &InkLayer, x: &[f32], n: usize, next: Option<usize>) -> io::Result<Vec<f32>> {
+    fn moe(&self, i: usize, l: &InkLayer, x: &[f32], n: usize, next: [Option<usize>; 2]) -> io::Result<Vec<f32>> {
         let c = &self.cfg;
         let d = c.hidden;
         let scores = l.router.mm(x, n);
@@ -1337,8 +1362,12 @@ impl InkModel {
                 weights.push(s[e] / total * c.route_scale);
             }
         }
-        if let (Some(pf), Some(j), true) = (&self.prefetch, next, n == 1) {
-            self.predict_next(pf, j, x);
+        // Two applications ahead: the second gets a whole extra layer of
+        // compute to hide its reads behind.
+        if let (Some(pf), true) = (&self.prefetch, n == 1) {
+            for j in next.into_iter().flatten() {
+                self.predict_next(pf, j, x);
+            }
         }
         if let Some(g) = &self.gpu_experts {
             let mut g = g.lock().expect("expert cache");
@@ -1821,8 +1850,8 @@ fn mix_rows(blocks: &[Vec<f32>], partial: &[f32], queries: &[f32], nq: usize, no
     // buffer in parallel, then split it per query.
     let mut joint = vec![0.0f32; n * nq * d];
     par_rows(&mut joint, nq * d, |t, o| {
-        let bs: Vec<Vec<f32>> = blocks.iter().map(|b| b[t * d..(t + 1) * d].to_vec()).collect();
-        for (k, m) in mix(&bs, &partial[t * d..(t + 1) * d], queries, nq, normalize_values).into_iter().enumerate() {
+        let srcs: Vec<&[f32]> = blocks.iter().map(|b| &b[t * d..(t + 1) * d]).chain(std::iter::once(&partial[t * d..(t + 1) * d])).collect();
+        for (k, m) in mix_sources(&srcs, queries, nq, normalize_values).into_iter().enumerate() {
             o[k * d..(k + 1) * d].copy_from_slice(&m);
         }
     });
@@ -1854,8 +1883,13 @@ fn l2clip(x: &mut [f32], scale: Option<&[f32]>, thr: f32, tau: f32) {
 /// (blocks, then the partial) of `normed · q / sqrt(D)`, applied to the
 /// normalised (or raw) sources.
 fn mix(blocks: &[Vec<f32>], partial: &[f32], queries: &[f32], nq: usize, normalize_values: bool) -> Vec<Vec<f32>> {
-    let d = partial.len();
     let sources: Vec<&[f32]> = blocks.iter().map(|b| b.as_slice()).chain(std::iter::once(partial)).collect();
+    mix_sources(&sources, queries, nq, normalize_values)
+}
+
+/// [`mix`] over borrowed sources (blocks, then the partial), no copies.
+fn mix_sources(sources: &[&[f32]], queries: &[f32], nq: usize, normalize_values: bool) -> Vec<Vec<f32>> {
+    let d = sources[sources.len() - 1].len();
     let normed: Vec<Vec<f32>> = sources.iter().map(|s| rms(s, None, 1e-6)).collect();
     let inv = (d as f32).powf(-0.5);
     (0..nq)
@@ -2203,7 +2237,9 @@ impl GpuExperts {
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, st: &SafeTensors, c: &InkConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
         self.clock += 1;
+        let tl = std::time::Instant::now();
         self.load_many(st, layer, ex, picked, pf)?;
+        prof_add(3, tl);
         let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
         let mut tab = Vec::with_capacity(picked.len());
         for (&e, &w) in picked.iter().zip(weights) {
@@ -2445,6 +2481,8 @@ pub struct Prefetch {
 
 #[derive(Default)]
 struct PfShared {
+    /// Signalled when a read lands.
+    landed: std::sync::Condvar,
     ready: std::sync::Mutex<(std::collections::HashMap<(usize, usize), Vec<u8>>, std::collections::VecDeque<(usize, usize)>)>,
     pending: std::sync::Mutex<std::collections::HashSet<(usize, usize)>>,
     issued: std::sync::atomic::AtomicU64,
@@ -2453,7 +2491,7 @@ struct PfShared {
 }
 
 /// Blobs held at most (about 5-8 MB each).
-const PREFETCH_CAP: usize = 32;
+const PREFETCH_CAP: usize = 48;
 
 impl Prefetch {
     fn new(st: Arc<SafeTensors>, specs: Vec<Experts>) -> Prefetch {
@@ -2468,7 +2506,6 @@ impl Prefetch {
                     let job = { rx.lock().expect("prefetch queue").recv() };
                     let Ok((layer, e)) = job else { return };
                     let blob = read_blob(&st, &specs[layer], e);
-                    shared.pending.lock().expect("prefetch").remove(&(layer, e));
                     if let Ok(b) = blob {
                         let mut r = shared.ready.lock().expect("prefetch");
                         if r.0.len() >= PREFETCH_CAP {
@@ -2481,6 +2518,10 @@ impl Prefetch {
                         r.0.insert((layer, e), b);
                         r.1.push_back((layer, e));
                     }
+                    // Pending ends after the blob is in `ready`, so a waiter
+                    // never sees neither.
+                    shared.pending.lock().expect("prefetch").remove(&(layer, e));
+                    shared.landed.notify_all();
                 })
             })
             .collect();
@@ -2502,6 +2543,20 @@ impl Prefetch {
     }
 
     fn take(&self, layer: usize, e: usize) -> Option<Vec<u8>> {
+        // A read still in flight is nearer done than a fresh one: wait for it
+        // (bounded) rather than read the same bytes twice.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            let pending = self.shared.pending.lock().expect("prefetch");
+            if !pending.contains(&(layer, e)) {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = self.shared.landed.wait_timeout(pending, left).expect("prefetch");
+        }
         let mut r = self.shared.ready.lock().expect("prefetch");
         let b = r.0.remove(&(layer, e))?;
         r.1.retain(|k| *k != (layer, e));

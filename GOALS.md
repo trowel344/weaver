@@ -796,3 +796,16 @@ dead model's weights — nondeterministic, heap-layout dependent, and why
 `wide_hybrid_fast_paths_match_host` was flaky (fixed by `Drop for Model` -> `gpu::forget`;
 20/20 after, ablation: release-on-drop alone 20/20, fixed-order sum alone 10/20). Affects
 processes that load more than one model; one-model runs were not exposed.
+
+### Inkling-2-Mini (third family, opened 2026-11-22)
+
+Runs text-only from the released checkpoint (NVFP4/MXFP8 experts carried as
+stored), exact against an independent f32 reference (`bench/ref_inkling2.py`).
+Measured with another program holding 1.8 GB of the card: 8k prompt 47.6 tok/s
+(from 1.7), decode ~2.3-2.6 tok/s (~4-5 on a quiet card).
+
+**Decision (user, 2026-11-24): the dense half runs at 4 bits by default.** It
+costs **+1.55% PPL** (512 wikitext tokens, 6.675 -> 6.778; the loss is in the
+layers, not the unembedding) and buys expert slots: 438 -> 770, hit rate
+72.7% -> 82.3%, decode 1.91 -> 2.57 tok/s. Speed first was the user's call;
+`WEAVER_INK_DENSE_Q4=0` restores the bf16 dense half.

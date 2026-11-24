@@ -166,6 +166,7 @@ fn main() {
     );
     if gen > 0 {
         inkling::prof_reset();
+        inkling::prof_load_reset();
         let mut out = Vec::new();
         let td = Instant::now();
         let mut next = argmax(&last[..u]) as u32;
@@ -179,6 +180,13 @@ fn main() {
         }
         let dt = td.elapsed().as_secs_f64();
         let (da, dm, dl) = inkling::prof();
+        let (ld, rd, cp) = inkling::prof_load();
+        let (gv, gn) = inkling::prof_gemv();
+        let k = out.len().max(1) as f64 * 1e-3;
+        println!(
+            "decode per token (ms): total {:.1}; attention {:.1}; moe {:.1} (loading {:.1}: reading {:.1}, copying {:.1}); dense GEMVs {:.1} over {} calls; layer other {:.1}; outside layers {:.1}",
+            dt / k, da / k, dm / k, ld / k, rd / k, cp / k, gv / k, gn / out.len().max(1) as u64, (dl - da - dm) / k, (dt - dl) / k
+        );
         println!(
             "decode {} tokens in {dt:.2}s ({:.2} tok/s) at ctx {}: attention {da:.1}s, moe {dm:.1}s, rest {:.1}s",
             out.len(),

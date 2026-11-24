@@ -100,6 +100,9 @@ fn check(family: &str) {
     if std::env::var_os("WEAVER_INK_EXPERT_MIB").is_none() {
         std::env::set_var("WEAVER_INK_EXPERT_MIB", "96");
     }
+    // These are exactness checks: the bf16 dense half, not the default 4-bit
+    // one (whose cost is measured on the real checkpoint, +1.55% PPL).
+    std::env::set_var("WEAVER_INK_DENSE_Q4", "0");
     let gpu = InkModel::load_opts(&dir, true).expect("load");
     if !gpu.on_gpu() {
         eprintln!("{family}: no GPU; card checks skipped");
