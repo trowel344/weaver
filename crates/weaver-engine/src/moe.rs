@@ -742,6 +742,42 @@ pub fn moe_block_rs(
             return false;
         }
     }
+    // `WEAVER_EXPERT_CAPTURE=<dir>` + `WEAVER_EXPERT_CAPTURE_IDS="l:e,l:e"`:
+    // append this chunk's normed input rows for the listed experts to
+    // `<dir>/cap_<l>_<e>.bin` (raw f32 LE, row-major, `hidden` wide). For
+    // offline quantization probes: real inputs for a Hessian-aware low-bit
+    // solve. One device->host copy of the chunk per captured layer; both vars
+    // unset by default, zero cost. Only reachable on the device prefill path
+    // (decode batches are too small to enter it), so no row-count gate needed.
+    if let (Ok(dir), Ok(ids)) = (std::env::var("WEAVER_EXPERT_CAPTURE"), std::env::var("WEAVER_EXPERT_CAPTURE_IDS")) {
+        let mine: Vec<usize> = ids
+            .split(',')
+            .filter_map(|s| {
+                let (l, e) = s.split_once(':')?;
+                let (l, e): (usize, usize) = (l.parse().ok()?, e.parse().ok()?);
+                (l == layer).then_some(e)
+            })
+            .filter(|e| *e < buckets.len() && !buckets[*e].is_empty())
+            .collect();
+        if !mine.is_empty() {
+            let mut xh = vec![0.0f32; n * hidden];
+            if crate::gpu::rs_normed_host(&mut xh) {
+                use std::io::Write;
+                for e in mine {
+                    let path = format!("{dir}/cap_{layer}_{e}.bin");
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        for (r, _) in &buckets[e] {
+                            let row = &xh[r * hidden..(r + 1) * hidden];
+                            let bytes: &[u8] = unsafe {
+                                std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
+                            };
+                            f.write_all(bytes).ok();
+                        }
+                    }
+                }
+            }
+        }
+    }
     let ts = std::time::Instant::now();
     let mut shared_host: Option<Vec<f32>> = None;
     if let Some(sh) = &p.shared {

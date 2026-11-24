@@ -925,6 +925,31 @@ no measurable gain (host scans ~1 ms of 93) — reverted, tree kept clean.
 `WEAVER_ODIRECT=0`, reader scaling past 8, MTP/router-prefetch/deferral: prior
 or same-day losses, recorded above.
 
+**Killed 2026-11-24 (Hessian-aware 3-bit, the resumed P2-3).** The method was
+built properly, not assumed: `WEAVER_EXPERT_CAPTURE` hook dumps normed input
+rows per expert during device prefill (100k real tokens; 670–36k samples for
+12 hot/mid/cold experts across layers 3/11/21/31), then a numpy solve mirroring
+`gptq_solve` (damped-Cholesky Hinv, sequential error feedback, per-group MSE
+scale search, levels [-4,3]/3.5). Same experts, same inputs, output error on
+held-out rows — the ladder (act-order, group 32):
+
+| width | GPTQ-method | RTN | verdict |
+|---|---|---|---|
+| 4-bit (re-solve of the pack) | 13% | 17% | method valid, error-compensation worth ~40% at every width |
+| **3-bit** | **26%** (act-order + group-32; 29% at group-128, act-order no gain) | 44-51% | **dead: 2.6x over the <10% continue bar** |
+| 2-bit | 54% | 94% | dead |
+
+(RTN on real inputs is 44-51%, not the 123% the random-input kill-filter
+showed — input realism matters, which is why the probe used captured rows.)
+26% is the floor for uniform 8-level scalar quantization of these weights,
+not a tuning gap: act-order, group-32, damping sweep all tried. A 3-bit tier
+would serve outputs 26% off what the model expects at every MoE layer.
+Remaining in this family — true-bf16 source (a few points at most), non-uniform
+levels (~10-20%, estimated) — does not close 2.5x. Vector quantization
+(AQLM-class) is a different program with worse odds, not a continuation.
+Bytes-per-miss now rests on VQ-or-bust; the quality-free door is sequential
+reads (miss adjacency still unmeasured).
+
 **Honest ceiling on this box: ~12-14 tok/s at 100k real text** (lever 4
 attention trim + policy crumbs). 20 needs fewer bytes per miss (smart low-bit
 cold tier) or more drive (faster random reads / more VRAM for slots).
