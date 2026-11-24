@@ -809,3 +809,11 @@ costs **+1.55% PPL** (512 wikitext tokens, 6.675 -> 6.778; the loss is in the
 layers, not the unembedding) and buys expert slots: 438 -> 770, hit rate
 72.7% -> 82.3%, decode 1.91 -> 2.57 tok/s. Speed first was the user's call;
 `WEAVER_INK_DENSE_Q4=0` restores the bf16 dense half.
+
+**Host-RAM expert tier: measured, off (2026-11-24).** A 3 GiB LRU of expert blobs in
+pageable memory made decode slower (4.07 vs 4.42/5.13 tok/s, interleaved) and drove
+MemAvailable under 2 GiB in 3 of 4 runs: it duplicates the page cache, which already
+holds these reads, and squeezes it (checkpoint reads rose 103 -> 115 ms/token).
+Opt-in only (`WEAVER_INK_RAM_TIER_MIB=N|auto`). Decode per token on a quiet card:
+~190 ms, of which reading misses from the checkpoint ~70-100 ms, copies ~14 ms,
+attention ~15-23 ms, 782 small dense GPU calls ~21 ms, per-layer host work ~27 ms.

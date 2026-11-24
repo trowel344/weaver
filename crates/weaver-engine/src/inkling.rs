@@ -1041,6 +1041,14 @@ impl InkModel {
         self.prefetch.as_ref().map(|p| p.stats())
     }
 
+    /// `(bytes held, capacity, hits)` of the host-RAM expert tier.
+    pub fn ram_tier_stats(&self) -> Option<(usize, usize, u64)> {
+        self.gpu_experts.as_ref().map(|g| {
+            let g = g.lock().expect("expert cache");
+            (g.ram.bytes, g.ram.cap, g.ram.hits)
+        })
+    }
+
     /// `(slots, hits, misses, bytes uploaded)` of the VRAM expert cache.
     pub fn expert_cache_stats(&self) -> Option<(usize, u64, u64, u64)> {
         self.gpu_experts.as_ref().map(|g| {
@@ -1933,6 +1941,74 @@ pub struct GpuExperts {
     misses: u64,
     bytes: u64,
     staging: Vec<u8>,
+    /// Host-RAM tier: expert blobs kept after they were copied to the card.
+    ram: RamTier,
+}
+
+/// An LRU of expert blobs in ordinary (pageable) host memory. A VRAM miss that
+/// finds its expert here is a copy, not a read from the checkpoint. Sized at
+/// load from MemAvailable (see [`RamTier::from_env`]).
+#[derive(Default)]
+struct RamTier {
+    map: std::collections::HashMap<(usize, usize), Vec<u8>>,
+    order: std::collections::VecDeque<(usize, usize)>,
+    bytes: usize,
+    cap: usize,
+    hits: u64,
+}
+
+impl RamTier {
+    /// Off unless `WEAVER_INK_RAM_TIER_MIB` asks for it (`auto`:
+    /// `min(4 GiB, MemAvailable - 4 GiB)`).
+    ///
+    /// Measured 2026-11-24, interleaved, 3 GiB tier: decode 4.07 tok/s against
+    /// 4.42 / 5.13 off, and in 3 of 4 runs MemAvailable fell below 2 GiB (the
+    /// watchdog killed them). The tier duplicates what the page cache already
+    /// holds for the same reads, and its anonymous memory pushes that cache
+    /// out: checkpoint reads went *up* (103 -> 115 ms per token). Kept for a
+    /// box with RAM to spare.
+    fn from_env() -> RamTier {
+        let cap = match std::env::var("WEAVER_INK_RAM_TIER_MIB").ok().as_deref() {
+            Some("auto") => mem_available().map_or(0, |a| a.saturating_sub(4 << 30).min(4 << 30)),
+            Some(v) => v.parse::<usize>().map_or(0, |mib| mib << 20),
+            None => 0,
+        };
+        RamTier { cap, ..Default::default() }
+    }
+
+    fn take(&mut self, key: (usize, usize)) -> Option<Vec<u8>> {
+        let b = self.map.remove(&key)?;
+        self.bytes -= b.len();
+        self.order.retain(|k| *k != key);
+        self.hits += 1;
+        Some(b)
+    }
+
+    fn put(&mut self, key: (usize, usize), b: Vec<u8>) {
+        if self.cap == 0 || b.len() > self.cap {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes -= old.len();
+            self.order.retain(|k| *k != key);
+        }
+        while self.bytes + b.len() > self.cap {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(ob) = self.map.remove(&old) {
+                self.bytes -= ob.len();
+            }
+        }
+        self.bytes += b.len();
+        self.order.push_back(key);
+        self.map.insert(key, b);
+    }
+}
+
+/// `MemAvailable` from /proc/meminfo, in bytes.
+fn mem_available() -> Option<usize> {
+    let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = t.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    line.split_whitespace().nth(1)?.parse::<usize>().ok().map(|kb| kb << 10)
 }
 
 /// Byte offsets of `(scale13, packed2, scale2)` in a slot, 256-aligned.
@@ -2002,7 +2078,7 @@ impl GpuExperts {
         if pools.iter().all(|p| p.slots.is_empty()) {
             return None;
         }
-        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new() })
+        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTier::from_env() })
     }
 
     /// Free least-recently-used slots, from the pool with the most, until about
@@ -2073,8 +2149,10 @@ impl GpuExperts {
         };
         for batch in jobs.chunks(8) {
             let tr = std::time::Instant::now();
+            // RAM-tier hits need no read; the rest are read in parallel.
+            let held: Vec<Option<Vec<u8>>> = batch.iter().map(|&(e, _)| self.ram.take((layer, e))).collect();
             let bufs: Vec<io::Result<Vec<u8>>> = std::thread::scope(|s| {
-                let hs: Vec<_> = batch.iter().map(|&(e, _)| s.spawn(move || read(e))).collect();
+                let hs: Vec<_> = batch.iter().zip(held).map(|(&(e, _), h)| s.spawn(move || match h { Some(b) => Ok(b), None => read(e) })).collect();
                 hs.into_iter().map(|h| h.join().expect("expert reader")).collect()
             });
             prof_add(4, tr);
@@ -2090,6 +2168,7 @@ impl GpuExperts {
                 self.map.insert((layer, e), (k, slot));
                 self.misses += 1;
                 self.bytes += total as u64;
+                self.ram.put((layer, e), buf);
             }
             prof_add(5, tc);
         }
