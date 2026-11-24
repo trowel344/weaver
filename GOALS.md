@@ -817,3 +817,70 @@ holds these reads, and squeezes it (checkpoint reads rose 103 -> 115 ms/token).
 Opt-in only (`WEAVER_INK_RAM_TIER_MIB=N|auto`). Decode per token on a quiet card:
 ~190 ms, of which reading misses from the checkpoint ~70-100 ms, copies ~14 ms,
 attention ~15-23 ms, 782 small dense GPU calls ~21 ms, per-layer host work ~27 ms.
+
+---
+
+## v3 — 20 tok/s decode at 100k in agent mode (opened 2026-11-24)
+
+v2 left V2-2 red and the harness work (prefix-stable agent cache,
+`experiment/agent-prefix-cache`) removed the re-prefill tax: consecutive agent
+steps now resume all but the appended tail (372/411, 437/467, then 4365/4541
+and 4541/4631 with real pi traffic). What is left is pure decode, and the user
+set the bar: **the 20s, at 100k, on real agent text** — not on a synthetic
+context, which flatters the hit rate.
+
+### v3 baseline (measured 2026-11-24, one session, back-to-back, release build)
+
+Ornith-1.5-35B-A3B, `WEAVER_CTX=100000`, 3239 VRAM slots (31.6% of 10240
+experts), i8 KV mirror 1038 MiB, VRAM 7558/8188 MiB:
+
+| context | decode | wait | compute | hit rate | MB/token | drive |
+|---|---|---|---|---|---|---|
+| 95k synthetic (`WEAVER_A2_FAKE_CTX`) | **18.6-18.9 tok/s** (53-54 ms) | 34 ms | 18-19 ms | 90.4-90.5% | 48-49 | 0.94-0.96 GB/s |
+| 56k real text (serve, after real prefill) | **9.6 tok/s** (104 ms) | ~80 ms (inferred) | ~20 ms | ~79% (cf. V2-2's 79%) | ~77 | 0.96 |
+
+DEVDEC split at 95k: blocked_on_device 12.9, pager 36.9, host_rest 2.7;
+GPU total 17.3 (gqa 7.2, experts 4.2, gdn 4.0, head 1.1). p50 49 ms, p99 155 ms
+(p99/p50 3.1-3.3, disk-miss bursts, r=0.99 per V2-5).
+
+The bar is **>= 20.0 tok/s (<= 50.0 ms/token) sustained over 64 steps at
+>= 95k of real context**, with the p99/p50 discipline of V2-5. The synthetic
+number is 3.7 ms away; the real-text number is ~54 ms away. The goal is the
+real one. Hit rate is the whole game: every point of miss rate is ~3.6 ms of
+wait at current bytes-per-miss.
+
+### v3 levers, in order (each A/B'd back-to-back, each with a kill line)
+
+| # | lever | why it should work | kill line |
+|---|---|---|---|
+| 1 | **Cold-expert low-bit tier (P2-3, resumed).** Pack the cold half of experts at 3/2-bit; misses served from it cost ~40% fewer bytes. 48 -> ~30 MB/token at same hit rate: wait 34 -> ~21 ms, total ~42 ms -> **~23 tok/s synthetic**. | PPL moves > 0.5% on the Gate C corpus, or real-text decode < 15 tok/s with it on |
+| 2 | **Smarter eviction.** The working set is all 10240 experts at 31.6% resident; policy is the cheapest hit-rate lever. +2 pts of hit rate ~= -7 ms of wait at current bytes. Frequency/recency-skewed policy A/B'd on real 56k+ replays. | No +1.5 pts sustained over three replays |
+| 3 | **Reader-path throughput.** The drive does ~0.95 GB/s through our path on a Gen4x8 NVMe that can do 5x that. 8/16/32 readers measured identical (34/35/36 ms) — not queue depth. Profile copy_in + pread latency; batch small reads. | No +10% throughput on the bench with identical hit rate |
+| 4 | **Attention at 100k.** gqa is 7.2 ms and O(n); it is a third of compute and all of the growth. Needed for headroom past 100k regardless. | No -2 ms at 95k without quality movement |
+
+Stacked honestly: lever 1 alone should clear synthetic 20; real-text 20 needs
+1 + 2 together (fewer misses AND fewer bytes per miss: ~45 MB/token at ~82-85%
+-> ~47 ms -> marginal; plus 4 for margin). If 1 + 2 do not sum, the goal does
+not move to exotic speculation — MTP, router prefetch and miss deferral are
+below, already measured as losses.
+
+### v3 rejections (measured, do not retry without a changed premise)
+
+- **More readers (2026-11-24).** 8 -> 16 -> 32 readers: 18.92 / 18.63 / 18.24
+  tok/s, wait 34/35/36 ms. The path is saturated; not queue-depth-limited.
+- **Host-RAM expert tier on Ornith (2026-11-24).** 3027 RAM slots (4.71 GiB)
+  beside 3239 VRAM slots: 18.11 tok/s, 71 RAM hits in 64 steps. The VRAM
+  cache already owns the hot set; the RAM tier duplicates the page cache.
+  Same verdict as Inkling's, independently measured.
+- **MTP self-speculation, router prefetch, miss deferral:** prior losses,
+  recorded under v2 (MTP loses at 1.05 GB/s drive-bound decode; prefetch a
+  slight loss; defer +4-7% PPL at 131k). Revisit only if decode stops being
+  bandwidth-bound.
+
+### v3 rules
+
+- Real text decides. Synthetic (`WEAVER_A2_FAKE_CTX`) is for iteration speed;
+  no lever lands without a real-context replay number beside it.
+- Back-to-back in one session per the A2 rule; no claim rests on two separate
+  runs agreeing (this box spreads ~10% run to run).
+- Quality is still Gate C: no lever lands that moves PPL or the KL slope.
