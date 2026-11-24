@@ -51,6 +51,27 @@ pub(super) struct Parked {
     prompt_len: usize,
     /// Recurrent-layer state at `prompt_len` (see `Model::recurrent_snapshot`).
     snap: Vec<(Vec<f32>, Vec<f32>)>,
+    /// End of the system turn (tools + system prompt), and the state there: a
+    /// new conversation from the same harness shares exactly this prefix, so
+    /// it resumes here instead of re-reading 5-11k tokens of instructions.
+    sys_len: usize,
+    sys_snap: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+/// Where the leading system turn ends in `ids` (just past its `<|im_end|>\n`),
+/// or 0 when the prompt does not open with one.
+fn system_end(sess: &Session, ids: &[u32]) -> usize {
+    let (Some(start), Some(end)) = (sess.tk.special_id("<|im_start|>"), sess.tk.special_id("<|im_end|>")) else {
+        return 0;
+    };
+    if ids.first() != Some(&start) || !String::from_utf8_lossy(&sess.tk.decode_bytes(&ids[1..ids.len().min(3)])).starts_with("system") {
+        return 0;
+    }
+    let nl = sess.tk.encode("\n");
+    match ids.iter().position(|&t| t == end) {
+        Some(i) if nl.len() == 1 && ids.get(i + 1) == Some(&nl[0]) => i + 2,
+        _ => 0,
+    }
 }
 const CALL_OPEN: &str = "\u{3c}tool_call\u{3e}";
 const CALL_CLOSE: &str = "\u{3c}/tool_call\u{3e}";
@@ -1291,33 +1312,49 @@ fn generate(
     // context when that is a prefix of this prompt, or else the end of its
     // prompt (re-reading only the reply and what follows) when the harness
     // re-sent the model's reply as text that tokenizes differently.
-    let mut best: Option<(usize, usize, bool)> = None; // (index, resumed, full)
+    let sys_len = system_end(sess, ids);
+    // 0 = whole context, 1 = end of its prompt, 2 = end of its system turn.
+    let mut best: Option<(usize, usize, u8)> = None; // (index, resumed, kind)
     for (i, p) in sess.parked.iter().enumerate() {
         let full = !p.ctx.is_empty() && p.ctx.len() < ids.len() && ids[..p.ctx.len()] == p.ctx[..];
-        let at = if full {
-            p.ctx.len()
+        let (at, kind) = if full {
+            (p.ctx.len(), 0)
         } else if p.prompt_len > 0 && p.prompt_len < ids.len() && ids[..p.prompt_len] == p.ctx[..p.prompt_len] {
-            p.prompt_len
+            (p.prompt_len, 1)
+        } else if p.sys_len > 0 && p.sys_len == sys_len && sys_len < ids.len() && ids[..sys_len] == p.ctx[..sys_len] {
+            (sys_len, 2)
         } else {
-            0
+            (0, 0)
         };
         if at > 0 && best.is_none_or(|(_, b, _)| at > b) {
-            best = Some((i, at, full));
+            best = Some((i, at, kind));
         }
     }
+    // A conversation resumed past its system turn carries that snapshot on.
+    let mut carried_sys: Option<Vec<(Vec<f32>, Vec<f32>)>> = None;
     let resume = match best {
-        Some((i, _, true)) => {
+        Some((i, _, 0)) => {
             let p = sess.parked.remove(i);
+            if p.sys_len == sys_len && sys_len > 0 {
+                carried_sys = Some(p.sys_snap);
+            }
             Some((p.cache, p.ctx))
         }
-        Some((i, at, false)) => {
+        Some((i, at, kind)) => {
+            // Rewinding consumes the parked entry's cache; the conversation it
+            // held is replaced by this one, which shares its prefix up to `at`.
             let p = sess.parked.remove(i);
+            let snap = if kind == 1 { &p.snap } else { &p.sys_snap };
+            if p.sys_len == sys_len && sys_len > 0 {
+                carried_sys = Some(p.sys_snap.clone());
+            }
             let model = sess.model.as_mut().expect("general model");
             model.set_cache(p.cache);
-            if model.rewind_to(at, &p.snap) {
+            if model.rewind_to(at, snap) {
                 // Hand resume_prefix a cache whose context is exactly `at`.
                 Some((model.take_cache(), ids[..at].to_vec()))
             } else {
+                carried_sys = None;
                 None
             }
         }
@@ -1327,7 +1364,15 @@ fn generate(
         return Err("serve does not support depth-mixed (Inkling 2) checkpoints yet; use the chat".into());
     };
     let resumed = resume_prefix(model, ids, resume);
-    let mut logits = model.forward(&ids[resumed..], sess.experts.as_mut());
+    // Read the system turn on its own the first time, to keep its end state.
+    let mut sys_snap = if resumed >= sys_len { carried_sys.unwrap_or_default() } else { Vec::new() };
+    let mut from = resumed;
+    if sys_len > 0 && resumed < sys_len {
+        let _ = model.forward(&ids[resumed..sys_len], sess.experts.as_mut());
+        sys_snap = model.recurrent_snapshot();
+        from = sys_len;
+    }
+    let mut logits = model.forward(&ids[from..], sess.experts.as_mut());
     let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let snap = model.recurrent_snapshot();
 
@@ -1425,6 +1470,8 @@ fn generate(
             ctx: ctx_ids,
             prompt_len: ids.len(),
             snap,
+            sys_len: if sys_snap.is_empty() { 0 } else { sys_len },
+            sys_snap,
         },
     );
     sess.parked.truncate(PARKED_MAX);
