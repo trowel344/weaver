@@ -39,7 +39,7 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 /// Conversations kept per model: the agent's main thread plus a couple of
 /// side requests. Each costs host RAM in proportion to its length (~10 KB a
 /// token for the 35B at 8-bit, plus its recurrent state).
-const PARKED_MAX: usize = 3;
+const PARKED_MAX: usize = 8;
 
 /// A conversation's cache between requests, with the point a mismatched reply
 /// can still resume from: the end of its prompt, and the recurrent state there.
@@ -713,8 +713,8 @@ fn parse_calls(v: &Json) -> Vec<Call> {
             continue;
         }
         let arguments = match f.get("arguments") {
-            Some(Json::Str(s)) => s.clone(),
-            Some(other) => dump(other),
+            Some(Json::Str(s)) => canonical_args(s),
+            Some(other) => dump_sorted(other),
             None => "{}".to_string(),
         };
         out.push(Call {
@@ -732,15 +732,86 @@ fn parse_calls(v: &Json) -> Vec<Call> {
 
 /// The tools preamble Qwen2.5-Instruct was trained on. It goes in the system
 /// turn, because that is the only place those templates put it.
+/// Tool name for prefix-stable ordering: opencode may resend tools in a
+/// different order between turns, which used to move 7-11k tokens of system
+/// prefix and kill the parked cache every step.
+fn tool_name(t: &Json) -> &str {
+    t.get("function")
+        .and_then(|f| f.get("name"))
+        .or_else(|| t.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+}
+
+fn sorted_tools(tools: &Json) -> Vec<&Json> {
+    let mut v: Vec<&Json> = tools.as_array().unwrap_or(&[]).iter().collect();
+    v.sort_by(|a, b| tool_name(a).cmp(tool_name(b)));
+    v
+}
+
+/// Canonical JSON with object keys sorted, so a harness that re-serializes
+/// schemas or arguments with different key order still renders byte-identical
+/// prompts and the parked prefix keeps matching.
+fn dump_sorted(j: &Json) -> String {
+    match j {
+        Json::Obj(o) => {
+            let mut items: Vec<(&String, &Json)> = o.iter().map(|(k, v)| (k, v)).collect();
+            items.sort_by(|a, b| a.0.cmp(b.0));
+            let parts: Vec<String> = items
+                .iter()
+                .map(|(k, v)| format!("{}:{}", quote(k), dump_sorted(v)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Json::Arr(a) => {
+            let items: Vec<String> = a.iter().map(dump_sorted).collect();
+            format!("[{}]", items.join(","))
+        }
+        _ => dump(j),
+    }
+}
+
+fn dump_spaced_sorted(j: &Json) -> String {
+    match j {
+        Json::Obj(o) => {
+            let mut items: Vec<(&String, &Json)> = o.iter().map(|(k, v)| (k, v)).collect();
+            items.sort_by(|a, b| a.0.cmp(b.0));
+            let parts: Vec<String> = items
+                .iter()
+                .map(|(k, v)| format!("{}: {}", quote(k), dump_spaced_sorted(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        Json::Arr(a) => {
+            let items: Vec<String> = a.iter().map(dump_spaced_sorted).collect();
+            format!("[{}]", items.join(", "))
+        }
+        _ => dump(j),
+    }
+}
+
+/// Canonicalize a tool-call arguments string: parse and re-dump with sorted
+/// keys so `{"b":1,"a":2}` and `{"a":2,"b":1}` render identically.
+fn canonical_args(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        return "{}".to_string();
+    }
+    match Json::parse(t) {
+        Ok(j) => dump_sorted(&j),
+        Err(_) => s.to_string(),
+    }
+}
+
 fn tools_section(tools: &Json) -> String {
     let mut out = String::new();
     out.push_str(
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
     );
-    for t in tools.as_array().unwrap_or(&[]) {
+    for t in sorted_tools(tools) {
         out.push('\n');
-        out.push_str(&dump(t));
+        out.push_str(&dump_sorted(t));
     }
     out.push_str(
         "\n</tools>\n\nFor each function call, return a json object with function name and \
@@ -812,10 +883,12 @@ fn render_xml(req: &ChatRequest, thinking: bool) -> String {
         .map(|a| a.iter().collect())
         .unwrap_or_default();
     if !tools.is_empty() {
+        let mut tools = tools;
+        tools.sort_by(|a, b| tool_name(a).cmp(tool_name(b)));
         out.push_str("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
         for t in &tools {
             out.push('\n');
-            out.push_str(&dump_spaced(t));
+            out.push_str(&dump_spaced_sorted(t));
         }
         out.push_str("\n</tools>");
         out.push_str(XML_TOOL_RULES);
@@ -853,8 +926,11 @@ fn render_xml(req: &ChatRequest, thinking: bool) -> String {
                     }
                     out.push_str(&c.name);
                     out.push_str(">\n");
-                    if let Ok(Json::Obj(args)) = Json::parse(&c.arguments) {
-                        for (k, v) in args.iter() {
+                    if let Ok(Json::Obj(args)) = Json::parse(&canonical_args(&c.arguments)) {
+                        let mut fields: Vec<(&String, &Json)> =
+                            args.iter().map(|(k, v)| (k, v)).collect();
+                        fields.sort_by(|a, b| a.0.cmp(b.0));
+                        for (k, v) in fields {
                             out.push_str("<parameter=");
                             out.push_str(k);
                             out.push_str(">\n");
@@ -1046,14 +1122,11 @@ fn push_turn(out: &mut String, role: &str, body: &str) {
 }
 
 fn call_json(name: &str, arguments: &str) -> String {
+    let args = canonical_args(arguments);
     format!(
         "{{\"name\":{},\"arguments\":{}}}",
         quote(name),
-        if arguments.trim().is_empty() {
-            "{}"
-        } else {
-            arguments
-        }
+        args
     )
 }
 
@@ -1278,8 +1351,8 @@ impl Scanner {
             return;
         }
         let arguments = match j.get("arguments") {
-            Some(Json::Str(s)) => s.clone(),
-            Some(other) => dump(other),
+            Some(Json::Str(s)) => canonical_args(s),
+            Some(other) => dump_sorted(other),
             None => "{}".to_string(),
         };
         self.calls.push(Call {
@@ -1341,16 +1414,22 @@ fn generate(
             Some((p.cache, p.ctx))
         }
         Some((i, at, kind)) => {
-            // Rewinding consumes the parked entry's cache; the conversation it
-            // held is replaced by this one, which shares its prefix up to `at`.
-            let p = sess.parked.remove(i);
-            let snap = if kind == 1 { &p.snap } else { &p.sys_snap };
-            if p.sys_len == sys_len && sys_len > 0 {
-                carried_sys = Some(p.sys_snap.clone());
+            // A branch or side request (title, summary, a turn whose re-sent
+            // reply tokenized differently): clone so the long main
+            // conversation stays parked. The old code removed the entry here,
+            // so every side request evicted the main thread and forced a full
+            // re-prefill on the next agent step.
+            let (cache, snap) = {
+                let p = &sess.parked[i];
+                let snap = if kind == 1 { p.snap.clone() } else { p.sys_snap.clone() };
+                (p.cache.clone(), snap)
+            };
+            if sys_len > 0 && sess.parked[i].sys_len == sys_len {
+                carried_sys = Some(sess.parked[i].sys_snap.clone());
             }
             let model = sess.model.as_mut().expect("general model");
-            model.set_cache(p.cache);
-            if model.rewind_to(at, snap) {
+            model.set_cache(cache);
+            if model.rewind_to(at, &snap) {
                 // Hand resume_prefix a cache whose context is exactly `at`.
                 Some((model.take_cache(), ids[..at].to_vec()))
             } else {
@@ -1474,7 +1553,21 @@ fn generate(
             sys_snap,
         },
     );
-    sess.parked.truncate(PARKED_MAX);
+    // Evict the smallest conversation first, not the oldest: the agent's
+    // main thread is usually the longest, while title/summary side requests
+    // are short. Truncating the oldest is what let a side request push the
+    // main thread out and force a full re-prefill next turn.
+    while sess.parked.len() > PARKED_MAX {
+        let mut victim = sess.parked.len() - 1;
+        let mut best = sess.parked[victim].ctx.len();
+        for (idx, p) in sess.parked.iter().enumerate() {
+            if idx != 0 && p.ctx.len() < best {
+                best = p.ctx.len();
+                victim = idx;
+            }
+        }
+        sess.parked.remove(victim);
+    }
 
     let calls = scanner.calls;
     let finish = if !calls.is_empty() {
@@ -1798,7 +1891,7 @@ mod tests {
             r#"{{"messages":[{{"role":"system","content":"be brief"}},{{"role":"user","content":"read a"}}],"tools":{TOOLS}}}"#
         ));
         let p = render_xml(&r, true);
-        assert!(p.starts_with("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\""), "{p}");
+        assert!(p.starts_with("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"function\": {\"description\": \"Read a file\""), "{p}");
         assert!(p.contains("</IMPORTANT>\n\nbe brief<|im_end|>\n<|im_start|>user\nread a<|im_end|>\n"), "{p}");
         assert!(p.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{p}");
 
@@ -1836,6 +1929,22 @@ mod tests {
     }
 
     #[test]
+    fn tool_order_does_not_move_the_prefix() {
+        let a = req(r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"zeta","description":"z"}},{"type":"function","function":{"name":"alpha","description":"a"}}]}"#);
+        let b = req(r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"alpha","description":"a"}},{"type":"function","function":{"name":"zeta","description":"z"}}]}"#);
+        assert_eq!(render_chatml(&a, false), render_chatml(&b, false));
+        assert_eq!(render_xml(&a, false), render_xml(&b, false));
+    }
+
+    #[test]
+    fn argument_key_order_does_not_move_the_prefix() {
+        let a = req(r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"c0","type":"function","function":{"name":"f","arguments":"{\"b\":1,\"a\":2}"}}]}]}"#);
+        let b = req(r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"c0","type":"function","function":{"name":"f","arguments":"{\"a\":2,\"b\":1}"}}]}]}"#);
+        assert_eq!(render_chatml(&a, false), render_chatml(&b, false));
+        assert_eq!(render_xml(&a, false), render_xml(&b, false));
+    }
+
+    #[test]
     fn renders_plain_chatml() {
         let r = req(
             r#"{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}]}"#,
@@ -1857,7 +1966,7 @@ mod tests {
         let r = req(body);
         let p = render_chatml(&r, false);
         assert!(p.contains("# Tools"));
-        assert!(p.contains(r#"{"type":"function","function":{"name":"bash","description":"run","parameters":{"type":"object"}}}"#));
+        assert!(p.contains(r#"{"function":{"description":"run","name":"bash","parameters":{"type":"object"}},"type":"function"}"#));
         assert!(p.contains(
             "<tool_call>\n{\"name\":\"bash\",\"arguments\":{\"cmd\":\"ls\"}}\n</tool_call>"
         ));
