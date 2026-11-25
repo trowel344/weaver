@@ -114,6 +114,8 @@ START / CHAT SCREENS (interactive terminal only)
   left / right       adjust a setting
   enter              select a model, start, or send a message
   p                  custom checkpoint path
+  i                  model profile: benchmarks and architecture
+                     (stays live while you move the model selection)
   r                  rescan checkpoints
   s                  start chat
   /clear             forget the conversation and its KV cache
@@ -122,7 +124,6 @@ START / CHAT SCREENS (interactive terminal only)
   ctrl-t             show or hide the model's reasoning
   ctrl-c             quit
   q                  quit from setup
-  WEAVER_NO_BOOT=1   skip the splash
   WEAVER_NO_TUI=1    skip the screens, use the plain loop
 
 With no checkpoint flags it tries $WEAVER_MODEL, then
@@ -470,6 +471,17 @@ impl ThinkSplitter {
 }
 
 impl TurnReport {
+    /// The one-line status the TUI keeps in its footer: the numbers worth a
+    /// glance while writing, not the full log line.
+    fn brief(&self) -> String {
+        format!(
+            "{:.1} tok/s · {} tok · ttft {:.1}s",
+            self.tok_per_s,
+            self.n,
+            self.ttft_ms / 1000.0
+        )
+    }
+
     fn summary(&self) -> String {
         let mut line = format!(
             "{} tokens · {:.1} tok/s · ttft {:.0} ms · ctx {} · resumed {}/{}",

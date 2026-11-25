@@ -1,9 +1,8 @@
 //! The terminal start-up flow for `weaver`.
 //!
-//! Three screens live here: a short boot splash, a setup screen with
-//! `Model / Settings / Advanced` tabs, and the full-screen conversation view.
-//! Selecting a checkpoint keeps the alternate screen alive through loading and
-//! drops straight into chat.
+//! Two screens live here: a setup screen with `Model / Settings / Advanced`
+//! tabs, and the full-screen conversation view. Selecting a checkpoint keeps
+//! the alternate screen alive through loading and drops straight into chat.
 //!
 //! This is deliberately dependency-free. Terminal raw mode is driven through
 //! `stty`; colours are ANSI SGR; layout is built a line at a time. The chat
@@ -25,48 +24,66 @@ use super::{detect_model, Opts, Session, StreamKind};
 
 const RESET: &str = "\x1b[0m";
 
-// A dark, cool palette: near-black backdrop, charcoal windows, and a single
-// lavender accent. Backgrounds are part of the palette here because the setup
-// screen is built from floating panes rather than rule-separated sections.
-const BACKDROP: &str = "\x1b[48;5;232m";
-const PANEL: &str = "\x1b[48;5;235m";
-const PANEL_SOFT: &str = "\x1b[48;5;234m";
-const PANEL_RAISED: &str = "\x1b[48;5;236m";
-const BORDER: &str = "\x1b[38;5;238m";
-const BORDER_LIT: &str = "\x1b[38;5;103m";
-const ACCENT: &str = "\x1b[38;5;147m";
-const ACCENT_BOLD: &str = "\x1b[1m\x1b[38;5;147m";
-const TEAL: &str = "\x1b[38;5;110m";
-const GREEN: &str = "\x1b[38;5;114m";
-const RED: &str = "\x1b[38;5;174m";
-const GRAY: &str = "\x1b[38;5;250m";
-const FAINT: &str = "\x1b[38;5;243m";
-const TEXT: &str = "\x1b[38;5;253m";
-const TEXT_BOLD: &str = "\x1b[1m\x1b[38;5;253m";
+// A dark, cool palette: a clean near-black backdrop, neutral graphite windows,
+// and a single burnt-blue accent (#658DA6 and its lighter tints). Backgrounds
+// are part of the palette because the setup screen is built from floating
+// panes rather than rule-separated sections. Truecolor keeps the accent's
+// deliberate desaturation; a terminal without it falls back to its default
+// foreground, which leaves the layout readable.
+const BACKDROP: &str = "\x1b[48;2;5;6;7m";
+const PANEL: &str = "\x1b[48;2;11;12;14m";
+const PANEL_SOFT: &str = "\x1b[48;2;9;10;12m";
+const PANEL_RAISED: &str = "\x1b[48;2;20;22;25m";
+/// A user turn's card: a step above the backdrop, a step below a pane.
+const CARD: &str = "\x1b[48;2;8;9;11m";
+const BORDER: &str = "\x1b[38;2;38;47;55m";
+const BORDER_LIT: &str = "\x1b[38;2;76;108;130m";
+const ACCENT: &str = "\x1b[38;2;101;141;166m";
+const ACCENT_BOLD: &str = "\x1b[1m\x1b[38;2;141;181;204m";
+const TEAL: &str = "\x1b[38;2;138;175;192m";
+const GREEN: &str = "\x1b[38;2;126;168;141m";
+const RED: &str = "\x1b[38;2;200;138;128m";
+const AMBER: &str = "\x1b[38;2;196;168;120m";
+const GRAY: &str = "\x1b[38;2;156;166;172m";
+const FAINT: &str = "\x1b[38;2;94;105;112m";
+const TEXT: &str = "\x1b[38;2;227;231;233m";
+const TEXT_BOLD: &str = "\x1b[1m\x1b[38;2;238;242;244m";
 /// Section labels: bold and dim, so headings separate blocks of content by
 /// weight alone and never need a colour of their own.
-const LABEL: &str = "\x1b[1m\x1b[38;5;243m";
+const LABEL: &str = "\x1b[1m\x1b[38;2;107;117;124m";
+/// Code and table rows: a cool tint that separates model-formatted blocks from
+/// prose without the weight of a background fill.
+const CODE: &str = "\x1b[38;2;160;190;205m";
 const CURSOR: &str = "\x1b[7m";
 const SEL_BG: &str = PANEL_RAISED;
 
 // Panes have no box borders. The left side is two cells: a half block that
 // fades into the backdrop and a full block that stays lit on the inside, so
-// the edge reads `▌█`. The right side is left open.
-const RAIL_HOT: (&str, &str) = ("\x1b[38;5;103m", "\x1b[38;5;146m");
-const RAIL_COOL: (&str, &str) = ("\x1b[38;5;238m", "\x1b[38;5;245m");
+// the edge reads `▌█`. The right side is left open. The rail fades from top to
+// bottom: burnt blue at the head, dark silver through the middle, and a dark
+// grey a shade above the backdrop at the foot.
+type Ink = ((u8, u8, u8), (u8, u8, u8));
+const RAIL_TOP: Ink = ((76, 108, 130), (141, 181, 204));
+const RAIL_MID: Ink = ((74, 80, 86), (142, 148, 154));
+const RAIL_END: Ink = ((26, 29, 32), (50, 54, 58));
+const RAIL_HOT: (&str, &str) = ("\x1b[38;2;76;108;130m", "\x1b[38;2;141;181;204m");
+
+const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const MIN_COLS: usize = 72;
 const MIN_ROWS: usize = 22;
 const PAGE_MAX: usize = 116;
-
-const WORDMARK: [&str; 6] = [
-    "██╗    ██╗███████╗ █████╗ ██╗   ██╗███████╗██████╗ ",
-    "██║    ██║██╔════╝██╔══██╗██║   ██║██╔════╝██╔══██╗",
-    "██║ █╗ ██║█████╗  ███████║██║   ██║█████╗  ██████╔╝",
-    "██║███╗██║██╔══╝  ██╔══██║╚██╗ ██╔╝██╔══╝  ██╔══██╗",
-    "╚███╔███╔╝███████╗██║  ██║ ╚████╔╝ ███████╗██║  ██║",
-    " ╚══╝╚══╝ ╚══════╝╚═╝  ╚═╝  ╚═══╝  ╚══════╝╚═╝  ╚═╝",
-];
+/// The setup window keeps one fixed, comfortable column width.
+const MAIN_W: usize = 55;
+/// The profile beside it takes the rest of the row, up to this. It stays
+/// narrower than the setup window so it reads as a companion, not a peer.
+const PROFILE_MAX: usize = 48;
+/// Width of the headline bars: slim columns, spaced across the pane, so the
+/// numbers above them carry the reading and the colour only accents it.
+const BAR_W: usize = 4;
+/// The bars keep a compact, chart-like height even when the pane is tall; a
+/// column that runs the whole profile reads as a wall of colour.
+const BAR_H_MAX: usize = 12;
 
 /// Run the terminal screens through setup, loading, and chat. The alternate
 /// screen is entered once, so selecting a model does not flash back to the
@@ -74,15 +91,8 @@ const WORDMARK: [&str; 6] = [
 pub fn run(opts: Opts) -> Result<(), String> {
     let models = discover(&opts);
     let cuda = gpu::device_count() > 0;
-    let discovered = models.iter().filter(|m| !m.custom).count();
     let _term = Terminal::enter()?;
     let mut input = Input::new();
-
-    if std::env::var("WEAVER_NO_BOOT").ok().as_deref() != Some("1")
-        && !boot_screen(&mut input, discovered)?
-    {
-        return Ok(());
-    }
 
     let setup = Setup::new(opts, models, cuda);
     let Some(mut opts) = setup.run(&mut input)? else {
@@ -440,6 +450,8 @@ impl Line {
             self.width = to;
         }
     }
+
+    
 }
 
 struct Canvas {
@@ -576,13 +588,39 @@ impl<'a> PaneRow<'a> {
     }
 }
 
-/// (half block, full block) colours for a pane edge.
-fn rail_ink(border: &str) -> (&'static str, &'static str) {
-    if border == BORDER_LIT {
-        RAIL_HOT
+/// (half block, full block) colours for a pane edge at row `y`. A secondary
+/// pane's rail is mixed toward the backdrop so it stays quieter than the
+/// active one.
+fn rail_ink(y: usize, r: Rect, dim: bool) -> (String, String) {
+    let f = if r.h <= 1 {
+        0.0
     } else {
-        RAIL_COOL
-    }
+        (y.saturating_sub(r.y) as f64 / (r.h - 1) as f64).clamp(0.0, 1.0)
+    };
+    let (from, to, u) = if f < 0.5 {
+        (RAIL_TOP, RAIL_MID, f * 2.0)
+    } else {
+        (RAIL_MID, RAIL_END, (f - 0.5) * 2.0)
+    };
+    let mix = |a: (u8, u8, u8), b: (u8, u8, u8)| {
+                // A secondary rail is mixed toward the backdrop instead of brightened.
+        let dim_to = (5.0, 6.0, 7.0);
+        let cell = |x: u8, y: u8, floor: f64| {
+            let v = x as f64 + (y as f64 - x as f64) * u;
+            if dim {
+                (v * 0.55 + floor * 0.45).round() as u8
+            } else {
+                v.round() as u8
+            }
+        };
+        format!(
+            "\x1b[38;2;{};{};{}m",
+            cell(a.0, b.0, dim_to.0),
+            cell(a.1, b.1, dim_to.1),
+            cell(a.2, b.2, dim_to.2)
+        )
+    };
+    (mix(from.0, to.0), mix(from.1, to.1))
 }
 
 fn pane_row<F>(c: &mut Canvas, r: Rect, y: usize, bg: &'static str, border: &str, f: F)
@@ -592,10 +630,10 @@ where
     if y < r.y || y > r.last_row() {
         return;
     }
-    let (edge, lit) = rail_ink(border);
+    let (edge, lit) = rail_ink(y, r, border != BORDER_LIT);
     let mut row = PaneRow::at(c, y, r.x, bg);
-    row.t(edge, "▌");
-    row.t(lit, "█");
+    row.t(&edge, "▌");
+    row.t(&lit, "█");
     row.pad(r.x + 4);
     f(&mut row);
     row.pad(r.x + r.w);
@@ -611,10 +649,10 @@ fn fill_body(c: &mut Canvas, r: Rect, bg: &'static str, border: &str) {
         if c.lines[y].width > r.x {
             continue;
         }
-        let (edge, lit) = rail_ink(border);
+        let (edge, lit) = rail_ink(y, r, border != BORDER_LIT);
         let mut row = PaneRow::at(c, y, r.x, bg);
-        row.t(edge, "▌");
-        row.t(lit, "█");
+        row.t(&edge, "▌");
+        row.t(&lit, "█");
         row.pad(r.x + r.w);
     }
 }
@@ -857,138 +895,6 @@ fn wrap(text: &str, max: usize) -> Vec<String> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Boot splash
-// ---------------------------------------------------------------------------
-
-fn boot_screen(input: &mut Input, models: usize) -> Result<bool, String> {
-    let (mut w, mut h) = Terminal::size();
-    let start = Instant::now();
-    let duration = Duration::from_millis(1550);
-    let mut frame = 0usize;
-
-    loop {
-        if frame % 8 == 0 {
-            (w, h) = Terminal::size();
-        }
-        if let Some(key) = input.read_key(Some(Duration::ZERO)) {
-            return match key {
-                Key::Char('q') | Key::Char('Q') | Key::CtrlC | Key::CtrlD => Ok(false),
-                _ => Ok(true),
-            };
-        }
-
-        let t = (start.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0);
-        draw_boot(w, h, t, frame, models)?;
-        if t >= 1.0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(24));
-        frame = frame.wrapping_add(1);
-    }
-
-    std::thread::sleep(Duration::from_millis(90));
-    Ok(true)
-}
-
-fn draw_boot(w: usize, h: usize, t: f64, tick: usize, models: usize) -> Result<(), String> {
-    let pal = Palette::new();
-    let mut c = Canvas::new(w, h, pal);
-    let cuda = gpu::device_count() > 0;
-    let device = if cuda { "CUDA" } else { "CPU" };
-
-    if w < 62 || h < 18 {
-        c.center(h / 2 - 1, "W E A V E R", ACCENT);
-        c.center(h / 2 + 1, "starting…", GRAY);
-        c.center(h.saturating_sub(2), "press any key to continue", FAINT);
-        return c.render();
-    }
-
-    let pw = w.saturating_sub(6).min(66);
-    let ph = 15.min(h.saturating_sub(2));
-    let card = Rect {
-        x: (w - pw) / 2,
-        y: (h - ph) / 2,
-        w: pw,
-        h: ph,
-    };
-    let reveal = ((t / 0.34).min(1.0) * WORDMARK.len() as f64).ceil() as usize;
-    let colours = [
-        "\x1b[38;5;189m",
-        "\x1b[38;5;153m",
-        "\x1b[38;5;147m",
-        "\x1b[38;5;146m",
-        "\x1b[38;5;104m",
-        "\x1b[38;5;103m",
-    ];
-    for (i, word) in WORDMARK.iter().enumerate() {
-        let y = card.y + 1 + i;
-        pane_row(&mut c, card, y, PANEL, BORDER_LIT, |row| {
-            if i < reveal {
-                let x = card.x + card.w.saturating_sub(width(word)) / 2;
-                row.pad(x);
-                row.t(colours[i], word);
-            }
-        });
-    }
-
-    let tagline = "LOCAL INFERENCE   ·   ONE BOX   ·   ONE CONVERSATION";
-    pane_row(&mut c, card, card.y + 7, PANEL, BORDER_LIT, |row| {
-        let x = card.x + card.w.saturating_sub(width(tagline)) / 2;
-        row.pad(x);
-        row.t(FAINT, tagline);
-    });
-
-    let progress = ((t - 0.34) / 0.66).clamp(0.0, 1.0);
-    let bar_w = 42.min(card.w.saturating_sub(8));
-    let filled = (progress * bar_w as f64).round() as usize;
-    pane_row(&mut c, card, card.y + 9, PANEL, BORDER_LIT, |row| {
-        let x = card.x + card.w.saturating_sub(bar_w) / 2;
-        row.pad(x);
-        if filled > 0 {
-            row.t(ACCENT, &"█".repeat(filled));
-        }
-        if filled < bar_w {
-            row.t(FAINT, &"░".repeat(bar_w - filled));
-        }
-    });
-
-    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][tick % 8];
-    let status = if progress < 0.35 {
-        "probing compute"
-    } else if progress < 0.75 {
-        "scanning local checkpoints"
-    } else {
-        "ready"
-    };
-    let status = format!("{spinner}  {status}");
-    pane_row(&mut c, card, card.y + 10, PANEL, BORDER_LIT, |row| {
-        let x = card.x + card.w.saturating_sub(width(&status)) / 2;
-        row.pad(x);
-        row.t(GRAY, &status);
-    });
-
-    let summary = format!(
-        "{} checkpoint{} found   ·   {device}",
-        models,
-        if models == 1 { "" } else { "s" }
-    );
-    pane_row(&mut c, card, card.y + 12, PANEL, BORDER_LIT, |row| {
-        let x = card.x + card.w.saturating_sub(width(&summary)) / 2;
-        row.pad(x);
-        row.t(TEAL, &summary);
-    });
-    pane_row(&mut c, card, card.y + 13, PANEL, BORDER_LIT, |row| {
-        let hint = "press any key to skip";
-        let x = card.x + card.w.saturating_sub(width(hint)) / 2;
-        row.pad(x);
-        row.t(FAINT, hint);
-    });
-    fill_body(&mut c, card, PANEL, BORDER_LIT);
-
-    c.render()
-}
-
 fn draw_loading(w: usize, h: usize, opts: &Opts) -> Result<(), String> {
     let pal = Palette::new();
     let mut c = Canvas::new(w, h, pal);
@@ -1044,51 +950,39 @@ enum Tab {
     Advanced,
 }
 
-/// Two floating windows on a dark backdrop: the active pane (model picker or
-/// settings) and, when the terminal has room, a model-spec benchmark panel.
+/// The setup screen's windows on a dark backdrop: the active pane (model
+/// picker or settings) and, beside it, the selected checkpoint's profile.
 #[derive(Clone, Copy)]
 struct Page {
     h: usize,
     main: Rect,
-    bench: Option<Rect>,
+    profile: Rect,
     header_y: usize,
     footer_y: usize,
 }
 
 impl Page {
-    fn new(w: usize, h: usize) -> Page {
-        let page_w = w.saturating_sub(4).min(PAGE_MAX);
-        let x = (w.saturating_sub(page_w)) / 2;
-        let top = 3;
-        let bottom = h.saturating_sub(4);
-        let height = bottom.saturating_sub(top) + 1;
-        let gap = 3;
-        let bench = if page_w >= 76 {
-            let bw = ((page_w * 42) / 100).clamp(34, 50);
-            let mw = page_w.saturating_sub(bw + gap);
-            Some(Rect {
-                x: x + mw + gap,
-                y: top,
-                w: bw,
-                h: height,
-            })
-        } else {
-            None
-        };
-        let main_w = bench
-            .map(|b| b.x.saturating_sub(gap + x))
-            .unwrap_or(page_w);
+    /// `t` runs from 0 (one centred setup window) to 1 (setup on the left,
+    /// profile beside it on the right). The two share a single centred group,
+    /// so the setup pane yields width as the profile takes it and the windows
+    /// never overlap.
+    fn with_profile(w: usize, h: usize, t: f64) -> Page {
+        let (main, profile) = split_rects(w, h, t);
         Page {
             h,
-            main: Rect {
-                x,
-                y: top,
-                w: main_w,
-                h: height,
-            },
-            bench,
-            header_y: top.saturating_sub(2),
+            main,
+            profile,
+            header_y: 1,
             footer_y: h.saturating_sub(2),
+        }
+    }
+
+    /// The outer right edge of the window group.
+    fn right(&self) -> usize {
+        if self.profile.w > 0 {
+            self.profile.x + self.profile.w
+        } else {
+            self.main.x + self.main.w
         }
     }
 
@@ -1099,6 +993,41 @@ impl Page {
     fn footer_hint_y(&self) -> usize {
         self.footer_y
     }
+}
+
+/// One gutter cell between the setup window and the profile beside it.
+const SPLIT_GAP: usize = 3;
+
+/// Lay out the setup window and the profile side by side. The setup window
+/// holds its fixed width; at `t` 0 the profile has none and that single window
+/// sits centred, and at 1 the profile fills the room beside it. Only the
+/// profile eases in, so the setup column never reflows mid-animation.
+fn split_rects(w: usize, h: usize, t: f64) -> (Rect, Rect) {
+    let t = t.clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let top = 3;
+    let height = h.saturating_sub(4).saturating_sub(top) + 1;
+    let main_w = MAIN_W.min(w.saturating_sub(4));
+    let room = w.saturating_sub(4).saturating_sub(main_w);
+    let open_profile = room.saturating_sub(SPLIT_GAP).min(PROFILE_MAX);
+    let gap = (SPLIT_GAP as f64 * ease).round() as usize;
+    let profile_w = (open_profile as f64 * ease).round() as usize;
+    let total = main_w + gap + profile_w;
+    let x = w.saturating_sub(total) / 2;
+    (
+        Rect {
+            x,
+            y: top,
+            w: main_w,
+            h: height,
+        },
+        Rect {
+            x: x + main_w + gap,
+            y: top,
+            w: profile_w,
+            h: height,
+        },
+    )
 }
 
 fn row_step(page: Page) -> usize {
@@ -1163,6 +1092,9 @@ pub(crate) struct ModelInfo {
     pub(crate) head_dim: usize,
     pub(crate) max_ctx: Option<usize>,
     pub(crate) bytes: u64,
+    /// Total parameters, in billions, from the shape in `config.json`. Experts
+    /// count here even though a token only reads the routed ones.
+    pub(crate) params: f64,
     pub(crate) instruct: bool,
 }
 
@@ -1212,6 +1144,12 @@ struct Setup {
     input: Vec<char>,
     cursor: usize,
     status: Option<(String, bool)>,
+    /// The model profile window is open, and how far its reveal animation has
+    /// run (0 closed, 1 fully open). While it is open the selector still
+    /// moves, so the profile keeps following the highlighted checkpoint.
+    profile_open: bool,
+    profile_t: f64,
+    frame_clock: Instant,
 }
 
 impl Setup {
@@ -1235,6 +1173,9 @@ impl Setup {
             input: Vec::new(),
             cursor: 0,
             status: None,
+            profile_open: false,
+            profile_t: 0.0,
+            frame_clock: Instant::now(),
         }
     }
 
@@ -1243,11 +1184,18 @@ impl Setup {
         self.render(size.0, size.1)?;
 
         loop {
-            // The setup screen is static. Poll only so a resize is picked up
-            // without a keypress; a quiet terminal is not repainted.
-            let Some(key) = input.read_key(Some(Duration::from_millis(200))) else {
+            // A quiet setup screen polls slowly; while the profile window is
+            // opening or closing it repaints every frame.
+            let timeout = if self.animating() {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(200)
+            };
+            let key = input.read_key(Some(timeout));
+            let animated = self.tick_profile();
+            let Some(key) = key else {
                 let now = Terminal::size();
-                if now != size {
+                if now != size || animated {
                     size = now;
                     self.render(size.0, size.1)?;
                 }
@@ -1293,12 +1241,22 @@ impl Setup {
                     self.tab = Tab::Models;
                     self.begin_edit(EditKind::CustomPath);
                 }
+                // The profile stays open while the selector moves, so it can
+                // be left up to compare checkpoints; the same key closes it.
+                Key::Char('i') | Key::Char('I') | Key::Char('b') | Key::Char('B') => {
+                    self.profile_open = !self.profile_open;
+                    self.frame_clock = Instant::now();
+                    self.status = None;
+                }
                 Key::Char('r') | Key::Char('R') => self.rescan(),
                 Key::Esc => {
-                    if self.tab == Tab::Models {
+                    if self.profile_open {
+                        self.profile_open = false;
+                    } else if self.tab == Tab::Models {
                         return Ok(None);
+                    } else {
+                        self.tab = Tab::Models;
                     }
-                    self.tab = Tab::Models;
                     self.status = None;
                 }
                 _ => {}
@@ -1307,6 +1265,32 @@ impl Setup {
             size = Terminal::size();
             self.render(size.0, size.1)?;
         }
+    }
+
+    fn animating(&self) -> bool {
+        let target = if self.profile_open { 1.0 } else { 0.0 };
+        (self.profile_t - target).abs() > 0.001
+    }
+
+    /// Advance the profile-window reveal. Returns true when the frame changed.
+    fn tick_profile(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.frame_clock).as_secs_f64().min(0.1);
+        self.frame_clock = now;
+        if !self.animating() {
+            return false;
+        }
+        let target = if self.profile_open { 1.0 } else { 0.0 };
+        // Opening is a touch slower than closing so the table has time to
+        // register; both ease out through the last few cells.
+        let rate = if self.profile_open { 1.0 / 0.24 } else { 1.0 / 0.15 };
+        let step = rate * dt;
+        self.profile_t = if self.profile_t < target {
+            (self.profile_t + step).min(target)
+        } else {
+            (self.profile_t - step).max(target)
+        };
+        true
     }
 
     fn move_up(&mut self) {
@@ -1651,7 +1635,7 @@ impl Setup {
             return c.render();
         }
 
-        let page = Page::new(w, h);
+        let page = Page::with_profile(w, h, self.profile_t);
         self.render_header(&mut c, page);
 
         self.render_tabs(&mut c, page);
@@ -1662,24 +1646,52 @@ impl Setup {
             Tab::Advanced => self.render_advanced(&mut c, page),
         }
 
-        // Fill the main pane before drawing the benchmark. `fill_body` skips
-        // rows that already have width, so doing this in the other order would
-        // mistake the benchmark's rows for main-pane content and leave the
-        // main window's lower half without borders.
+        // Fill the setup pane first. `fill_body` skips rows that already have
+        // width, so the profile is drawn afterwards in its own columns.
         fill_body(&mut c, page.main, PANEL, BORDER_LIT);
-        if let Some(bench) = page.bench {
-            self.render_bench(&mut c, bench);
-            fill_body(&mut c, bench, PANEL_SOFT, BORDER);
+        if self.profile_t > 0.002 {
+            self.render_profile(&mut c, page);
         }
         self.render_footer(&mut c, page);
         c.render()
     }
 
+    /// The selected checkpoint's profile, laid out beside the setup pane.
+    fn render_profile(&self, c: &mut Canvas, page: Page) {
+        let r = page.profile;
+        if r.w == 0 {
+            return;
+        }
+
+        let entry = self.models.get(self.model_sel);
+        let name = entry.map(|e| e.name.as_str()).unwrap_or("No checkpoint");
+        let tag = entry.map(|e| e.tag().0).unwrap_or("—");
+        let right = format!("{tag}  ·  MODEL PROFILE");
+        pane_row(c, r, r.y, PANEL_SOFT, BORDER, |row| {
+            let name_w = r
+                .inner_w()
+                .saturating_sub(width(&right) + 6)
+                .max(8);
+            row.t(ACCENT_BOLD, &fit(name, name_w));
+            let x = r.x + r.w.saturating_sub(1 + width(&right));
+            if x > row.width() {
+                row.pad(x);
+                row.t(FAINT, &right);
+            }
+        });
+
+        let body = Rect {
+            x: r.x,
+            y: r.y + 1,
+            w: r.w,
+            h: r.h.saturating_sub(1),
+        };
+        self.render_bench(c, body);
+        fill_body(c, r, PANEL_SOFT, BORDER);
+    }
+
     fn render_header(&self, c: &mut Canvas, page: Page) {
-        let end = page
-            .bench
-            .map(|b| b.x + b.w)
-            .unwrap_or(page.main.x + page.main.w);
+        let end = page.right();
         let device = match (self.device, self.cuda) {
             (DeviceChoice::Cpu, _) => "CPU forced",
             (_, true) => "CUDA ready",
@@ -2067,6 +2079,10 @@ impl Setup {
         let packed = entry.is_some_and(|e| e.packed.is_some());
         let info = entry.and_then(|e| e.info.as_ref().ok());
         let usable = info.filter(|_| entry.is_some_and(|e| !e.custom));
+        // A mixture-of-experts checkpoint reads its experts from disk, so its
+        // rate depends on the storage path and the expert cache rather than on
+        // the weights' size; no formula here can predict it usefully.
+        let moe = usable.is_some_and(|i| i.arch.starts_with("MoE"));
 
         let ctx = usable
             .and_then(|i| i.max_ctx.map(|max| self.opts.ctx.min(max)))
@@ -2078,23 +2094,16 @@ impl Setup {
                 let kv = kv_bytes(info, ctx);
                 let total = info.bytes.saturating_add(kv);
                 let params = params_billions(info);
-                let speed = (!packed).then(|| speed_estimate(info, self.cuda));
+                let speed = (!packed && !moe).then(|| speed_estimate(info, self.cuda));
                 let scale = self.bench_scale(ctx);
                 vec![
                     BenchRow {
                         group: BenchGroup::Runtime,
-                        label: "Context",
-                        value: format!("{} / {}", ctx_label(ctx), ctx_label(ctx_max)),
-                        note: "Selected / maximum context",
-                        bar: Some((ctx as f64 / ctx_max.max(1) as f64).clamp(0.0, 1.0)),
-                    },
-                    BenchRow {
-                        group: BenchGroup::Runtime,
-                        label: "Speed",
+                        label: "Tok/s",
                         value: speed
-                            .map(|s| format!("~{s:.0} tok/s"))
+                            .map(|s| format!("~{s:.0}"))
                             .unwrap_or_else(|| "n/a".to_string()),
-                        note: if packed {
+                        note: if packed || moe {
                             "Experts stream from disk"
                         } else if self.cuda {
                             "Single-stream GPU estimate"
@@ -2102,10 +2111,19 @@ impl Setup {
                             "Single-stream CPU estimate"
                         },
                         bar: speed.and_then(|s| share(s, scale.speed)),
+                        key: true,
+                    },
+                    BenchRow {
+                        group: BenchGroup::Runtime,
+                        label: "Ctxt",
+                        value: format!("{}/{}", ctx_label(ctx), ctx_label(ctx_max)),
+                        note: "Selected / maximum context",
+                        bar: Some((ctx as f64 / ctx_max.max(1) as f64).clamp(0.0, 1.0)),
+                        key: true,
                     },
                     BenchRow {
                         group: BenchGroup::Memory,
-                        label: if packed { "Dense params" } else { "Parameters" },
+                        label: if packed { "Dense" } else { "Params" },
                         value: params_label(params),
                         note: if packed {
                             "Dense component only"
@@ -2113,6 +2131,7 @@ impl Setup {
                             "Estimated from config"
                         },
                         bar: share(params, scale.params),
+                        key: true,
                     },
                     BenchRow {
                         group: BenchGroup::Memory,
@@ -2120,6 +2139,7 @@ impl Setup {
                         value: human_bytes(info.bytes),
                         note: "Size on disk",
                         bar: share(info.bytes as f64, scale.weights as f64),
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Memory,
@@ -2127,10 +2147,11 @@ impl Setup {
                         value: human_bytes(kv),
                         note: "Cache at the selected context",
                         bar: share(kv as f64, scale.kv as f64),
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Memory,
-                        label: if packed { "Disk + KV" } else { "Total memory" },
+                        label: "Mem",
                         value: human_bytes(total),
                         note: if packed {
                             "Checkpoint size + KV cache"
@@ -2138,6 +2159,7 @@ impl Setup {
                             "Checkpoint + KV cache"
                         },
                         bar: share(total as f64, scale.total as f64),
+                        key: true,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2145,6 +2167,7 @@ impl Setup {
                         value: with_commas(info.layers),
                         note: "Transformer blocks",
                         bar: share(info.layers as f64, scale.layers as f64),
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2152,6 +2175,7 @@ impl Setup {
                         value: with_commas(info.hidden),
                         note: "Residual stream width",
                         bar: share(info.hidden as f64, scale.hidden as f64),
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2159,6 +2183,7 @@ impl Setup {
                         value: with_commas(info.vocab),
                         note: "Embedding vocabulary",
                         bar: share(info.vocab as f64, scale.vocab as f64),
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2166,6 +2191,7 @@ impl Setup {
                         value: format!("{} {}/{}", info.attention, info.heads, info.kv_heads),
                         note: "Query heads / KV heads",
                         bar: None,
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2173,6 +2199,7 @@ impl Setup {
                         value: with_commas(info.head_dim),
                         note: "Values per attention head",
                         bar: share(info.head_dim as f64, scale.head_dim as f64),
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2184,6 +2211,7 @@ impl Setup {
                             "Dense transformer"
                         },
                         bar: None,
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2191,6 +2219,7 @@ impl Setup {
                         value: if info.instruct { "Chat" } else { "Base" }.to_string(),
                         note: "Base completion or chat",
                         bar: None,
+                        key: false,
                     },
                     BenchRow {
                         group: BenchGroup::Architecture,
@@ -2198,13 +2227,30 @@ impl Setup {
                         value: if self.cuda { "GPU" } else { "CPU" }.to_string(),
                         note: "Inference device",
                         bar: None,
+                        key: false,
                     },
                 ]
             }
             None => Vec::new(),
         };
 
-        // Bars compare the selected checkpoint with the other local models;
+        // The headline numbers lead the pane as four vertical bars, with the
+        // rest of the metrics as a spec sheet underneath. A narrow or short
+        // pane has room for neither, so it keeps the stacked table.
+        let keys: Vec<&BenchRow> = rows.iter().filter(|row| row.key).collect();
+        let details: Vec<&BenchRow> = rows.iter().filter(|row| !row.key).collect();
+        let col_w = inner / keys.len().max(1);
+        let detail_rows = details.len().div_ceil(2);
+        let bar_h = (last + 1)
+            .saturating_sub(r.y + 10 + detail_rows)
+            .min(BAR_H_MAX);
+        if !rows.is_empty() && col_w >= BENCH_CELL && bar_h >= 6 {
+            self.render_bench_bars(c, r, &keys, &details, packed, moe, last, bar_h);
+            return;
+        }
+
+        // Bars compare the selected checkpoint with the other local models,
+        // except speed, which is measured against the device's own ceiling;
         // the table itself is static, like a process or storage listing.
         let label_w = rows.iter().map(|row| width(row.label)).max().unwrap_or(0);
         let value_w = rows.iter().map(|row| width(&row.value)).max().unwrap_or(0);
@@ -2301,20 +2347,7 @@ impl Setup {
             if airy {
                 y += 1;
             }
-            let footer = if packed {
-                ["Bars compare local checkpoints.", "Experts stream from disk."]
-            } else if self.cuda {
-                [
-                    "Bars compare local checkpoints.",
-                    "Single-stream GPU estimate.",
-                ]
-            } else {
-                [
-                    "Bars compare local checkpoints.",
-                    "Single-stream CPU estimate.",
-                ]
-            };
-            for line in footer {
+            for line in self.bench_footer(packed, moe) {
                 if y >= last {
                     break;
                 }
@@ -2326,8 +2359,179 @@ impl Setup {
         }
     }
 
+    fn bench_footer(&self, packed: bool, moe: bool) -> [&'static str; 2] {
+        if packed || moe {
+            ["Experts stream from disk.", "Speed is not estimated."]
+        } else if self.cuda {
+            ["Speed vs device peak.", "Single-stream GPU estimate."]
+        } else {
+            ["Speed vs device peak.", "Single-stream CPU estimate."]
+        }
+    }
+
+    /// The headline numbers as four bars standing side by side, each labelled
+    /// and valued above and carrying its share underneath, so one column reads
+    /// top to bottom: what it is, how much, how it compares. The bars grow from
+    /// a common baseline and fade bright at the tip to deep at the base, and
+    /// the remaining metrics follow as a two-column spec sheet.
+    fn render_bench_bars(
+        &self,
+        c: &mut Canvas,
+        r: Rect,
+        bars: &[&BenchRow],
+        details: &[&BenchRow],
+        packed: bool,
+        moe: bool,
+        last: usize,
+        h: usize,
+    ) {
+        let inner = r.inner_w();
+        let cols = bars.len().max(1);
+        // Each metric owns an even column; the bar itself is only a sliver of
+        // it, so the labels and numbers keep room to breathe.
+        let col_w = inner / cols;
+        let text_w = col_w.saturating_sub(1);
+        if col_w <= BAR_W || bars.is_empty() {
+            return;
+        }
+        let tile_x = |k: usize| r.x + 4 + k * col_w;
+        let ramp = |k: usize| BAR_RAMPS[k % BAR_RAMPS.len()];
+
+        pane_row(c, r, r.y, PANEL_SOFT, BORDER, |row| {
+            row.t(LABEL, "BENCHMARKS");
+            let right = "SHARE OF PEAK";
+            let x = r.x + r.w.saturating_sub(1 + width(right));
+            if x > row.width() {
+                row.pad(x);
+                row.t(FAINT, right);
+            }
+        });
+
+        // Name, then number: the two lines that make a bar meaningful.
+        pane_row(c, r, r.y + 2, PANEL_SOFT, BORDER, |row| {
+            for (k, data) in bars.iter().enumerate() {
+                row.pad(tile_x(k));
+                let label = data.label.to_uppercase();
+                row.t(&ramp_ink(ramp(k), 0.3), &fit(&label, text_w));
+            }
+        });
+        pane_row(c, r, r.y + 3, PANEL_SOFT, BORDER, |row| {
+            for (k, data) in bars.iter().enumerate() {
+                row.pad(tile_x(k));
+                row.t(TEXT_BOLD, &fit(&data.value, text_w));
+            }
+        });
+
+        // One pane row paints every column: a line can only be appended to, so
+        // all four bars of a given row go through a single closure.
+        for j in 0..h {
+            let y = r.y + 4 + j;
+            if y > last {
+                break;
+            }
+            pane_row(c, r, y, PANEL_SOFT, BORDER, |row| {
+                for (k, data) in bars.iter().enumerate() {
+                    row.pad(tile_x(k));
+                    // A share above zero still lights one cell, so a small
+                    // value never disappears into the track.
+                    let filled = data
+                        .bar
+                        .map(|f| {
+                            let n = (f.clamp(0.0, 1.0) * h as f64).round() as usize;
+                            n.max(usize::from(f > 0.0))
+                        })
+                        .unwrap_or(0);
+                    // Row 0 is the tip of the bar; the baseline is the bottom.
+                    let from_top = h - 1 - j;
+                    if from_top < filled {
+                        let t = if filled <= 1 {
+                            0.0
+                        } else {
+                            1.0 - from_top as f64 / (filled - 1) as f64
+                        };
+                        row.t(&ramp_ink(ramp(k), t), &"█".repeat(BAR_W));
+                    } else {
+                        row.t(BORDER, &"░".repeat(BAR_W));
+                    }
+                }
+            });
+        }
+
+        let cap_y = r.y + 4 + h;
+        pane_row(c, r, cap_y, PANEL_SOFT, BORDER, |row| {
+            for (k, data) in bars.iter().enumerate() {
+                row.pad(tile_x(k));
+                let cap = data
+                    .bar
+                    .map(|f| {
+                        let pct = f * 100.0;
+                        if text_w >= 12 {
+                            format!("{pct:.0}% of peak")
+                        } else {
+                            format!("{pct:.0}% peak")
+                        }
+                    })
+                    .unwrap_or_else(|| "no rate".to_string());
+                row.t(FAINT, &fit(&cap, text_w));
+            }
+        });
+
+        let spec_y = cap_y + 1;
+        if spec_y < last {
+            pane_row(c, r, spec_y, PANEL_SOFT, BORDER, |row| {
+                row.t(LABEL, "SPECIFICATIONS");
+            });
+        }
+        let col_gap = 2;
+        let spec_col_w = inner.saturating_sub(col_gap) / 2;
+        let label_w = details
+            .iter()
+            .map(|d| width(d.label))
+            .max()
+            .unwrap_or(0)
+            .min(14);
+        let per_col = details.len().div_ceil(2);
+        for i in 0..per_col {
+            let y = spec_y + 1 + i;
+            if y > last {
+                break;
+            }
+            pane_row(c, r, y, PANEL_SOFT, BORDER, |row| {
+                for col in 0..2 {
+                    let Some(data) = details.get(i + col * per_col) else {
+                        continue;
+                    };
+                    let x = r.x + 4 + col * (spec_col_w + col_gap);
+                    row.pad(x);
+                    row.t(FAINT, &fit(data.label, label_w));
+                    let room = spec_col_w.saturating_sub(label_w + 2);
+                    let value = fit(&data.value, room);
+                    row.pad(x + label_w + 2);
+                    row.t(TEXT, &value);
+                }
+            });
+        }
+
+        let mut y = spec_y + 1 + per_col + 1;
+        for line in self.bench_footer(packed, moe) {
+            if y > last {
+                break;
+            }
+            pane_row(c, r, y, PANEL_SOFT, BORDER, |row| {
+                row.t(FAINT, line);
+            });
+            y += 1;
+        }
+    }
+
     fn bench_scale(&self, ctx: usize) -> BenchScale {
         let mut scale = BenchScale::default();
+        // Speed is measured against the fastest rate this device is known to
+        // reach, starting from its nominal peak rather than from the local
+        // checkpoints: a lone small model would otherwise always fill the bar
+        // to 100%. A sub-0.5B checkpoint on disk can raise that peak, since it
+        // shows the device doing better than the nominal figure.
+        scale.speed = speed_ceiling(self.cuda);
         for entry in &self.models {
             if entry.custom {
                 continue;
@@ -2345,7 +2549,7 @@ impl Setup {
             scale.hidden = scale.hidden.max(info.hidden as u64);
             scale.vocab = scale.vocab.max(info.vocab as u64);
             scale.head_dim = scale.head_dim.max(info.head_dim as u64);
-            if entry.packed.is_none() {
+            if entry.packed.is_none() && !info.arch.starts_with("MoE") {
                 scale.speed = scale.speed.max(speed_estimate(info, self.cuda));
             }
         }
@@ -2375,61 +2579,44 @@ impl Setup {
     }
 
     fn render_footer(&self, c: &mut Canvas, page: Page) {
-        let end = page
-            .bench
-            .map(|b| b.x + b.w)
-            .unwrap_or(page.main.x + page.main.w);
-        let right = match self.tab {
-            Tab::Models => "esc quit",
-            _ => "esc back",
+        let end = page.right();
+        let right = if self.profile_open {
+            "esc close"
+        } else {
+            match self.tab {
+                Tab::Models => "esc quit",
+                _ => "esc back",
+            }
         };
-        let full = end.saturating_sub(page.main.x) >= 92;
-        let hints: &[(&str, &str)] = match self.tab {
-            Tab::Models if full => &[
-                ("↑↓", "select"),
-                ("↵", "start"),
-                ("tab", "section"),
-                ("p", "path"),
-                ("r", "rescan"),
-                ("q", "quit"),
-            ],
-            Tab::Models => &[
-                ("↑↓", "select"),
-                ("↵", "start"),
-                ("p", "path"),
-                ("r", "rescan"),
-                ("q", "quit"),
-            ],
-            Tab::Settings if full => &[
-                ("↑↓", "field"),
-                ("←→", "adjust"),
-                ("↵", "edit"),
-                ("s", "start"),
-                ("tab", "section"),
-                ("q", "quit"),
-            ],
-            Tab::Settings => &[
-                ("↑↓", "field"),
-                ("←→", "adjust"),
-                ("↵", "edit"),
-                ("s", "start"),
-                ("q", "quit"),
-            ],
-            Tab::Advanced if full => &[
-                ("↑↓", "field"),
-                ("←→", "change"),
-                ("↵", "edit/toggle"),
-                ("s", "start"),
-                ("tab", "section"),
-                ("q", "quit"),
-            ],
-            Tab::Advanced => &[
-                ("↑↓", "field"),
-                ("←→", "change"),
-                ("↵", "edit/toggle"),
-                ("s", "start"),
-                ("q", "quit"),
-            ],
+        // The setup window is one fixed width, so the hints that actually fit
+        // are known: keep the profile key in every set, and let the render
+        // loop drop anything past the edge.
+        let hints: &[(&str, &str)] = if self.profile_open {
+            match self.tab {
+                Tab::Models => &[("↑↓", "select"), ("↵", "start"), ("i", "close")],
+                _ => &[("←→", "adjust"), ("s", "start"), ("i", "close")],
+            }
+        } else {
+            match self.tab {
+                Tab::Models => &[
+                    ("↑↓", "select"),
+                    ("↵", "start"),
+                    ("i", "profile"),
+                    ("q", "quit"),
+                ],
+                Tab::Settings => &[
+                    ("↑↓", "field"),
+                    ("←→", "adjust"),
+                    ("s", "start"),
+                    ("i", "profile"),
+                ],
+                Tab::Advanced => &[
+                    ("↑↓", "field"),
+                    ("←→", "adjust"),
+                    ("s", "start"),
+                    ("i", "profile"),
+                ],
+            }
         };
         let avail = end.saturating_sub(page.main.x + width(right) + 4);
 
@@ -2438,9 +2625,12 @@ impl Setup {
         if let Some((status, error)) = &self.status {
             row.t(if *error { RED } else { GREEN }, &fit(status, avail));
         } else {
+            // Tighten the spacing when the hints area is narrow so one more
+            // binding fits before the edge.
+            let gap = if avail >= 60 { 3 } else { 2 };
             let mut used = 0usize;
             for (i, (key, label)) in hints.iter().enumerate() {
-                let gap = if i == 0 { 0 } else { 3 };
+                let gap = if i == 0 { 0 } else { gap };
                 let need = gap + width(key) + 1 + width(label);
                 if used + need > avail {
                     break;
@@ -2495,12 +2685,37 @@ struct BenchScale {
     head_dim: u64,
 }
 
+/// Narrowest a bar column may get before the profile falls back to a table.
+const BENCH_CELL: usize = 9;
+
 struct BenchRow {
     group: BenchGroup,
     label: &'static str,
     value: String,
     note: &'static str,
     bar: Option<f64>,
+    /// One of the four headline numbers that get a bar in the chart.
+    key: bool,
+}
+
+/// A headline bar's ink, head to foot: bright at the tip, deep at the base.
+type Ramp = ((u8, u8, u8), (u8, u8, u8));
+const BAR_RAMPS: [Ramp; 4] = [
+    ((141, 181, 204), (58, 84, 102)), // speed: burnt blue
+    ((138, 175, 192), (52, 74, 90)),  // context: cool teal
+    ((176, 186, 192), (72, 78, 84)),  // parameters: dark silver
+    ((196, 168, 120), (84, 72, 55)),  // memory: warm graphite
+];
+
+fn ramp_ink(ramp: Ramp, t: f64) -> String {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t).round() as u8;
+    format!(
+        "\x1b[38;2;{};{};{}m",
+        mix(ramp.0 .0, ramp.1 .0),
+        mix(ramp.0 .1, ramp.1 .1),
+        mix(ramp.0 .2, ramp.1 .2)
+    )
 }
 
 fn share(value: f64, max: f64) -> Option<f64> {
@@ -2539,14 +2754,21 @@ fn meter(row: &mut PaneRow, fill: f64, width: usize) {
 /// Rough parameter count from the shape in `config.json`. This is only used
 /// for the setup screen's estimate, not for loading or scheduling.
 fn params_billions(info: &ModelInfo) -> f64 {
-    let dense = 12.0 * info.layers as f64 * (info.hidden as f64).powi(2);
-    let embed = 2.0 * info.vocab as f64 * info.hidden as f64;
-    ((dense + embed) / 1e9).max(0.05)
+    info.params.max(0.05)
+}
+
+/// Best single-stream rate this device is assumed to reach, at the smallest
+/// model size the estimate covers (0.5B parameters).
+fn speed_ceiling(cuda: bool) -> f64 {
+    if cuda {
+        90.0
+    } else {
+        21.0
+    }
 }
 
 fn speed_estimate(info: &ModelInfo, cuda: bool) -> f64 {
-    let base = if cuda { 90.0 } else { 21.0 };
-    base * (0.5 / params_billions(info)).powf(0.65)
+    speed_ceiling(cuda) * (0.5 / params_billions(info)).powf(0.65)
 }
 
 fn params_label(billions: f64) -> String {
@@ -2563,14 +2785,18 @@ fn kind_label(arch: &str) -> String {
     match arch.strip_prefix("MoE · ") {
         Some(rest) => {
             let experts = rest.split_whitespace().next().unwrap_or(rest);
-            format!("MoE · {experts}")
+            format!("MoE {experts}")
         }
         None => arch.to_string(),
     }
 }
 
 fn ctx_label(tokens: usize) -> String {
-    if tokens >= 1024 {
+    // A million-token window is common enough that "1024k" would only invite a
+    // second look; the next step up is the clearer label.
+    if tokens >= 1024 * 1024 && tokens % (1024 * 1024) == 0 {
+        format!("{}M", tokens / (1024 * 1024))
+    } else if tokens >= 1024 {
         let k = tokens as f64 / 1024.0;
         if (k - k.round()).abs() < 0.05 {
             format!("{}k", k.round() as usize)
@@ -2639,7 +2865,13 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
         targets.push(built_target);
     }
     for target in targets {
-    if let Ok(entries) = fs::read_dir(&target) {
+        // An unpacked checkpoint can sit straight in `target/<name>` rather
+        // than under `target/hf`, and `scan_root(".", 1)` stops at `target/`
+        // itself. Without this, the depth-mixed family (`target/inkling2mini`)
+        // was never offered, while its random-weight test fixture under
+        // `target/hf` was.
+        scan_root(&target, 1, &mut out, &mut seen);
+        if let Ok(entries) = fs::read_dir(&target) {
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path().join("dense"))
@@ -2674,7 +2906,7 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
     // says how many were.
     let before = out.len();
     if !std::env::var("WEAVER_SHOW_ALL").map(|v| v == "1").unwrap_or(false) {
-        out.retain(|e| e.info.is_ok());
+        out.retain(|e| e.info.is_ok() && !is_test_fixture(&e.path));
     }
     let hidden = before - out.len();
     let hint = if hidden == 0 {
@@ -2693,6 +2925,20 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
         custom: true,
     });
     out
+}
+
+/// A random-weight checkpoint kept for the tests (`target/hf/tiny-*`). It
+/// carries a real tokenizer and loads like any other model, so `runnable`
+/// cannot tell it apart; offered in the picker it answers with token soup.
+fn is_test_fixture(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.starts_with("tiny-")
+        && path.ancestors().skip(1).any(|a| {
+            a.file_name().and_then(|s| s.to_str()) == Some("hf")
+                && a.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("target")
+        })
 }
 
 /// Roots searched for checkpoints, with how many directory levels below each
@@ -2926,6 +3172,13 @@ fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
     // The depth-mixed family (Inkling 2) has its own config shape and decoder;
     // `ArchConfig` does not parse it, and should not have to.
     if let Ok(Some(c)) = crate::inkling::InkConfig::from_dir(dir) {
+        // Attention is GQA; the MLP is experts only, so the dense backbone is
+        // the projections plus the embedding table.
+        let h = c.hidden as f64;
+        let attn = 2.0 * h * h + 2.0 * (c.kv_heads * c.head_dim) as f64 * h;
+        let expert = 3.0 * h * c.inter as f64;
+        let base = c.n_layers as f64 * attn + 2.0 * c.vocab as f64 * h;
+        let params = base + c.n_layers as f64 * c.n_experts as f64 * expert;
         return Ok(ModelInfo {
             arch: format!("MoE · {} experts · depth-mixed", c.n_experts),
             attention: "GQA + sliding window".into(),
@@ -2940,6 +3193,7 @@ fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
             head_dim: c.head_dim,
             max_ctx: Some(c.max_ctx),
             bytes: dir_bytes(dir).saturating_add(extra_bytes),
+            params: params / 1e9,
             instruct: true,
         });
     }
@@ -2978,6 +3232,23 @@ fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
         format!("MoE · {} experts", cfg.n_experts)
     };
 
+    let h = cfg.hidden as f64;
+    let l = cfg.n_layers as f64;
+    let v = cfg.vocab as f64;
+    // A dense layer holds four attention projections and a gated MLP; a MoE
+    // layer swaps that MLP for its experts. Counting every expert keeps a
+    // 128-expert checkpoint from looking like a 2B dense one.
+    let params = if cfg.n_experts == 0 {
+        12.0 * l * h * h + 2.0 * v * h
+    } else {
+        let expert = 3.0 * h * cfg.moe_intermediate as f64;
+        let dense_layers = (cfg.first_dense as f64).min(l);
+        let moe_layers = l - dense_layers;
+        let always =
+            dense_layers * 12.0 * h * h + moe_layers * (4.0 * h * h + cfg.n_shared as f64 * expert);
+        always + moe_layers * cfg.n_experts as f64 * expert
+    };
+
     Ok(ModelInfo {
         arch,
         attention: attention.into(),
@@ -2989,6 +3260,7 @@ fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
         head_dim: cfg.head_dim,
         max_ctx,
         bytes: dir_bytes(dir).saturating_add(extra_bytes),
+        params: params / 1e9,
         instruct,
     })
 }
@@ -3079,6 +3351,18 @@ struct ChatMessage {
 struct ChatLine {
     text: String,
     style: &'static str,
+    /// Row background: `BACKDROP` for prose, `PANEL` for a user turn's card.
+    bg: &'static str,
+}
+
+impl ChatLine {
+    fn new(text: impl Into<String>, style: &'static str) -> ChatLine {
+        ChatLine { text: text.into(), style, bg: BACKDROP }
+    }
+
+    fn card(text: impl Into<String>, style: &'static str) -> ChatLine {
+        ChatLine { text: text.into(), style, bg: CARD }
+    }
 }
 
 struct Chat {
@@ -3088,6 +3372,8 @@ struct Chat {
     scroll: usize,
     streaming: bool,
     show_thinking: bool,
+    /// When generation started, for the spinner and elapsed clock.
+    streaming_since: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -3128,6 +3414,7 @@ impl Chat {
             scroll: 0,
             streaming: false,
             show_thinking: true,
+            streaming_since: None,
         }
     }
 
@@ -3254,6 +3541,7 @@ impl Chat {
         });
         self.scroll = 0;
         self.streaming = true;
+        self.streaming_since = Some(Instant::now());
 
         let mut answer = String::new();
         let mut reasoning = String::new();
@@ -3273,6 +3561,7 @@ impl Chat {
             session.turn_impl(&text, &mut sink)
         };
         self.streaming = false;
+        self.streaming_since = None;
 
         let reasoning = reasoning.trim().to_string();
         let thinking = if reasoning.is_empty() {
@@ -3296,7 +3585,7 @@ impl Chat {
                         answer
                     },
                     thinking,
-                    detail: Some(report.summary()),
+                    detail: Some(report.brief()),
                 });
             }
             Ok(None) => {}
@@ -3333,140 +3622,94 @@ impl Chat {
         let body_w = width.saturating_sub(2).max(1);
         let mut out = Vec::new();
 
+        // The empty state is drawn by `render`, which knows the model meta.
         if self.messages.is_empty() && stream.is_none() {
-            out.push(ChatLine {
-                text: "weaver".to_string(),
-                style: TEXT_BOLD,
-            });
-            out.push(ChatLine {
-                text: "  Ready when you are.".to_string(),
-                style: TEXT,
-            });
-            out.push(ChatLine {
-                text: "  Type /help for commands, /clear to start over.".to_string(),
-                style: FAINT,
-            });
             return out;
         }
 
         for (i, message) in self.messages.iter().enumerate() {
             if i > 0 {
-                out.push(ChatLine {
-                    text: String::new(),
-                    style: TEXT,
+                out.push(ChatLine::new("", TEXT));
+            }
+            // A user turn is a card: a soft panel behind the label and prose
+            // gives the eye an anchor when reading back a long conversation.
+            let card = message.role == ChatRole::User;
+            let mut push = |text: String, style: &'static str| {
+                out.push(if card {
+                    ChatLine::card(text, style)
+                } else {
+                    ChatLine::new(text, style)
                 });
+            };
+            if card {
+                push(String::new(), TEXT);
             }
 
             if let Some(thinking) = &message.thinking {
                 if self.show_thinking {
-                    out.push(ChatLine {
-                        text: "thinking".to_string(),
-                        style: FAINT,
-                    });
+                    push("REASONING".to_string(), LABEL);
                     let text = thinking.trim_start_matches(['\n', '\r']);
                     for line in wrap_chat(text, body_w) {
-                        out.push(ChatLine {
-                            text: format!("  {line}"),
-                            style: GRAY,
-                        });
+                        push(format!("  {line}"), GRAY);
                     }
                     if !message.text.is_empty() {
-                        out.push(ChatLine {
-                            text: String::new(),
-                            style: TEXT,
-                        });
+                        push(String::new(), TEXT);
                     }
                 } else {
-                    out.push(ChatLine {
-                        text: format!(
-                            "  thinking · {} chars · ctrl-t",
+                    push(
+                        format!(
+                            "REASONING · {} chars · ctrl-t",
                             with_commas(thinking.chars().count())
                         ),
-                        style: FAINT,
-                    });
+                        FAINT,
+                    );
                 }
             }
 
             let (label, label_style, body_style) = match message.role {
-                ChatRole::User => ("you", ACCENT_BOLD, TEXT),
-                ChatRole::Assistant => ("weaver", TEXT_BOLD, TEXT),
-                ChatRole::Notice => ("notice", FAINT, GRAY),
-                ChatRole::Error => ("error", RED, RED),
+                ChatRole::User => ("YOU", ACCENT_BOLD, TEXT),
+                ChatRole::Assistant => ("WEAVER", TEXT_BOLD, TEXT),
+                ChatRole::Notice => ("NOTICE", LABEL, GRAY),
+                ChatRole::Error => ("ERROR", RED, RED),
             };
-            out.push(ChatLine {
-                text: label.to_string(),
-                style: label_style,
-            });
-            for line in wrap_chat(&message.text, body_w) {
-                out.push(ChatLine {
-                    text: format!("  {line}"),
-                    style: body_style,
-                });
+            push(label.to_string(), label_style);
+            for (line, code) in wrap_chat_styled(&message.text, body_w) {
+                push(format!("  {line}"), if code { CODE } else { body_style });
             }
-            if let Some(detail) = &message.detail {
-                for (n, line) in wrap_detail(detail, body_w.saturating_sub(2))
-                    .into_iter()
-                    .enumerate()
-                {
-                    let prefix = if n == 0 { "  · " } else { "    " };
-                    out.push(ChatLine {
-                        text: format!("{prefix}{line}"),
-                        style: FAINT,
-                    });
-                }
+            if card {
+                push(String::new(), TEXT);
             }
         }
 
         if let Some((thinking, answer)) = stream {
             if !self.messages.is_empty() {
-                out.push(ChatLine {
-                    text: String::new(),
-                    style: TEXT,
-                });
+                out.push(ChatLine::new("", TEXT));
             }
             let thinking = thinking.trim_start_matches(['\n', '\r']);
             let answer = answer.trim_start_matches(['\n', '\r']);
             let thinking_shown = self.show_thinking && !thinking.is_empty();
 
             if thinking_shown {
-                out.push(ChatLine {
-                    text: "thinking".to_string(),
-                    style: LABEL,
-                });
+                out.push(ChatLine::new("REASONING", LABEL));
                 for line in wrap_chat(thinking, body_w) {
-                    out.push(ChatLine {
-                        text: format!("  {line}"),
-                        style: GRAY,
-                    });
+                    out.push(ChatLine::new(format!("  {line}"), GRAY));
                 }
             }
 
             if !answer.is_empty() {
                 if thinking_shown {
-                    out.push(ChatLine {
-                        text: String::new(),
-                        style: TEXT,
-                    });
+                    out.push(ChatLine::new("", TEXT));
                 }
-                out.push(ChatLine {
-                    text: "weaver".to_string(),
-                    style: TEAL,
-                });
-                for line in wrap_chat(answer, body_w) {
-                    out.push(ChatLine {
-                        text: format!("  {line}"),
-                        style: TEXT,
-                    });
+                out.push(ChatLine::new("WEAVER", ACCENT_BOLD));
+                for (line, code) in wrap_chat_styled(answer, body_w) {
+                    out.push(ChatLine::new(
+                        format!("  {line}"),
+                        if code { CODE } else { TEXT },
+                    ));
                 }
             } else if !thinking_shown {
-                out.push(ChatLine {
-                    text: "weaver".to_string(),
-                    style: TEAL,
-                });
-                out.push(ChatLine {
-                    text: "  thinking…".to_string(),
-                    style: FAINT,
-                });
+                out.push(ChatLine::new("WEAVER", ACCENT_BOLD));
+                out.push(ChatLine::new("  thinking…", FAINT));
             }
         }
 
@@ -3501,30 +3744,56 @@ impl Chat {
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(layout.chat_h);
 
+        // Header: brand, checkpoint, then a quiet instrument line on the
+        // right. A hairline rule below it separates chrome from conversation.
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let mut right = format!(
-            "{} · ctx {} · {}",
-            meta.device,
-            with_commas(meta.ctx),
-            version
-        );
-        if scroll > 0 {
-            right = format!("↑ {} · {right}", scroll);
-        }
-        let right = fit(&right, layout.page_w.saturating_sub(20));
+        let scroll_chip = if scroll > 0 {
+            format!("↑{scroll}  ·  ")
+        } else {
+            String::new()
+        };
+        let tail = format!("{}  ·  ctx {}  ·  {version}", meta.device, with_commas(meta.ctx));
+        let right_w = width(&scroll_chip) + 2 + width(&tail);
         let name = fit(
             &meta.name,
-            layout.page_w.saturating_sub(width(&right) + 12).max(1),
+            layout.page_w.saturating_sub(right_w + 12).max(1),
         );
         {
             let mut row = PaneRow::at(&mut c, 1, layout.x, BACKDROP);
             row.t(RAIL_HOT.0, "▌");
             row.t(RAIL_HOT.1, "█");
             row.t(ACCENT_BOLD, " weaver");
-            row.t(FAINT, "  ·  ");
+            row.t(FAINT, "   ·   ");
             row.t(TEXT_BOLD, &name);
-            row.pad(layout.x + layout.page_w - width(&right));
-            row.t(FAINT, &right);
+            row.pad(layout.x + layout.page_w - right_w);
+            row.t(FAINT, &scroll_chip);
+            row.t(if meta.device == "GPU" { GREEN } else { AMBER }, "●");
+            row.t(FAINT, &format!(" {tail}"));
+        }
+        {
+            let mut row = PaneRow::at(&mut c, 2, layout.x, BACKDROP);
+            row.t(BORDER, &"─".repeat(layout.page_w));
+        }
+
+        if self.messages.is_empty() && stream.is_none() {
+            let y = layout.chat_y + 1;
+            let mut row = PaneRow::at(&mut c, y, layout.x, BACKDROP);
+            row.t(ACCENT, "◆");
+            row.t(
+                TEXT_BOLD,
+                &format!(
+                    "  {}",
+                    fit(&meta.name, layout.page_w.saturating_sub(4))
+                ),
+            );
+            let mut row = PaneRow::at(&mut c, y + 2, layout.x, BACKDROP);
+            row.t(TEXT, "Ready.");
+            let mut row = PaneRow::at(&mut c, y + 3, layout.x, BACKDROP);
+            row.t(FAINT, "Type a message to begin.  /help lists commands.");
+            if meta.thinking {
+                let mut row = PaneRow::at(&mut c, y + 4, layout.x, BACKDROP);
+                row.t(FAINT, "ctrl-t toggles the model's reasoning.");
+            }
         }
 
         for (i, line) in lines[start..end].iter().enumerate() {
@@ -3532,20 +3801,38 @@ impl Chat {
             if y >= layout.input_gap_y {
                 break;
             }
-            if line.text.is_empty() {
+            if line.text.is_empty() && line.bg == BACKDROP {
                 continue;
             }
-            let mut row = PaneRow::at(&mut c, y, layout.x, BACKDROP);
+            let mut row = PaneRow::at(&mut c, y, layout.x, line.bg);
             row.t(line.style, &line.text);
+            if line.bg != BACKDROP {
+                row.pad(layout.x + layout.page_w);
+            }
         }
 
+        // Composer: a rule, then a single panel row. The panel makes the
+        // input feel like an object rather than a bare prompt at the bottom.
         {
-            let mut row = PaneRow::at(&mut c, layout.input_y, layout.x, BACKDROP);
-            row.t(ACCENT_BOLD, "› ");
+            let mut row = PaneRow::at(&mut c, layout.input_gap_y, layout.x, BACKDROP);
+            row.t(BORDER, &"─".repeat(layout.page_w));
+        }
+        let spin = SPIN[(self
+            .streaming_since
+            .map(|t| t.elapsed().as_millis() / 90)
+            .unwrap_or(0) as usize)
+            % SPIN.len()];
+        {
+            let mut row = PaneRow::at(&mut c, layout.input_y, layout.x, PANEL);
+            row.t(ACCENT_BOLD, "  › ");
             if self.streaming {
-                row.t(FAINT, "generating…");
+                row.t(ACCENT, spin);
+                row.t(FAINT, " generating");
+                if let Some(t0) = self.streaming_since {
+                    row.t(FAINT, &format!("  ·  {:.1}s", t0.elapsed().as_secs_f32()));
+                }
             } else {
-                let visible = layout.page_w.saturating_sub(2).max(1);
+                let visible = layout.page_w.saturating_sub(4).max(1);
                 let (start, end) = input_window(&self.input, self.cursor, visible);
                 let split = self.cursor.clamp(start, end);
                 let before: String = self.input[start..split].iter().collect();
@@ -3563,54 +3850,56 @@ impl Chat {
                     row.t(CURSOR, " ");
                 }
                 if self.input.is_empty() {
-                    row.t(FAINT, "Ask anything…");
+                    row.t(FAINT, "Message weaver…");
                 }
             }
+            row.pad(layout.x + layout.page_w);
         }
 
-        let hint = if self.streaming {
+        // Footer: keys on the left, the last turn's measurements on the right.
+        // The measurement is dropped before the keys are shortened twice.
+        let mut hint = if self.streaming {
             "generating · ctrl-c quit"
         } else if meta.thinking {
-            "enter send · /help · ↑↓ scroll · ctrl-t think · ctrl-c quit"
+            "↵ send · /help · ↑↓ scroll · ctrl-t reasoning · ctrl-c quit"
         } else {
-            "enter send · /help · ↑↓ scroll · ctrl-c quit"
+            "↵ send · /help · ↑↓ scroll · ctrl-c quit"
         };
+        let short = "↵ send · /help · ctrl-c quit";
+        let mut right = String::new();
+        if let Some(detail) = self.messages.iter().rev().find_map(|m| m.detail.as_deref()) {
+            let d = fit(detail, layout.page_w.saturating_sub(18));
+            if width(hint) + width(&d) + 3 <= layout.page_w {
+                right = d;
+            } else if width(short) + width(&d) + 3 <= layout.page_w {
+                hint = short;
+                right = d;
+            }
+        }
         {
             let mut row = PaneRow::at(&mut c, layout.footer_y, layout.x, BACKDROP);
             row.t(FAINT, &fit(hint, layout.page_w));
+            if !right.is_empty() {
+                row.pad(layout.x + layout.page_w - width(&right));
+                row.t(GRAY, &right);
+            }
         }
 
         c.render()
     }
 }
 
-/// Wrap the generated statistics at their ` · ` separators. Wrapping on
-/// spaces alone can leave a separator stranded at the end of a line.
-fn wrap_detail(text: &str, max: usize) -> Vec<String> {
-    let max = max.max(1);
-    let mut out = Vec::new();
-    let mut line = String::new();
-    for part in text.split(" · ") {
-        let add = if line.is_empty() {
-            width(part)
-        } else {
-            width(part) + 3
-        };
-        if !line.is_empty() && width(&line) + add > max {
-            out.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push_str(" · ");
-        }
-        line.push_str(part);
-    }
-    if !line.is_empty() {
-        out.push(line);
-    }
-    out
+fn wrap_chat(text: &str, max: usize) -> Vec<String> {
+    wrap_chat_styled(text, max)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
 }
 
-fn wrap_chat(text: &str, max: usize) -> Vec<String> {
+/// Wrap display text, flagging rows that came from a fenced code block so the
+/// renderer can tint them. Fence lines are markup, not answer text, so they
+/// are dropped; the code between them is kept verbatim.
+fn wrap_chat_styled(text: &str, max: usize) -> Vec<(String, bool)> {
     let max = max.max(1);
     let mut out = Vec::new();
     // Model output is untrusted display text. Drop terminal control bytes so a
@@ -3627,16 +3916,15 @@ fn wrap_chat(text: &str, max: usize) -> Vec<String> {
         .collect();
     let mut in_fence = false;
     for line in clean.split('\n') {
-        let fence = line.trim_start().starts_with("```");
-        // Code, fences and table rows are laid out by the model: keep every
-        // space and cut long lines at the width instead of re-flowing words,
-        // which collapsed indentation and misaligned columns.
-        let verbatim = in_fence || fence || line.trim_start().starts_with('|');
-        if fence {
+        if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
+            continue;
         }
-        if verbatim {
-            out.extend(hard_break(line.trim_end(), max));
+        // Code and table rows are laid out by the model: keep every space and
+        // cut long lines at the width instead of re-flowing words, which
+        // collapsed indentation and misaligned columns.
+        if in_fence || line.trim_start().starts_with('|') {
+            out.extend(hard_break(line.trim_end(), max).into_iter().map(|row| (row, in_fence)));
             continue;
         }
         // Prose: keep the line's indent (nested lists) on every wrapped row.
@@ -3644,14 +3932,18 @@ fn wrap_chat(text: &str, max: usize) -> Vec<String> {
         let indent = indent.min(max / 2);
         let pieces = wrap_words(line, max - indent);
         if pieces.is_empty() {
-            out.push(String::new());
+            out.push((String::new(), false));
         } else {
             let pad = " ".repeat(indent);
-            out.extend(pieces.into_iter().map(|p| format!("{pad}{p}")));
+            out.extend(
+                pieces
+                    .into_iter()
+                    .map(|p| (format!("{pad}{p}"), false)),
+            );
         }
     }
     if out.is_empty() {
-        out.push(String::new());
+        out.push((String::new(), false));
     }
     out
 }
@@ -3794,11 +4086,6 @@ mod tests {
                 assert!(width(&line) <= max, "{line:?} exceeds {max} cells");
             }
         }
-        let detail = "8 tokens · 158.1 tok/s · ttft 66 ms · ctx 23 · resumed 0/16 · 0.11s";
-        for line in wrap_detail(detail, 40) {
-            assert!(width(&line) <= 40, "{line:?} exceeds 40 cells");
-            assert!(!line.ends_with(" · "), "separator stranded in {line:?}");
-        }
     }
 
     #[test]
@@ -3816,9 +4103,9 @@ mod tests {
             .into_iter()
             .map(|line| line.text)
             .collect();
-        assert!(shown.iter().any(|line| line == "thinking"));
+        assert!(shown.iter().any(|line| line == "REASONING"));
         assert!(shown.iter().any(|line| line.contains("private reasoning")));
-        assert!(shown.iter().any(|line| line == "weaver"));
+        assert!(shown.iter().any(|line| line == "WEAVER"));
 
         chat.show_thinking = false;
         let collapsed: Vec<String> = chat
@@ -3829,7 +4116,7 @@ mod tests {
         assert!(!collapsed.iter().any(|line| line.contains("private reasoning")));
         assert!(collapsed
             .iter()
-            .any(|line| line.contains("thinking · 17 chars · ctrl-t")));
+            .any(|line| line.contains("REASONING · 17 chars · ctrl-t")));
     }
 
     #[test]
@@ -3840,10 +4127,10 @@ mod tests {
             .into_iter()
             .map(|line| line.text)
             .collect();
-        assert_eq!(lines[0], "thinking");
+        assert_eq!(lines[0], "REASONING");
         assert_eq!(lines[1], "  reasoning here");
         assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "weaver");
+        assert_eq!(lines[3], "WEAVER");
         assert_eq!(lines[4], "  answer here");
     }
 
@@ -3892,6 +4179,34 @@ mod tests {
         assert_eq!(long.concat().replace("```", ""), "abcdefghijklmnopqrstuvwxyz");
         // Control bytes are still neutralised.
         assert!(!wrap_chat("a\x1b[2Jb", 20).concat().contains('\x1b'));
+    }
+
+    #[test]
+    fn profile_window_opens_beside_the_setup_window() {
+        for (w, h) in [(80, 24), (100, 30), (120, 40), (160, 48)] {
+            let (main, profile) = split_rects(w, h, 0.0);
+            assert_eq!(main.w, MAIN_W, "{w}x{h}: setup holds its width at rest");
+            assert_eq!(profile.w, 0, "{w}x{h}: profile closed at rest");
+            assert_eq!(main.x, (w - main.w) / 2, "{w}x{h}: setup centred at rest");
+
+            let mut prev = (main.w, 0);
+            for step in 0..=10 {
+                let (main, profile) = split_rects(w, h, step as f64 / 10.0);
+                assert_eq!(main.w, MAIN_W, "{w}x{h}: setup width fixed at step {step}");
+                assert!(main.x + main.w <= w, "{w}x{h}: setup {main:?} off screen");
+                assert!(profile.x + profile.w <= w, "{w}x{h}: profile {profile:?} off screen");
+                assert!(main.y + main.h <= h && profile.y + profile.h <= h);
+                assert!(profile.w >= prev.1, "profile shrank at step {step}");
+                assert!(main.x + main.w <= profile.x, "{w}x{h}: windows overlap at step {step}");
+                assert!(profile.w <= PROFILE_MAX, "{w}x{h}: profile too wide");
+                prev = (main.w, profile.w);
+            }
+            let (main, profile) = split_rects(w, h, 1.0);
+            assert!(profile.w > 0 && main.w > 0, "{w}x{h}: both windows visible");
+            assert_eq!(main.y, profile.y);
+            assert_eq!(main.h, profile.h);
+            assert_eq!(main.x, (w - (profile.x + profile.w - main.x)) / 2, "group centred");
+        }
     }
 
     #[test]

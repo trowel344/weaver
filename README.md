@@ -170,7 +170,7 @@ WEAVER_GPU=1 ./target/release/bench_a2 target/qwen30b/dense target/qwen30b/exper
 
 ### Chat CLI
 
-`weaver` with no subcommand opens a short boot splash and then a setup screen. Selecting a
+`weaver` with no subcommand opens a setup screen. Selecting a
 checkpoint loads it in place and opens a full-screen chat view without leaving the terminal
 UI. The setup screen has three tabs:
 
@@ -184,21 +184,39 @@ UI. The setup screen has three tabs:
 opens a custom checkpoint path, `r` refreshes the scan, and `s` starts from any tab. The
 windows have no box borders or top bars: the left side is a two-cell edge, `▌█`, where the
 half block fades into the backdrop and the full block stays lit on the inside, and the right
-side is left open. They scale with the terminal: model rows stay compact
-on short terminals and gain a path line with height, and a second benchmark pane sits beside
-the active window when there is room. That pane is a static model profile, grouped into
-Runtime, Memory, and Architecture: context, estimated speed, parameters, checkpoint size,
-KV cache, total memory, layers, hidden size, vocabulary, attention, type, tuning, and device.
-Horizontal bars are scaled against the other local checkpoints, and taller terminals add
-explanatory notes under the rows.
+side is left open. That edge runs a vertical fade from burnt blue through dark silver to a
+dark grey just above the backdrop. The setup window holds one fixed 55-column width; model
+rows stay compact on short terminals and gain a path line with height. It starts alone and
+`i` slides a profile window in beside it, taking the room left up to 48 columns in one
+centred group so the two never overlap, narrow enough to stay a companion to the setup
+window rather than a second screen; the same key closes it. The selector stays live
+while the pane is open, so moving up and down walks the checkpoints and the profile follows
+along. That pane is a read-only model profile. Four headline numbers lead it as
+vertical bars: speed, context, parameters, and memory, labelled compactly — `tok/s`,
+`ctxt`, `params`, `mem` — and valued above the
+bar and carrying its share of a peak underneath, so a column reads top to bottom as what it
+is, how much, and how it compares. Speed is measured against the best rate the device is
+assumed to reach, which starts from a nominal 0.5B-model figure and rises if a smaller
+checkpoint on disk beats it, so the bar does not sit at 100% just because one checkpoint is
+present; the other bars compare against the largest local checkpoint. Checkpoints whose
+experts stream from disk — a packed one, or a mixture of experts — report no rate at all:
+their throughput follows the storage path and the expert cache, so a figure derived from
+the weights alone would be off by an order of magnitude. Parameters count every expert, so
+a 128-expert checkpoint reads as the tens of billions it is. The bars are slim columns,
+four cells wide and evenly spaced, so the numbers carry the reading; they share a baseline
+and each carries its own gradient, bright at the tip and deep at the base. Below them the rest
+of the profile —
+checkpoint size, KV cache, layers, hidden size, vocabulary, attention, type, tuning, and
+device — sits as a two-column spec sheet. Windows too narrow or too short for the chart fall
+back to a single stacked table of the same metrics.
 The selected model loads behind a loading screen; answers stream into the conversation as
 they are sampled, and the conversation's KV cache is kept for the next turn, so a follow-up
 prefills only the tokens added since the last reply. The chat view is a single borderless
 transcript, scrolling with the arrow keys, per-turn
 speed/context details under each reply, and `/clear`, `/help`, and `/quit` commands. When a
 checkpoint has a reasoning template (Qwen3-family), its thinking is shown in a dim block
-above the answer; `ctrl-t` collapses or expands it. `WEAVER_NO_BOOT=1` skips the splash and
-`WEAVER_NO_TUI=1` restores the plain line-oriented loop for scripts.
+above the answer; `ctrl-t` collapses or expands it. `WEAVER_NO_TUI=1` restores the plain
+line-oriented loop for scripts.
 
 ```bash
 # Install the CLI once so `weaver` is on PATH
@@ -250,7 +268,6 @@ Most of these exist because a measurement forced one.
 | `WEAVER_PREFETCH=m` | Speculative expert prefetch. Off by default — it measured *slower* (see `GOALS.md` V2-B). |
 | `WEAVER_ODIRECT=0` | Bypass `O_DIRECT`. Measured slower; the page cache is a tax here. |
 | `WEAVER_THREADS=N` | Host threads for the attention scan and matvecs. |
-| `WEAVER_NO_BOOT=1` | Skip the boot splash and go straight to the setup tabs. |
 | `WEAVER_NO_TUI=1` | Skip the setup and chat screens and use the plain line-oriented loop. |
 
 ---

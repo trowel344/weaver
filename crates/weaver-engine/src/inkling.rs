@@ -180,7 +180,7 @@ impl InkConfig {
         let heads = u("num_attention_heads")?;
         let kv_heads = u("num_key_value_heads")?;
         let head_dim = u("head_dim")?;
-        let looped = match t.get("loop_config") {
+        let mut looped = match t.get("loop_config") {
             Some(l @ Json::Obj(_)) => {
                 let g = |k: &str| l.get(k).and_then(|v| v.as_usize()).ok_or_else(|| format!("loop_config: missing {k}"));
                 let lc = LoopCfg { start: g("core_start")?, end: g("core_end")?, passes: g("num_passes")? };
@@ -191,6 +191,17 @@ impl InkConfig {
             }
             _ => None,
         };
+        // Early exit for measurement: the model was trained with `num_passes`
+        // passes, so a lower count changes the function it computes (it is not
+        // a cheaper version of the same answer). `WEAVER_INK_LOOP_PASSES=2`
+        // trades quality for speed; the default is the checkpoint's value.
+        if let Some(l) = looped.as_mut() {
+            if let Some(n) = std::env::var("WEAVER_INK_LOOP_PASSES").ok().and_then(|v| v.parse::<usize>().ok()) {
+                if n >= 1 {
+                    l.passes = n;
+                }
+            }
+        }
         let mut eos = Vec::new();
         for src in [j.get("eos_token_id"), t.get("eos_token_id")] {
             match src {
