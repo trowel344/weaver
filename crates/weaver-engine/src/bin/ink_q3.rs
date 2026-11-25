@@ -6,13 +6,20 @@
 //!
 //! Writes `<prefix>.bin` (one fixed-size slot per (layer, expert), in the
 //! engine's own slot layout) and `<prefix>.json` (the layout). The dense half is
-//! untouched: `ink_probe` reads experts from the bin when `WEAVER_INK_Q3` names
-//! it, and everything else from the checkpoint.
+//! untouched: the engine reads experts from the bin and everything else from
+//! the checkpoint. Write it beside the checkpoint as `<checkpoint>-q3` and any
+//! load of that directory picks it up; `WEAVER_INK_Q3` overrides the prefix,
+//! and an empty one turns the tier off.
 //!
 //! Values are 3-bit offset binary (`q + 4`, so `q` in -4..3) with one f16 scale
-//! per 32 weights, `scale = amax / 4`. The payload packs 32 values into 12
-//! bytes: value `i` at bit `3 * i` of a 96-bit little-endian stream, so a row's
-//! stride is a multiple of 4 and every block load is aligned.
+//! per 32 weights. The payload packs 32 values into 12 bytes: value `i` at bit
+//! `3 * i` of a 96-bit little-endian stream, so a row's stride is a multiple of
+//! 4 and every block load is aligned.
+//!
+//! The code range is lopsided (-4..3), so `amax / 4` would clip the positive
+//! tail at `3 * scale`. Instead the block scale is the best of a short grid
+//! around `amax / 4` by squared error: the coarse optimum slides up when the
+//! tail is clipping and back down when the range is under-used.
 //!
 //! The source encoding is the checkpoint's own (NVFP4 or MXFP8); it is expanded
 //! to f32 and re-quantized, which is the point — this is a lossy cold tier, and
@@ -26,6 +33,9 @@ use weaver_engine::inkling::e4m3_to_f32;
 use weaver_engine::math::{f16_to_f32, f32_to_f16};
 use weaver_model::json::Json;
 use weaver_model::safetensors::{DType, SafeTensors};
+
+/// Scale multipliers tried per block, on top of `amax / 4`.
+const GRID: [f32; 11] = [0.85, 0.925, 1.0, 1.08, 1.16, 1.25, 1.35, 1.45, 1.6, 1.8, 2.0];
 
 const FP4: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
 const BLOCK: usize = 32;
@@ -99,7 +109,18 @@ fn dequant(src: &Src, st: &SafeTensors, e: usize, outer: f32, out: &mut [f32]) -
 /// 32 values -> 12 packed bytes plus the block's f16 scale.
 fn quant_block(w: &[f32], scale_out: &mut [u8], code_out: &mut [u8]) {
     let amax = w.iter().fold(0.0f32, |a, x| a.max(x.abs()));
-    let s16 = if amax > 0.0 { f32_to_f16(amax / 4.0) } else { 0 };
+    let base = if amax > 0.0 { f32_to_f16(amax / 4.0) } else { 0 };
+    // The codes are lopsided (-4..3), so `amax / 4` is not the least-error
+    // scale: it clips every positive weight above `3 * scale`. Try a grid and
+    // keep the f16 scale whose rounded codes reconstruct `w` best.
+    let err = |s16: u16| -> f32 {
+        let s = f16_to_f32(s16);
+        if s <= 0.0 {
+            return w.iter().map(|x| x * x).sum();
+        }
+        w.iter().map(|&x| { let e = x - ((x / s).round().clamp(-4.0, 3.0)) * s; e * e }).sum()
+    };
+    let s16 = GRID.iter().map(|f| f32_to_f16(f16_to_f32(base) * f)).chain(std::iter::once(base)).min_by(|&a, &b| err(a).total_cmp(&err(b))).unwrap_or(base);
     let s = f16_to_f32(s16);
     scale_out.copy_from_slice(&s16.to_le_bytes());
     let mut words = [0u32; 3];

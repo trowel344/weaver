@@ -764,6 +764,7 @@ impl InkModel {
     /// to leave room for a `ctx`-token device KV.
     pub fn load_with(dir: &Path, gpu: bool, ctx: usize) -> io::Result<InkModel> {
         let cfg = InkConfig::from_dir(dir)?.ok_or_else(|| bad("not a depth-mixed (Inkling 2) checkpoint"))?;
+        q3_autoload(dir);
         let ck = Ckpt::open(dir)?;
         let p = "model.llm.";
         let d = cfg.hidden;
@@ -1704,7 +1705,7 @@ fn packed_gemv(fmt: ExpertFmt, packed: &[u8], scales: &[u8], rows: usize, cols: 
 
 fn read_expert(st: &SafeTensors, ex: &Experts, name: &str, e: usize, rows: usize, cols: usize) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let (pb, sb) = ex.sizes(rows, cols);
-    if let Some(q) = q3_store() {
+    if q3_store().is_some() {
         let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
         let b = read_blob(st, ex, e)?;
         debug_assert_eq!(b.len(), total);
@@ -2092,7 +2093,9 @@ fn fmt_index(f: ExpertFmt) -> usize {
 }
 
 /// The int3 expert container: one fixed-size slot per (layer, expert), written
-/// by `ink_q3`. `WEAVER_INK_Q3` names its prefix (`.bin` and `.json`).
+/// by `ink_q3`. Its prefix (`.bin` and `.json`) is `WEAVER_INK_Q3` if set, and
+/// otherwise `<checkpoint dir>-q3` / `<checkpoint dir>.q3`, so a model that was
+/// quantised beside itself needs no environment at all.
 pub struct Q3Store {
     file: std::fs::File,
     slot: usize,
@@ -2120,17 +2123,40 @@ impl Q3Store {
     }
 }
 
+/// Prefix of the int3 container, if any. Set once: an explicit
+/// `WEAVER_INK_Q3`, else the names `ink_q3` containers are built under beside
+/// the checkpoint.
+static Q3_PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Look for an int3 container beside a checkpoint being loaded.
+pub fn q3_autoload(dir: &std::path::Path) {
+    Q3_PREFIX.get_or_init(|| {
+        // An empty `WEAVER_INK_Q3` turns the int3 tier off, for A/B runs.
+        if let Ok(p) = std::env::var("WEAVER_INK_Q3") {
+            return (!p.is_empty()).then_some(p);
+        }
+        let base = dir.to_string_lossy();
+        [format!("{base}-q3"), format!("{base}.q3")].into_iter().find(|p| {
+            std::path::Path::new(&format!("{p}.bin")).exists() && std::path::Path::new(&format!("{p}.json")).exists()
+        })
+    });
+}
+
+fn q3_prefix() -> Option<&'static str> {
+    Q3_PREFIX.get().and_then(|p| p.as_deref())
+}
+
 fn q3_store() -> Option<&'static Q3Store> {
     static S: std::sync::OnceLock<Option<Q3Store>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        let p = std::env::var("WEAVER_INK_Q3").ok()?;
+        let p = q3_prefix()?.to_string();
         match Q3Store::open(&p) {
             Ok(s) => {
                 eprintln!("inkling: int3 experts from {p}.bin");
                 Some(s)
             }
             Err(e) => {
-                eprintln!("inkling: WEAVER_INK_Q3={p}: {e}");
+                eprintln!("inkling: int3 container {p}: {e}");
                 None
             }
         }

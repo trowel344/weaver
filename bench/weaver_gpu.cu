@@ -5549,12 +5549,13 @@ __global__ void ink_combine_kernel(int n, int k, int d, const int *asg, const fl
 // group's tokens and steps k by 16:
 //
 // * Weights enter fp16 *exactly*: an E2M1 value is one of +-{0,.5,1,1.5,2,3,4,6},
-//   an E4M3 value has three mantissa bits and |x| <= 448 — both representable.
-//   The per-block scales (E4M3 per 16 for NVFP4, 2^(e-127) per 32 for MXFP8)
+//   an E4M3 value has three mantissa bits and |x| <= 448, and an int3 code is
+//   one of the integers -4..3 — all representable. The per-block scales (E4M3
+//   per 16 for NVFP4, 2^(e-127) per 32 for MXFP8, f16 per 32 for int3)
 //   are not folded in: each k16 step's partial products are scaled in f32 by
-//   their row's block scale before they join the accumulator (an MXFP8 block
-//   spans two steps with the same scale), and the NVFP4 outer scale is applied
-//   at the end. So the weights are used as stored.
+//   their row's block scale before they join the accumulator (an MXFP8 or int3
+//   block spans two steps with the same scale), and the NVFP4 outer scale is
+//   applied at the end. So the weights are used as stored.
 // * Activations are rounded to fp16 once (<= 2^-11 relative). The MoE inputs are
 //   RMS-normalised rows and the capped activation is bounded by
 //   gate_cap * up_cap * route_scale, far inside fp16's range.
@@ -5581,7 +5582,7 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
     const float outer = fmt == 0 ? (which ? gr.o2 : gr.o13) : 1.0f;
     const int blk = fmt == 0 ? 16 : 32;
     const int nb = cols / blk;
-    const size_t prow = fmt == 0 ? (size_t)cols / 2 : (size_t)cols;
+    const size_t prow = fmt == 0 ? (size_t)cols / 2 : fmt == 2 ? (size_t)cols * 3 / 8 : (size_t)cols;
     for (int t0 = 0; t0 < gr.cnt; t0 += INK_TC_BN) {
         const int tn = gr.cnt - t0 < INK_TC_BN ? gr.cnt - t0 : INK_TC_BN;
         float acc[4][4];
@@ -5599,6 +5600,14 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
                         uint32_t w = *reinterpret_cast<const uint32_t *>(p + (size_t)r * prow + k0 / 2 + half * 4);
 #pragma unroll
                         for (int j = 0; j < 8; j++) v[j] = __float2half(c_ink_fp4[(w >> (4 * j)) & 15u]);
+                    } else if (fmt == 2) {
+                        // 32 values in three words; this thread's eight all fall
+                        // inside one block (k0 steps by 16, half by 8).
+                        const uint32_t *q3 = reinterpret_cast<const uint32_t *>(p + (size_t)r * prow + (size_t)(k0 >> 5) * 12);
+                        const int bit = 3 * ((k0 & 31) + half * 8), wi = bit >> 5, sh = bit & 31;
+                        const uint64_t wv = (uint64_t)q3[wi] | (wi < 2 ? ((uint64_t)q3[wi + 1] << 32) : 0ull);
+#pragma unroll
+                        for (int j = 0; j < 8; j++) v[j] = __float2half((float)(int)((wv >> (sh + 3 * j)) & 7u) - 4.0f);
                     } else {
                         uint2 w = *reinterpret_cast<const uint2 *>(p + (size_t)r * prow + k0 + half * 8);
 #pragma unroll
@@ -5614,8 +5623,12 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
                     const int rs = r0 + tid;
                     float sc = 0.0f;
                     if (rs < rows) {
-                        uint8_t b = s[(size_t)rs * nb + k0 / blk];
-                        sc = fmt == 0 ? ink_e4m3(b) : exp2f((float)b - 127.0f);
+                        if (fmt == 2) {
+                            sc = __half2float(*reinterpret_cast<const __half *>(s + ((size_t)rs * nb + k0 / blk) * 2));
+                        } else {
+                            uint8_t b = s[(size_t)rs * nb + k0 / blk];
+                            sc = fmt == 0 ? ink_e4m3(b) : exp2f((float)b - 127.0f);
+                        }
                     }
                     sS[tid] = sc;
                 }
@@ -5743,8 +5756,7 @@ int wg_ink_rows_groups(int fmt, const WgInkGroup *groups, int g, int d, int inte
         cudaSuccess)
         return -1;
     int rows13 = 2 * inter;
-    // fmt 2 (int3) has no tensor-core path yet: the scalar kernel decodes it.
-    const int tc = g_ink_tc && fmt != 2;
+    const int tc = g_ink_tc;
     if (tc) {
         dim3 t1((rows13 + INK_TC_BM - 1) / INK_TC_BM, g);
         ink_tc_kernel<<<t1, 128, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
