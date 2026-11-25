@@ -96,6 +96,12 @@ pub fn free_ptr(_p: u64) {}
 pub fn copy_in(_dst: u64, _src: &[u8]) -> bool {
     false
 }
+pub fn copy_in_async(_dst: u64, _src: &[u8]) -> bool {
+    false
+}
+pub fn copy_wait() -> bool {
+    false
+}
 pub fn copy_out(_dst: &mut [u8], _src: u64) -> bool {
     false
 }

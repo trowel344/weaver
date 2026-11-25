@@ -48,7 +48,7 @@ pub use prof::{
 
 use std::sync::OnceLock;
 
-use ffi::{wg_alloc, wg_copy_in, wg_copy_out, wg_count, wg_free, wg_init, wg_last_error, wg_mem_info, wg_sync};
+use ffi::{wg_alloc, wg_copy_in, wg_copy_wait, wg_copy_out, wg_count, wg_free, wg_init, wg_last_error, wg_mem_info, wg_sync};
 
 /// Device count, 0 when there is no usable GPU.
 pub fn device_count() -> i32 {
@@ -112,6 +112,21 @@ pub fn copy_in(dst: u64, src: &[u8]) -> bool {
     let rc = unsafe { wg_copy_in(dst as *mut u8, src.as_ptr(), src.len()) };
     prof::prof_add(prof::PROF_COPY, t0.elapsed().as_nanos() as u64, src.len());
     rc == 0
+}
+
+/// Queue a batch of host → device copies, then [`copy_wait`] once. Each copy
+/// stages through a pinned ring buffer, so a batch is one DMA queue and one
+/// sync instead of a pageable copy and a sync per blob.
+pub fn copy_in_async(dst: u64, src: &[u8]) -> bool {
+    if dst == 0 || src.is_empty() {
+        return false;
+    }
+    unsafe { ffi::wg_copy_in_async(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
+}
+
+/// Wait for the copies queued by [`copy_in_async`].
+pub fn copy_wait() -> bool {
+    unsafe { wg_copy_wait() == 0 }
 }
 
 /// Device → host copy, the return leg of [`copy_in`].

@@ -620,14 +620,52 @@ void wg_free(void *p) {
     if (p) cudaFree(p);
 }
 
+// Expert blobs arrive in pageable host memory (read from the page cache), and a
+// pageable H2D copy is staged by the driver through its own pinned buffer at
+// about half of PCIe. Staging through a small pinned ring instead costs one
+// memcpy at RAM speed and lets the DMA run at line rate. The ring is what lets
+// a batch of blobs queue without a sync per blob: `wg_copy_in_async` x N then
+// one `wg_copy_wait`.
+#define WG_STAGE_RING 8
+static void *g_stage[WG_STAGE_RING];
+static size_t g_stagecap[WG_STAGE_RING];
+static int g_stage_next = 0;
+
+static int wg_stage_slot(int i, size_t bytes) {
+    if (g_stagecap[i] >= bytes) return 0;
+    if (g_stage[i]) cudaFreeHost(g_stage[i]);
+    g_stage[i] = NULL;
+    g_stagecap[i] = 0;
+    if (cudaHostAlloc(&g_stage[i], bytes, cudaHostAllocDefault) != cudaSuccess) {
+        g_stage[i] = NULL;
+        return -1;
+    }
+    g_stagecap[i] = bytes;
+    return 0;
+}
+
+int wg_copy_in_async(void *dst, const void *host, size_t bytes) {
+    if (wg_streams() != 0) return -1;
+    int i = g_stage_next;
+    g_stage_next = (g_stage_next + 1) % WG_STAGE_RING;
+    if (wg_stage_slot(i, bytes) == 0) {
+        memcpy(g_stage[i], host, bytes);
+        return (int)cudaMemcpyAsync(dst, g_stage[i], bytes, cudaMemcpyHostToDevice, g_copy);
+    }
+    // No pinned room: the driver stages it, at the slower rate.
+    return (int)cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, g_copy);
+}
+
+int wg_copy_wait(void) {
+    if (wg_streams() != 0) return -1;
+    return (int)cudaStreamSynchronize(g_copy);
+}
+
 // Reader threads land expert blobs on their own stream and wait for it: the
 // caller signals "expert ready" only after the copy is complete.
 int wg_copy_in(void *dst, const void *host, size_t bytes) {
-    if (wg_streams() != 0) return -1;
-    if (cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, g_copy) != cudaSuccess) {
-        return -1;
-    }
-    return (int)cudaStreamSynchronize(g_copy);
+    if (wg_copy_in_async(dst, host, bytes) != 0) return -1;
+    return wg_copy_wait();
 }
 
 // The other direction: a demoted KV blob lives in VRAM and has to come back to

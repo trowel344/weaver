@@ -85,6 +85,8 @@ extern "C" {
         out: *mut f32,
     ) -> i32;
     pub(crate) fn wg_copy_in(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_copy_in_async(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_copy_wait() -> i32;
     pub(crate) fn wg_copy_out(host: *mut u8, src: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_gemv_q4(
         w: *const u8,

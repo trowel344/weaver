@@ -2297,18 +2297,31 @@ impl GpuExperts {
             });
             prof_add(4, tr);
             let tc = std::time::Instant::now();
+            // One DMA queue for the batch: the copies are queued back to back
+            // and waited on once, instead of a pageable copy and a stream sync
+            // per blob.
+            let mut queued = Vec::with_capacity(batch.len());
             for (&(e, slot), buf) in batch.iter().zip(bufs) {
                 let buf = buf?;
-                let pool = &mut self.pools[k];
-                if !crate::gpu::copy_in(pool.slots[slot], &buf) {
-                    pool.last_use[slot] = 0;
-                    continue;
+                let addr = self.pools[k].slots[slot];
+                if crate::gpu::copy_in_async(addr, &buf) {
+                    queued.push((e, slot));
+                } else {
+                    self.pools[k].last_use[slot] = 0;
                 }
+                self.ram.put((layer, e), buf);
+            }
+            if !queued.is_empty() && !crate::gpu::copy_wait() {
+                for (_, slot) in queued.drain(..) {
+                    self.pools[k].last_use[slot] = 0;
+                }
+            }
+            for (e, slot) in queued {
+                let pool = &mut self.pools[k];
                 pool.owner[slot] = Some((layer, e));
                 self.map.insert((layer, e), (k, slot));
                 self.misses += 1;
                 self.bytes += total as u64;
-                self.ram.put((layer, e), buf);
             }
             prof_add(5, tc);
         }
