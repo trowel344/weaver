@@ -2062,7 +2062,12 @@ impl GpuExperts {
                 // Beyond the KV: prefill scratch — the unembedding GEMM's
                 // output alone is `chunk x vocab` floats — plus staging.
                 let scratch = 8 * cfg.vocab * 4 + MOE_ROWS * cfg.top_k * (4 * cfg.inter + cfg.hidden) * 4 + ATTN_ROWS * cfg.heads * cfg.head_dim * 4 * 3;
-                (free.max(0) as usize).saturating_sub((640 << 20) + kv_reserve + scratch)
+                // 1.2 GiB of headroom, not 640 MiB: with the smaller reserve the
+                // attention scratch could not allocate at prefill (rc -3) and the
+                // run fell back to host attention or refused outright — 512
+                // tokens of prefill panicked at the default budget and worked at
+                // WEAVER_INK_EXPERT_MIB=5200 (measured 2026-11-25).
+                (free.max(0) as usize).saturating_sub((1228 << 20) + kv_reserve + scratch)
             }
         };
         let total: usize = bytes_by.iter().sum();
