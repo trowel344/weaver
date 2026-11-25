@@ -5207,62 +5207,116 @@ __device__ __forceinline__ float ink_e4m3(uint32_t b) {
 
 // out[e * rows + r] = sum_c W_e[r, c] * x_e[c]; `which` selects w13 (0) or w2 (1);
 // x is shared (`x_stride == 0`) or one row per expert.
-__global__ void ink_gemv_kernel(int fmt, const WgInkExpert *tab, int which, int rows, int cols,
-                                const float *x, int x_stride, float *out) {
-    int e = blockIdx.y;
-    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int r = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (r >= rows) return;
+//
+// Four rows of the same expert per warp. The activation chunk a lane reads for
+// its k-block is the same for those four rows, so it is loaded once and reused
+// (the one-row form read it through L1 once per row), and four independent
+// accumulator chains hide the weight-load latency that a single 4.5-iteration
+// row leaves exposed. Each row's per-lane order (`b = lane; b += 32`, ascending
+// k inside a block, scale applied to the block sum) and the warp reduction are
+// unchanged, so the output is bit-identical to the one-row kernel.
+//
+// The E2M1 table moves to shared memory: its index differs per lane, and a
+// `__constant__` load with a divergent address serializes (up to 16 replays per
+// lookup), while 16 shared entries taken by 32 lanes conflict at most two ways.
+
+#define INK_GEMV_ROWS 4
+#define INK_GEMV_RPB (8 * INK_GEMV_ROWS)  // rows per 256-thread block
+
+__global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExpert *tab, int which, int rows,
+                                                       int cols, const float *x, int x_stride, float *out) {
+    __shared__ float tbl[16];
+    if (threadIdx.x < 16) tbl[threadIdx.x] = c_ink_fp4[threadIdx.x];
+    __syncthreads();
+    const int e = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * INK_GEMV_ROWS;
+    if (r0 >= rows) return;
     const WgInkExpert t = tab[e];
     const uint8_t *p = which ? t.p2 : t.p13;
     const uint8_t *s = which ? t.s2 : t.s13;
     const float *xe = x + (size_t)e * x_stride;
-    float acc = 0.0f;
+    float acc[INK_GEMV_ROWS];
+#pragma unroll
+    for (int j = 0; j < INK_GEMV_ROWS; j++) acc[j] = 0.0f;
     if (fmt == 0) {
-        int nb = cols / 16;
-        const uint8_t *pr = p + (size_t)r * (cols / 2);
-        const uint8_t *sr = s + (size_t)r * nb;
-        for (int b = lane; b < nb; b += 32) {
-            uint2 q = *reinterpret_cast<const uint2 *>(pr + b * 8);
-            const float *xb = xe + b * 16;
-            float blk = 0.0f;
+        const int nb = cols / 16;
+        const uint8_t *pr[INK_GEMV_ROWS];
+        const uint8_t *sr[INK_GEMV_ROWS];
 #pragma unroll
-            for (int k = 0; k < 4; k++) {
-                uint32_t wq = (k < 2 ? q.x : q.y) >> ((k & 1) * 16);
-#pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    uint32_t nib = (wq >> (4 * j)) & 15u;
-                    blk += c_ink_fp4[nib] * xb[k * 4 + j];
-                }
-            }
-            acc += ink_e4m3(sr[b]) * blk;
+        for (int j = 0; j < INK_GEMV_ROWS; j++) {
+            const bool ok = r0 + j < rows;
+            const int r = ok ? r0 + j : 0;
+            pr[j] = p + (size_t)r * (cols / 2);
+            sr[j] = s + (size_t)r * nb;
         }
-        acc *= which ? t.o2 : t.o13;
-    } else {
-        int nb = cols / 32;
-        const uint8_t *pr = p + (size_t)r * cols;
-        const uint8_t *sr = s + (size_t)r * nb;
         for (int b = lane; b < nb; b += 32) {
-            const uint4 *q4 = reinterpret_cast<const uint4 *>(pr + b * 32);
-            const float *xb = xe + b * 32;
-            float blk = 0.0f;
+            const float *xb = xe + b * 16;
+            float xv[16];
 #pragma unroll
-            for (int h = 0; h < 2; h++) {
-                uint4 q = q4[h];
-                uint32_t wv[4] = {q.x, q.y, q.z, q.w};
+            for (int v = 0; v < 16; v++) xv[v] = xb[v];
+#pragma unroll
+            for (int j = 0; j < INK_GEMV_ROWS; j++) {
+                if (r0 + j >= rows) break;
+                const uint2 q = *reinterpret_cast<const uint2 *>(pr[j] + b * 8);
+                float blk = 0.0f;
 #pragma unroll
                 for (int k = 0; k < 4; k++) {
+                    const uint32_t wq = (k < 2 ? q.x : q.y) >> ((k & 1) * 16);
 #pragma unroll
-                    for (int j = 0; j < 4; j++) {
-                        blk += ink_e4m3((wv[k] >> (8 * j)) & 255u) * xb[h * 16 + k * 4 + j];
+                    for (int n2 = 0; n2 < 4; n2++) {
+                        blk += tbl[(wq >> (4 * n2)) & 15u] * xv[k * 4 + n2];
                     }
                 }
+                acc[j] += ink_e4m3(sr[j][b]) * blk;
             }
-            acc += exp2f((float)sr[b] - 127.0f) * blk;
+        }
+        const float outer = which ? t.o2 : t.o13;
+#pragma unroll
+        for (int j = 0; j < INK_GEMV_ROWS; j++) acc[j] *= outer;
+    } else {
+        const int nb = cols / 32;
+        const uint8_t *pr[INK_GEMV_ROWS];
+        const uint8_t *sr[INK_GEMV_ROWS];
+#pragma unroll
+        for (int j = 0; j < INK_GEMV_ROWS; j++) {
+            const bool ok = r0 + j < rows;
+            const int r = ok ? r0 + j : 0;
+            pr[j] = p + (size_t)r * cols;
+            sr[j] = s + (size_t)r * nb;
+        }
+        for (int b = lane; b < nb; b += 32) {
+            const float *xb = xe + b * 32;
+            float xv[32];
+#pragma unroll
+            for (int v = 0; v < 32; v++) xv[v] = xb[v];
+#pragma unroll
+            for (int j = 0; j < INK_GEMV_ROWS; j++) {
+                if (r0 + j >= rows) break;
+                const uint4 *q4 = reinterpret_cast<const uint4 *>(pr[j] + b * 32);
+                float blk = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const uint4 q = q4[h];
+                    const uint32_t wv[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+#pragma unroll
+                        for (int n2 = 0; n2 < 4; n2++) {
+                            blk += ink_e4m3((wv[k] >> (8 * n2)) & 255u) * xv[h * 16 + k * 4 + n2];
+                        }
+                    }
+                }
+                acc[j] += exp2f((float)sr[j][b] - 127.0f) * blk;
+            }
         }
     }
-    acc = wg_warp_reduce(acc);
-    if (lane == 0) out[(size_t)e * rows + r] = acc;
+#pragma unroll
+    for (int j = 0; j < INK_GEMV_ROWS; j++) {
+        // Every lane must take part: the reduction is a full-warp shuffle.
+        const float total = wg_warp_reduce(acc[j]);
+        if (lane == 0 && r0 + j < rows) out[(size_t)e * rows + r0 + j] = total;
+    }
 }
 
 // act[e, j] = cg tanh(g/cg) sigmoid(g) * cu tanh(u/cu) * w_e, rows interleaved g, u.
@@ -5323,11 +5377,11 @@ int wg_ink_moe(int fmt, const WgInkExpert *tab_host, int n, int d, int inter, fl
                         g_stream) != cudaSuccess)
         return -1;
     int rows13 = 2 * inter;
-    dim3 g1((rows13 + 7) / 8, n);
+    dim3 g1((rows13 + INK_GEMV_RPB - 1) / INK_GEMV_RPB, n);
     ink_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_ink_tab, 0, rows13, d, g_x, 0, d_ink_gu);
     ink_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_ink_tab, n, inter, d_ink_gu, gc, uc,
                                                                   d_ink_act);
-    dim3 g2((d + 7) / 8, n);
+    dim3 g2((d + INK_GEMV_RPB - 1) / INK_GEMV_RPB, n);
     ink_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_ink_tab, 1, d, inter, d_ink_act, inter, d_ink_y);
     ink_sum_kernel<<<(d + 255) / 256, 256, 0, g_stream>>>(n, d, d_ink_y, g_out);
     if (cudaGetLastError() != cudaSuccess) return -1;

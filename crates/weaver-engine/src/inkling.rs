@@ -2489,6 +2489,83 @@ mod tests {
         }
     }
 
+    /// The decode expert kernel (one token: gate/up, capped SwiGLU, down, sum,
+    /// in one call) against the host's packed GEMV, both encodings. Needs a GPU.
+    #[test]
+    fn device_decode_experts_match_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_decode_experts_match_host: no GPU");
+            return;
+        }
+        let (d, inter, ne) = (256usize, 128usize, 3usize);
+        let mut seed = 17u64;
+        let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
+        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8] {
+            let ex = Experts { fmt, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+            let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
+            let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+            let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+            let mut blobs = Vec::new();
+            for _ in 0..ne {
+                let mut b = vec![0u8; total];
+                let val = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0, 255),
+                        ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
+                    }
+                };
+                let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0x28, 0x40),
+                        ExpertFmt::Mxfp8 => byte(118, 128),
+                    }
+                };
+                for x in &mut b[..p13] { *x = val(&mut byte); }
+                for x in &mut b[o_s13..o_s13 + s13] { *x = sc(&mut byte); }
+                for x in &mut b[o_p2..o_p2 + p2] { *x = val(&mut byte); }
+                for x in &mut b[o_s2..o_s2 + s2] { *x = sc(&mut byte); }
+                blobs.push(b);
+            }
+            let mut seed2 = 71u64 + fmt_index(fmt) as u64;
+            let xs: Vec<f32> = (0..d).map(|_| rnd(&mut seed2)).collect();
+            let wts: Vec<f32> = (0..ne).map(|e| 0.5 + 0.2 * e as f32).collect();
+            let mut want = vec![0.0f32; d];
+            for (e, bl) in blobs.iter().enumerate() {
+                let (o13, o2) = if fmt == ExpertFmt::Nvfp4 { (ex.outer13[e], ex.outer2[e]) } else { (1.0, 1.0) };
+                let mut gu = vec![0.0f32; 2 * inter];
+                packed_gemv(fmt, &bl[..p13], &bl[o_s13..o_s13 + s13], 2 * inter, d, o13, &xs, &mut gu);
+                let act: Vec<f32> = (0..inter)
+                    .map(|q| {
+                        let (g, u) = (gu[2 * q], gu[2 * q + 1]);
+                        4.0 * (g / 4.0).tanh() * crate::math::sigmoid(g) * (25.0 * (u / 25.0).tanh()) * wts[e]
+                    })
+                    .collect();
+                let mut y = vec![0.0f32; d];
+                packed_gemv(fmt, &bl[o_p2..o_p2 + p2], &bl[o_s2..o_s2 + s2], d, inter, o2, &act, &mut y);
+                for (o, v) in want.iter_mut().zip(&y) { *o += v; }
+            }
+            let slots: Vec<u64> = blobs.iter().map(|b| { let a = crate::gpu::alloc(total).unwrap(); assert!(crate::gpu::copy_in(a, b)); a }).collect();
+            let tab: Vec<crate::gpu::InkExpertDev> = (0..ne)
+                .map(|e| {
+                    let s = slots[e];
+                    let (o13, o2) = if fmt == ExpertFmt::Nvfp4 { (ex.outer13[e], ex.outer2[e]) } else { (1.0, 1.0) };
+                    crate::gpu::InkExpertDev { p13: s, s13: s + o_s13 as u64, p2: s + o_p2 as u64, s2: s + o_s2 as u64, o13, o2, w: wts[e] }
+                })
+                .collect();
+            let mut got = vec![0.0f32; d];
+            assert!(
+                crate::gpu::ink_moe(fmt_index(fmt) as i32, &tab, d, inter, 4.0, 25.0, &xs, &mut got),
+                "ink_moe refused {fmt:?}: {}",
+                crate::gpu::last_error()
+            );
+            let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            let worst = got.iter().zip(&want).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+            eprintln!("decode experts {fmt:?}: worst |delta| {worst:.3e} of {scale:.3e}");
+            assert!(worst <= 1e-5 * scale, "{fmt:?}: {worst} vs scale {scale}");
+            for a in slots { crate::gpu::free_ptr(a); }
+        }
+    }
+
     /// The card's attention against the host's on identical f16-exact K/V:
     /// windowed and full, with the ring wrapped. Needs a GPU (under the lock).
     #[test]
