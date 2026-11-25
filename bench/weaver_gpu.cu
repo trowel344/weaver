@@ -5968,9 +5968,12 @@ int wg_ink_attn(const float *q, const float *r, const float *sink, const void *k
     if (cudaMemcpyAsync(d_ink_q, h_x, nq * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
     if (cudaMemcpyAsync(d_ink_r, r, nr * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
     if (cudaMemcpyAsync(d_ink_s, sink, ns * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
-    // 2 (default): tiled on window layers only — at 8k context the tiled kernel
-    // was slower on full layers (106 s vs 60 s); 1: everywhere; 0: never.
-    if (g_ink_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_ink_attn_tiled == 1 || window > 0)) {
+    // 2 (default): tiled on window layers, and on full layers for a decode-sized
+    // row count. During prefill the tiled kernel was slower on full layers at 8k
+    // (106 s vs 60 s); at decode it is faster (30.3 vs 35.0 ms a token at 1k,
+    // measured 2026-11-25), so the choice follows `n`.
+    // 1: everywhere; 0: never.
+    if (g_ink_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_ink_attn_tiled == 1 || window > 0 || n <= 8)) {
         dim3 grid((n + INK_T_QR - 1) / INK_T_QR, kvh);
         ink_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(d_ink_q, d_ink_r, d_ink_s, (const __half *)kc,
                                                          (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
