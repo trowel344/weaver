@@ -5274,6 +5274,40 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
         const float outer = which ? t.o2 : t.o13;
 #pragma unroll
         for (int j = 0; j < INK_GEMV_ROWS; j++) acc[j] *= outer;
+    } else if (fmt == 2) {
+        // 3-bit: 32 values, 12 bytes, one f16 scale per block.
+        const int nb = cols / 32;
+        const uint8_t *pr[INK_GEMV_ROWS];
+        const uint8_t *sr[INK_GEMV_ROWS];
+#pragma unroll
+        for (int j = 0; j < INK_GEMV_ROWS; j++) {
+            const bool ok = r0 + j < rows;
+            const int r = ok ? r0 + j : 0;
+            pr[j] = p + (size_t)r * (size_t)nb * 12;
+            sr[j] = s + (size_t)r * nb * 2;
+        }
+        for (int b = lane; b < nb; b += 32) {
+            const float *xb = xe + b * 32;
+            float xv[32];
+#pragma unroll
+            for (int v = 0; v < 32; v++) xv[v] = xb[v];
+#pragma unroll
+            for (int j = 0; j < INK_GEMV_ROWS; j++) {
+                if (r0 + j >= rows) break;
+                const uint32_t *q3 = reinterpret_cast<const uint32_t *>(pr[j] + b * 12);
+                const uint32_t a = q3[0], bb = q3[1], c = q3[2];
+                const uint64_t w01 = (uint64_t)a | ((uint64_t)bb << 32);
+                const uint64_t w12 = (uint64_t)bb | ((uint64_t)c << 32);
+                float blk = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 32; k++) {
+                    const int bit = 3 * k, kw = bit >> 5, sh = bit & 31;
+                    const uint64_t v = kw == 0 ? w01 : kw == 1 ? w12 : (uint64_t)c;
+                    blk += ((float)(int)((v >> sh) & 7u) - 4.0f) * xv[k];
+                }
+                acc[j] += __half2float(*reinterpret_cast<const __half *>(sr[j] + b * 2)) * blk;
+            }
+        }
     } else {
         const int nb = cols / 32;
         const uint8_t *pr[INK_GEMV_ROWS];
@@ -5420,8 +5454,9 @@ __global__ void ink_gemm_kernel(int fmt, const WgInkGroup *groups, int which, in
     float outer = fmt == 0 ? (which ? gr.o2 : gr.o13) : 1.0f;
     int blk = fmt == 0 ? 16 : 32;
     int nb = cols / blk;
-    const uint8_t *pr = p + (size_t)r * (fmt == 0 ? cols / 2 : cols);
-    const uint8_t *sr = s + (size_t)r * nb;
+    const size_t prow = fmt == 0 ? (size_t)cols / 2 : fmt == 2 ? (size_t)cols * 3 / 8 : (size_t)cols;
+    const uint8_t *pr = p + (size_t)r * prow;
+    const uint8_t *sr = s + (size_t)r * (fmt == 2 ? nb * 2 : nb);
     for (int t0 = 0; t0 < gr.cnt; t0 += INK_TT) {
         int tn = gr.cnt - t0 < INK_TT ? gr.cnt - t0 : INK_TT;
         const float *xs[INK_TT];
@@ -5443,6 +5478,18 @@ __global__ void ink_gemm_kernel(int fmt, const WgInkGroup *groups, int which, in
                 for (int k = 0; k < 16; k++) {
                     uint32_t word = k < 8 ? q.x : q.y;
                     w[k] = c_ink_fp4[(word >> (4 * (k & 7))) & 15u] * sc;
+                }
+            } else if (fmt == 2) {
+                const uint32_t *q3 = reinterpret_cast<const uint32_t *>(pr + b * 12);
+                const uint32_t qa = q3[0], qb = q3[1], qc = q3[2];
+                const uint64_t w01 = (uint64_t)qa | ((uint64_t)qb << 32);
+                const uint64_t w12 = (uint64_t)qb | ((uint64_t)qc << 32);
+                float sc = __half2float(*reinterpret_cast<const __half *>(sr + b * 2));
+#pragma unroll
+                for (int k = 0; k < 32; k++) {
+                    const int bit = 3 * k, kw = bit >> 5, sh = bit & 31;
+                    const uint64_t v = kw == 0 ? w01 : kw == 1 ? w12 : (uint64_t)qc;
+                    w[k] = ((float)(int)((v >> sh) & 7u) - 4.0f) * sc;
                 }
             } else {
                 const uint4 *q4 = reinterpret_cast<const uint4 *>(pr + b * 32);
@@ -5696,7 +5743,9 @@ int wg_ink_rows_groups(int fmt, const WgInkGroup *groups, int g, int d, int inte
         cudaSuccess)
         return -1;
     int rows13 = 2 * inter;
-    if (g_ink_tc) {
+    // fmt 2 (int3) has no tensor-core path yet: the scalar kernel decodes it.
+    const int tc = g_ink_tc && fmt != 2;
+    if (tc) {
         dim3 t1((rows13 + INK_TC_BM - 1) / INK_TC_BM, g);
         ink_tc_kernel<<<t1, 128, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
     } else {
@@ -5706,7 +5755,7 @@ int wg_ink_rows_groups(int fmt, const WgInkGroup *groups, int g, int d, int inte
     int total = g_ink_total;
     ink_act_rows_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_ink_rgu, d_ink_wts, gc,
                                                                            uc, d_ink_ract);
-    if (g_ink_tc) {
+    if (tc) {
         dim3 t2((d + INK_TC_BM - 1) / INK_TC_BM, g);
         ink_tc_kernel<<<t2, 128, 0, g_stream>>>(fmt, d_ink_groups, 1, d, inter, d_ink_ract, NULL, d_ink_ry);
     } else {

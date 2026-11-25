@@ -561,11 +561,16 @@ pub enum ExpertFmt {
     Nvfp4,
     /// E4M3 values, UE8M0 scale per 32.
     Mxfp8,
+    /// Offset-binary 3-bit codes (`q + 4`, `q` in -4..3), f16 scale per 32.
+    /// Only on tap from a `ink_q3` container: 0.4375 bytes per weight.
+    Int3,
 }
 
 /// One layer's routed experts, read from the checkpoint an expert at a time.
 pub struct Experts {
     fmt: ExpertFmt,
+    /// This layer's index, for the int3 container's slot addressing.
+    layer: usize,
     w13: String,
     w2: String,
     /// NVFP4 outer scales, per expert, for w13 and w2.
@@ -581,7 +586,7 @@ impl Experts {
     fn block(&self) -> usize {
         match self.fmt {
             ExpertFmt::Nvfp4 => 16,
-            ExpertFmt::Mxfp8 => 32,
+            ExpertFmt::Mxfp8 | ExpertFmt::Int3 => 32,
         }
     }
 
@@ -590,13 +595,19 @@ impl Experts {
         let packed = match self.fmt {
             ExpertFmt::Nvfp4 => rows * cols / 2,
             ExpertFmt::Mxfp8 => rows * cols,
+            ExpertFmt::Int3 => rows * cols * 3 / 8,
         };
-        (packed, rows * cols / self.block())
+        let scale = match self.fmt {
+            ExpertFmt::Int3 => rows * (cols / 32) * 2,
+            _ => rows * cols / self.block(),
+        };
+        (packed, scale)
     }
 
     fn spec(&self) -> Experts {
         Experts {
             fmt: self.fmt,
+            layer: self.layer,
             w13: self.w13.clone(),
             w2: self.w2.clone(),
             outer13: Vec::new(),
@@ -885,15 +896,20 @@ impl InkModel {
         let f13 = ck.file(&w13)?;
         let i13 = f13.info(&w13).expect("present").clone();
         let i2 = ck.file(&w2)?.info(&w2).expect("present").clone();
-        let fmt = match i13.dtype {
-            DType::U8 => ExpertFmt::Nvfp4,
-            DType::F8E4M3 => ExpertFmt::Mxfp8,
-            other => return Err(bad(format!("{w13}: expert dtype {other:?} is not NVFP4 or MXFP8"))),
+        let int3 = q3_store().is_some();
+        let fmt = if int3 {
+            ExpertFmt::Int3
+        } else {
+            match i13.dtype {
+                DType::U8 => ExpertFmt::Nvfp4,
+                DType::F8E4M3 => ExpertFmt::Mxfp8,
+                other => return Err(bad(format!("{w13}: expert dtype {other:?} is not NVFP4 or MXFP8"))),
+            }
         };
         let widen = |c: usize| if fmt == ExpertFmt::Nvfp4 { c * 2 } else { c };
-        let (rows13, cols13) = (i13.shape[1], widen(i13.shape[2]));
-        let (rows2, cols2) = (i2.shape[1], widen(i2.shape[2]));
-        if rows13 != 2 * cfg.inter || cols13 != d || rows2 != d || cols2 != cfg.inter || i13.shape[0] != cfg.n_experts {
+        let (rows13, cols13) = if int3 { (2 * cfg.inter, d) } else { (i13.shape[1], widen(i13.shape[2])) };
+        let (rows2, cols2) = if int3 { (d, cfg.inter) } else { (i2.shape[1], widen(i2.shape[2])) };
+        if i13.shape[0] != cfg.n_experts || i2.shape[0] != cfg.n_experts {
             return Err(bad(format!("layer {i}: expert shapes {:?} / {:?} do not match the config", i13.shape, i2.shape)));
         }
         let (outer13, outer2) = if fmt == ExpertFmt::Nvfp4 {
@@ -939,7 +955,7 @@ impl InkModel {
             } else {
                 vec![0.0; cfg.n_experts]
             },
-            experts: Experts { fmt, w13, w2, outer13, outer2, rows13, cols13, rows2, cols2 },
+            experts: Experts { fmt, layer: i, w13, w2, outer13, outer2, rows13, cols13, rows2, cols2 },
             ctrl,
         }
         .check(cfg, h, hd))
@@ -1640,6 +1656,33 @@ fn packed_gemv(fmt: ExpertFmt, packed: &[u8], scales: &[u8], rows: usize, cols: 
                 out[r] = acc * outer;
             }
         }
+        ExpertFmt::Int3 => {
+            let spr = cols / 32;
+            for r in 0..rows {
+                let pr = &packed[r * spr * 12..(r + 1) * spr * 12];
+                let sr = &scales[r * spr * 2..(r + 1) * spr * 2];
+                let mut acc = 0.0f32;
+                for b in 0..spr {
+                    let w = &pr[b * 12..b * 12 + 12];
+                    let word = |i: usize| u32::from_le_bytes([w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]]) as u64;
+                    let (w0, w1, w2) = (word(0), word(1), word(2));
+                    let xs = &x[b * 32..b * 32 + 32];
+                    let mut blk = 0.0f32;
+                    for (i, xv) in xs.iter().enumerate() {
+                        let bit = 3 * i;
+                        let code = match bit / 32 {
+                            0 => (w0 | (w1 << 32)) >> (bit % 32),
+                            1 => (w1 | (w2 << 32)) >> (bit % 32),
+                            _ => w2 >> (bit % 32),
+                        } & 7;
+                        blk += (code as f32 - 4.0) * xv;
+                    }
+                    let s = u16::from_le_bytes([sr[b * 2], sr[b * 2 + 1]]);
+                    acc += crate::math::f16_to_f32(s) * blk;
+                }
+                out[r] = acc * outer;
+            }
+        }
         ExpertFmt::Mxfp8 => {
             let spr = cols / 32;
             for r in 0..rows {
@@ -1661,6 +1704,13 @@ fn packed_gemv(fmt: ExpertFmt, packed: &[u8], scales: &[u8], rows: usize, cols: 
 
 fn read_expert(st: &SafeTensors, ex: &Experts, name: &str, e: usize, rows: usize, cols: usize) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let (pb, sb) = ex.sizes(rows, cols);
+    if let Some(q) = q3_store() {
+        let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+        let b = read_blob(st, ex, e)?;
+        debug_assert_eq!(b.len(), total);
+        let (po, so) = if name == ex.w13 { (0, o_s13) } else { (o_p2, o_s2) };
+        return Ok((b[po..po + pb].to_vec(), b[so..so + sb].to_vec()));
+    }
     let mut packed = vec![0u8; pb];
     let mut scales = vec![0u8; sb];
     st.read_raw_at(name, (e * pb) as u64, &mut packed)?;
@@ -2037,7 +2087,55 @@ fn fmt_index(f: ExpertFmt) -> usize {
     match f {
         ExpertFmt::Nvfp4 => 0,
         ExpertFmt::Mxfp8 => 1,
+        ExpertFmt::Int3 => 2,
     }
+}
+
+/// The int3 expert container: one fixed-size slot per (layer, expert), written
+/// by `ink_q3`. `WEAVER_INK_Q3` names its prefix (`.bin` and `.json`).
+pub struct Q3Store {
+    file: std::fs::File,
+    slot: usize,
+    experts: usize,
+}
+
+fn json_field(text: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{key}\":");
+    let at = text.find(&pat)? + pat.len();
+    text[at..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
+impl Q3Store {
+    fn open(prefix: &str) -> io::Result<Q3Store> {
+        let meta = std::fs::read_to_string(format!("{prefix}.json"))?;
+        let need = |k: &str| {
+            json_field(&meta, k).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("int3 container: no {k}")))
+        };
+        Ok(Q3Store { file: std::fs::File::open(format!("{prefix}.bin"))?, slot: need("slot")?, experts: need("experts")? })
+    }
+
+    fn read_at(&self, layer: usize, e: usize, out: &mut [u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.file.read_exact_at(out, ((layer * self.experts + e) * self.slot) as u64)
+    }
+}
+
+fn q3_store() -> Option<&'static Q3Store> {
+    static S: std::sync::OnceLock<Option<Q3Store>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let p = std::env::var("WEAVER_INK_Q3").ok()?;
+        match Q3Store::open(&p) {
+            Ok(s) => {
+                eprintln!("inkling: int3 experts from {p}.bin");
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("inkling: WEAVER_INK_Q3={p}: {e}");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 impl GpuExperts {
@@ -2045,9 +2143,9 @@ impl GpuExperts {
     /// driver), split by each encoding's share of the expert bytes.
     /// `WEAVER_INK_EXPERT_MIB` sets the budget explicitly.
     fn new(cfg: &InkConfig, layers: &[InkLayer], kv_reserve: usize) -> Option<GpuExperts> {
-        let mut bytes_by = [0usize; 2];
-        let mut slot_by = [0usize; 2];
-        let mut count_by = [0usize; 2];
+        let mut bytes_by = [0usize; 3];
+        let mut slot_by = [0usize; 3];
+        let mut count_by = [0usize; 3];
         for l in layers {
             let k = fmt_index(l.experts.fmt);
             let sz = slot_layout(&l.experts).3;
@@ -2075,7 +2173,7 @@ impl GpuExperts {
             return None;
         }
         let mut pools = Vec::new();
-        for k in 0..2 {
+        for k in 0..3 {
             let mut p = Pool { slot_bytes: slot_by[k], ..Default::default() };
             if slot_by[k] > 0 {
                 let share = (budget as f64 * bytes_by[k] as f64 / total as f64) as usize;
@@ -2212,10 +2310,14 @@ impl GpuExperts {
         let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
         self.staging.clear();
         self.staging.resize(total, 0);
-        st.read_raw_at(&ex.w13, (e * p13) as u64, &mut self.staging[..p13])?;
-        st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut self.staging[o_s13..o_s13 + s13])?;
-        st.read_raw_at(&ex.w2, (e * p2) as u64, &mut self.staging[o_p2..o_p2 + p2])?;
-        st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut self.staging[o_s2..o_s2 + s2])?;
+        if let Some(q) = q3_store() {
+            q.read_at(ex.layer, e, &mut self.staging)?;
+        } else {
+            st.read_raw_at(&ex.w13, (e * p13) as u64, &mut self.staging[..p13])?;
+            st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut self.staging[o_s13..o_s13 + s13])?;
+            st.read_raw_at(&ex.w2, (e * p2) as u64, &mut self.staging[o_p2..o_p2 + p2])?;
+            st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut self.staging[o_s2..o_s2 + s2])?;
+        }
         let addr = pool.slots[slot];
         if !crate::gpu::copy_in(addr, &self.staging) {
             return Ok(None);
@@ -2406,8 +2508,8 @@ mod tests {
         let (d, inter, ne, n, k) = (256usize, 128usize, 3usize, 37usize, 2usize);
         let mut seed = 5u64;
         let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
-        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8] {
-            let ex = Experts { fmt, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8, ExpertFmt::Int3] {
+            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
             let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
             let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
             let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
@@ -2418,18 +2520,30 @@ mod tests {
                     match fmt {
                         ExpertFmt::Nvfp4 => byte(0, 255),
                         ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
+                        ExpertFmt::Int3 => byte(0, 255),
                     }
                 };
                 let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
                     match fmt {
                         ExpertFmt::Nvfp4 => byte(0x28, 0x40),
                         ExpertFmt::Mxfp8 => byte(118, 128),
+                        ExpertFmt::Int3 => byte(0, 1),
                     }
                 };
                 for x in &mut b[..p13] { *x = val(&mut byte); }
                 for x in &mut b[o_s13..o_s13 + s13] { *x = sc(&mut byte); }
                 for x in &mut b[o_p2..o_p2 + p2] { *x = val(&mut byte); }
                 for x in &mut b[o_s2..o_s2 + s2] { *x = sc(&mut byte); }
+                if fmt == ExpertFmt::Int3 {
+                    // f16 scales in 0.02..0.08, the range `ink_q3` produces.
+                    let mut fs = 0x9e37u64 ^ (blobs.len() as u64);
+                    for r in [o_s13..o_s13 + s13, o_s2..o_s2 + s2] {
+                        for ch in b[r].chunks_mut(2) {
+                            let v = 0.05 + 0.03 * rnd(&mut fs);
+                            ch.copy_from_slice(&crate::math::f32_to_f16(v).to_le_bytes());
+                        }
+                    }
+                }
                 blobs.push(b);
             }
             let mut seed2 = 99u64 + fmt_index(fmt) as u64;
@@ -2505,8 +2619,8 @@ mod tests {
         let (d, inter, ne) = (256usize, 128usize, 3usize);
         let mut seed = 17u64;
         let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
-        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8] {
-            let ex = Experts { fmt, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8, ExpertFmt::Int3] {
+            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
             let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
             let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
             let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
@@ -2517,18 +2631,30 @@ mod tests {
                     match fmt {
                         ExpertFmt::Nvfp4 => byte(0, 255),
                         ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
+                        ExpertFmt::Int3 => byte(0, 255),
                     }
                 };
                 let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
                     match fmt {
                         ExpertFmt::Nvfp4 => byte(0x28, 0x40),
                         ExpertFmt::Mxfp8 => byte(118, 128),
+                        ExpertFmt::Int3 => byte(0, 1),
                     }
                 };
                 for x in &mut b[..p13] { *x = val(&mut byte); }
                 for x in &mut b[o_s13..o_s13 + s13] { *x = sc(&mut byte); }
                 for x in &mut b[o_p2..o_p2 + p2] { *x = val(&mut byte); }
                 for x in &mut b[o_s2..o_s2 + s2] { *x = sc(&mut byte); }
+                if fmt == ExpertFmt::Int3 {
+                    // f16 scales in 0.02..0.08, the range `ink_q3` produces.
+                    let mut fs = 0x9e37u64 ^ (blobs.len() as u64);
+                    for r in [o_s13..o_s13 + s13, o_s2..o_s2 + s2] {
+                        for ch in b[r].chunks_mut(2) {
+                            let v = 0.05 + 0.03 * rnd(&mut fs);
+                            ch.copy_from_slice(&crate::math::f32_to_f16(v).to_le_bytes());
+                        }
+                    }
+                }
                 blobs.push(b);
             }
             let mut seed2 = 71u64 + fmt_index(fmt) as u64;
@@ -2631,6 +2757,11 @@ mod tests {
 /// One expert's four tensors, read from the checkpoint into a slot-shaped blob.
 fn read_blob(st: &SafeTensors, ex: &Experts, e: usize) -> io::Result<Vec<u8>> {
     let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+    if let Some(q) = q3_store() {
+        let mut b = vec![0u8; total];
+        q.read_at(ex.layer, e, &mut b)?;
+        return Ok(b);
+    }
     let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
     let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
     let mut b = vec![0u8; total];
