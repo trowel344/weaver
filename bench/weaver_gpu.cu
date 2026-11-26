@@ -5862,8 +5862,9 @@ __global__ void ink_attn_kernel(const float *q, const float *r, const float *sin
     int np = span < ext ? span : ext;
     if (np > INK_PROF) np = INK_PROF;
     for (int dd = lane; dd < np; dd += 32) {
-        float b = 0.0f;
-        for (int k = 0; k < dr; k++) b += rh[k] * table[(size_t)k * ext + dd];
+        const float *tb = table + (size_t)dd * dr;
+        float b = rh[0] * tb[0];
+        for (int k = 1; k < dr; k++) b += rh[k] * tb[k];
         prof[warp][dd] = b;
     }
     __syncwarp();
@@ -5990,8 +5991,9 @@ __global__ void ink_attn_tiled_kernel(const float *q, const float *r, const floa
                 s = dot * scale;
                 int dist = pos - key;
                 if (dist < ext) {
-                    float b = 0.0f;
-                    for (int k = 0; k < dr; k++) b += sR[p][k] * table[(size_t)k * ext + dist];
+                    const float *tb = table + (size_t)dist * dr;
+                    float b = sR[p][0] * tb[0];
+                    for (int k = 1; k < dr; k++) b += sR[p][k] * tb[k];
                     s += b;
                 }
             }
@@ -6036,6 +6038,169 @@ __global__ void ink_attn_tiled_kernel(const float *q, const float *r, const floa
     }
 }
 
+// --- Inkling 2 attention, key-split for decode ---------------------------------
+//
+// At batch 1 the tiled kernel above launches one block per KV head (8 here) and
+// uses three of each block's eight warps, so most of the card idles while the
+// span grows. This splits the visible key range across `ksplit` blocks per KV
+// head, each running the same online softmax over its slice, and merges the
+// partials afterwards. Split 0 owns the sink's logit (a zero-valued term), the
+// others start empty, so the merge is the usual max/renormalise.
+
+#define INK_T_PART 130  // m, l, 128 accumulator values per (pair, split)
+
+__global__ void ink_attn_split_kernel(const float *q, const float *r, const float *sink, const __half *kc,
+                                      const __half *vc, const float *table, int n, int h, int kvh, int dr, int ext,
+                                      int window, int cap, int pos0, int first_kept, int ksplit, float scale,
+                                      float *part) {
+    __shared__ __half sK[INK_T_KT][INK_T_KLD];
+    __shared__ __half sV[INK_T_KT][INK_T_KLD];
+    __shared__ float sQ[INK_T_MAXP][128];
+    __shared__ float sR[INK_T_MAXP][16];
+    const int grp = h / kvh;
+    const int kh = blockIdx.y, sp = blockIdx.z;
+    const int t0 = blockIdx.x * INK_T_QR;
+    const int rows = n - t0 < INK_T_QR ? n - t0 : INK_T_QR;
+    const int np = rows * grp;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const size_t kv = (size_t)kvh * 128;
+    for (int i = tid; i < np * 128; i += blockDim.x) {
+        int p = i >> 7, dd = i & 127;
+        int t = t0 + p / grp, hh = kh * grp + p % grp;
+        sQ[p][dd] = q[((size_t)t * h + hh) * 128 + dd];
+    }
+    for (int i = tid; i < np * dr; i += blockDim.x) {
+        int p = i / dr, k = i % dr;
+        int t = t0 + p / grp, hh = kh * grp + p % grp;
+        sR[p][k] = r[((size_t)t * h + hh) * dr + k];
+    }
+    const int pos_first = pos0 + t0, pos_last = pos0 + t0 + rows - 1;
+    int klo = window > 0 ? pos_first + 1 - window : 0;
+    if (klo < first_kept) klo = first_kept;
+    if (klo < 0) klo = 0;
+    const int len = pos_last >= klo ? pos_last - klo + 1 : 0;
+    const int chunk = (len + ksplit - 1) / ksplit;
+    const int ks = klo + sp * chunk;
+    const int ke_all = klo + (sp + 1) * chunk - 1;
+    const int ke = ke_all < pos_last ? ke_all : pos_last;
+    float m[6], l[6], a[6][4];
+#pragma unroll
+    for (int j = 0; j < 6; j++) {
+        int p = warp + 8 * j;
+        if (sp == 0 && p < np) {
+            m[j] = sink[((size_t)(t0 + p / grp) * h + kh * grp + p % grp)];
+            l[j] = 1.0f;
+        } else {
+            m[j] = -INFINITY;
+            l[j] = 0.0f;
+        }
+        a[j][0] = a[j][1] = a[j][2] = a[j][3] = 0.0f;
+    }
+    __syncthreads();
+    for (int k0 = ks; k0 <= ke; k0 += INK_T_KT) {
+        // `key <= ke` matters: a split ends mid-tile, and without it the
+        // boundary tile's keys past `ke` would be counted by two splits.
+        for (int i = tid; i < INK_T_KT * 64; i += blockDim.x) {
+            int kk = i >> 6, c2 = i & 63;
+            int p = k0 + kk;
+            __half2 kz = __float2half2_rn(0.0f), vz = kz;
+            if (p <= ke) {
+                size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + 2 * c2;
+                kz = *reinterpret_cast<const __half2 *>(kc + row);
+                vz = *reinterpret_cast<const __half2 *>(vc + row);
+            }
+            *reinterpret_cast<__half2 *>(&sK[kk][2 * c2]) = kz;
+            *reinterpret_cast<__half2 *>(&sV[kk][2 * c2]) = vz;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 6; j++) {
+            int p = warp + 8 * j;
+            if (p >= np) break;
+            int pos = pos0 + t0 + p / grp;
+            int lo = window > 0 ? pos + 1 - window : 0;
+            if (lo < first_kept) lo = first_kept;
+            int key = k0 + lane;
+            float s = -INFINITY;
+            if (key >= lo && key <= pos && key <= ke) {
+                float dot = 0.0f;
+#pragma unroll 8
+                for (int c2 = 0; c2 < 64; c2++) {
+                    float2 kf = __half22float2(*reinterpret_cast<const __half2 *>(&sK[lane][2 * c2]));
+                    dot += sQ[p][2 * c2] * kf.x + sQ[p][2 * c2 + 1] * kf.y;
+                }
+                s = dot * scale;
+                int dist = pos - key;
+                if (dist < ext) {
+                    const float *tb = table + (size_t)dist * dr;
+                    float b = sR[p][0] * tb[0];
+                    for (int k = 1; k < dr; k++) b += sR[p][k] * tb[k];
+                    s += b;
+                }
+            }
+            float tmax = s;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+            if (tmax == -INFINITY) continue;
+            float mn = fmaxf(m[j], tmax);
+            float c = __expf(m[j] - mn);
+            float w = s == -INFINITY ? 0.0f : __expf(s - mn);
+            float wsum = w;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+            l[j] = l[j] * c + wsum;
+            float a0 = a[j][0] * c, a1 = a[j][1] * c, a2 = a[j][2] * c, a3 = a[j][3] * c;
+            for (int kk = 0; kk < INK_T_KT; kk++) {
+                float wk = __shfl_sync(0xffffffffu, w, kk);
+                if (wk == 0.0f) continue;
+                float2 va = __half22float2(*reinterpret_cast<const __half2 *>(&sV[kk][lane * 4]));
+                float2 vb = __half22float2(*reinterpret_cast<const __half2 *>(&sV[kk][lane * 4 + 2]));
+                a0 += wk * va.x;
+                a1 += wk * va.y;
+                a2 += wk * vb.x;
+                a3 += wk * vb.y;
+            }
+            a[j][0] = a0; a[j][1] = a1; a[j][2] = a2; a[j][3] = a3;
+            m[j] = mn;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 6; j++) {
+        int p = warp + 8 * j;
+        if (p >= np) break;
+        size_t pair = (size_t)(t0 + p / grp) * h + (kh * grp + p % grp);
+        float *o = part + (pair * ksplit + sp) * INK_T_PART;
+        if (lane == 0) {
+            o[0] = m[j];
+            o[1] = l[j];
+        }
+        o[2 + lane * 4] = a[j][0];
+        o[3 + lane * 4] = a[j][1];
+        o[4 + lane * 4] = a[j][2];
+        o[5 + lane * 4] = a[j][3];
+    }
+}
+
+// Merge the per-split online softmax states and write the head's rows.
+__global__ void ink_attn_combine_kernel(const float *part, int n, int h, int kvh, int ksplit, float *ctx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * h * 128) return;
+    int p = i >> 7, d = i & 127;
+    const float *g = part + ((size_t)p * ksplit) * INK_T_PART;
+    float m = -INFINITY;
+    for (int s = 0; s < ksplit; s++) m = fmaxf(m, g[s * INK_T_PART]);
+    float l = 0.0f, acc = 0.0f;
+    for (int s = 0; s < ksplit; s++) {
+        const float *o = g + (size_t)s * INK_T_PART;
+        if (o[0] == -INFINITY) continue;
+        float w = __expf(o[0] - m);
+        l += o[1] * w;
+        acc += o[2 + d] * w;
+    }
+    ctx[(size_t)p * 128 + d] = l > 0.0f ? acc / l : 0.0f;
+}
+
 static int g_ink_attn_tiled = 2;
 
 extern "C" {
@@ -6043,8 +6208,8 @@ extern "C" {
 void wg_ink_set_attn_tiled(int on) { g_ink_attn_tiled = on; }
 }
 
-static float *d_ink_q = NULL, *d_ink_r = NULL, *d_ink_s = NULL, *d_ink_ctx = NULL;
-static size_t c_ink_q = 0, c_ink_r = 0, c_ink_s = 0, c_ink_ctx = 0;
+static float *d_ink_q = NULL, *d_ink_r = NULL, *d_ink_s = NULL, *d_ink_ctx = NULL, *d_ink_part = NULL;
+static size_t c_ink_q = 0, c_ink_r = 0, c_ink_s = 0, c_ink_ctx = 0, c_ink_part = 0;
 
 extern "C" {
 
@@ -6073,10 +6238,32 @@ int wg_ink_attn(const float *q, const float *r, const float *sink, const void *k
     // measured 2026-11-25), so the choice follows `n`.
     // 1: everywhere; 0: never.
     if (g_ink_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_ink_attn_tiled == 1 || window > 0 || n <= 8)) {
-        dim3 grid((n + INK_T_QR - 1) / INK_T_QR, kvh);
-        ink_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(d_ink_q, d_ink_r, d_ink_s, (const __half *)kc,
-                                                         (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
-                                                         pos0, first_kept, scale, d_ink_ctx);
+        // Decode on a full layer: split the visible span across blocks so the
+        // card is not limited to one block per KV head (see the split kernel).
+        int klo = window > 0 ? pos0 + 1 - window : 0;
+        if (klo < first_kept) klo = first_kept;
+        if (klo < 0) klo = 0;
+        int span = pos0 + n - klo;
+        int ksplit = (window > 0 || n > 8) ? 1 : (span + 2047) / 2048;
+        if (ksplit > 16) ksplit = 16;
+        // `WEAVER_INK_ATTN_KSPLIT` pins the split count (1 disables it); it exists
+        // so the split path can be A/B'd and compared with the tiled one.
+        if (const char *ks = getenv("WEAVER_INK_ATTN_KSPLIT")) ksplit = atoi(ks);
+        if (ksplit < 1) ksplit = 1;
+        if (ksplit > 16) ksplit = 16;
+        if (ksplit > 1 && ink_grow((void **)&d_ink_part, &c_ink_part, (size_t)n * h * ksplit * INK_T_PART * 4) == 0) {
+            dim3 gs((n + INK_T_QR - 1) / INK_T_QR, kvh, ksplit);
+            ink_attn_split_kernel<<<gs, 256, 0, g_stream>>>(d_ink_q, d_ink_r, d_ink_s, (const __half *)kc,
+                                                            (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
+                                                            pos0, first_kept, ksplit, scale, d_ink_part);
+            int pairs = n * h * 128;
+            ink_attn_combine_kernel<<<(pairs + 255) / 256, 256, 0, g_stream>>>(d_ink_part, n, h, kvh, ksplit, d_ink_ctx);
+        } else {
+            dim3 grid((n + INK_T_QR - 1) / INK_T_QR, kvh);
+            ink_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(d_ink_q, d_ink_r, d_ink_s, (const __half *)kc,
+                                                             (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
+                                                             pos0, first_kept, scale, d_ink_ctx);
+        }
     } else {
         int jobs = n * h;
         ink_attn_kernel<<<(jobs + INK_AW - 1) / INK_AW, INK_AW * 32, 0, g_stream>>>(

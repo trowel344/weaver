@@ -167,6 +167,7 @@ fn main() {
     if gen > 0 {
         inkling::prof_reset();
         inkling::prof_load_reset();
+        let cache0 = m.expert_cache_stats();
         let mut out = Vec::new();
         let td = Instant::now();
         let mut next = argmax(&last[..u]) as u32;
@@ -182,10 +183,11 @@ fn main() {
         let (da, dm, dl) = inkling::prof();
         let (ld, rd, cp) = inkling::prof_load();
         let (gv, gn) = inkling::prof_gemv();
+        let (kvp, kat) = inkling::prof_attn_dev();
         let k = out.len().max(1) as f64 * 1e-3;
         println!(
-            "decode per token (ms): total {:.1}; attention {:.1}; moe {:.1} (loading {:.1}: reading {:.1}, copying {:.1}); dense GEMVs {:.1} over {} calls; layer other {:.1}; outside layers {:.1}",
-            dt / k, da / k, dm / k, ld / k, rd / k, cp / k, gv / k, gn / out.len().max(1) as u64, (dl - da - dm) / k, (dt - dl) / k
+            "decode per token (ms): total {:.1}; attention {:.1} (device call {:.1}, of which KV upload {:.1}); moe {:.1} (loading {:.1}: reading {:.1}, copying {:.1}); dense GEMVs {:.1} over {} calls; layer other {:.1}; outside layers {:.1}",
+            dt / k, da / k, kat / k, kvp / k, dm / k, ld / k, rd / k, cp / k, gv / k, gn / out.len().max(1) as u64, (dl - da - dm) / k, (dt - dl) / k
         );
         println!(
             "decode {} tokens in {dt:.2}s ({:.2} tok/s) at ctx {}: attention {da:.1}s, moe {dm:.1}s, rest {:.1}s",
@@ -194,6 +196,16 @@ fn main() {
             ids.len(),
             dl - da - dm
         );
+        if let (Some((_, h0, m0, b0)), Some((_, h1, m1, b1))) = (cache0, m.expert_cache_stats()) {
+            let n = out.len().max(1) as f64;
+            let req = (h1 - h0 + m1 - m0).max(1) as f64;
+            println!(
+                "decode cache: {:.1} misses/token (hit {:.3}), {:.1} MB/token uploaded",
+                (m1 - m0) as f64 / n,
+                (h1 - h0) as f64 / req,
+                (b1 - b0) as f64 / n / 1e6
+            );
+        }
         if let Some(tk) = &tk {
             let text = tk.decode(&out);
             println!("gen text {:?}", if text.len() > 400 { &text[..text.char_indices().nth(400).map_or(text.len(), |c| c.0)] } else { &text });

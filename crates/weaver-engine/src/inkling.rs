@@ -45,8 +45,13 @@ use weaver_model::safetensors::{DType, SafeTensors};
 use crate::math::{bf16_to_f32, dot, threads};
 
 /// Wall time per stage, nanoseconds: attention, routed MoE, everything else
-/// in a layer. Read with [`prof`]; reset with [`prof_reset`].
-static PROF: [std::sync::atomic::AtomicU64; 8] = [
+/// in a layer, then the details of loading (3-5), dense GEMVs (6, calls in 7)
+/// and of attention (8: KV upload, 9: the device call). Read with [`prof`],
+/// [`prof_load`], [`prof_gemv`] and [`prof_attn_dev`]; reset with
+/// [`prof_reset`].
+static PROF: [std::sync::atomic::AtomicU64; 10] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -66,6 +71,14 @@ pub fn prof_gemv() -> (f64, u64) {
 pub fn prof_load() -> (f64, f64, f64) {
     let g = |i: usize| PROF[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
     (g(3), g(4), g(5))
+}
+
+/// `(KV upload, device attention call)` seconds inside the attention stage:
+/// the f16 ring write and everything `ink_attn` costs (staging, copies,
+/// kernel, sync).
+pub fn prof_attn_dev() -> (f64, f64) {
+    let g = |i: usize| PROF[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+    (g(8), g(9))
 }
 
 /// `(attention, moe, layer total)` seconds since the last reset.
@@ -975,8 +988,18 @@ impl InkModel {
             }
         }
         if ok {
+            // The card reads the relative table distance-major (`[extent][d_rel]`)
+            // so one key's 16 logits are one 64-byte load instead of 16 strided
+            // ones; the host keeps the checkpoint's `[d_rel][extent]`.
+            let dr = self.cfg.d_rel;
             for l in &mut self.layers {
-                let bytes: Vec<u8> = l.table.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let ext = l.rel_extent;
+                let mut bytes = Vec::with_capacity(l.table.len() * 4);
+                for d in 0..ext {
+                    for k in 0..dr {
+                        bytes.extend_from_slice(&l.table[k * ext + d].to_le_bytes());
+                    }
+                }
                 if let Some(a) = crate::gpu::alloc(bytes.len()) {
                     if crate::gpu::copy_in(a, &bytes) {
                         l.table_dev = a;
@@ -1353,16 +1376,20 @@ impl InkModel {
             let (qs, rs, ss) = (&q[t0 * h * hd..(t0 + m) * h * hd], &r[t0 * h * dr..(t0 + m) * h * dr], &sink[t0 * h..(t0 + m) * h]);
             let out = &mut ctx[t0 * h * hd..(t0 + m) * h * hd];
             if on_dev {
+                let tp = std::time::Instant::now();
                 if !app.push_device(&k[t0 * kv..(t0 + m) * kv], &v[t0 * kv..(t0 + m) * kv], kv, m) {
                     return Err(bad("device KV write failed"));
                 }
+                prof_add(8, tp);
                 let held = app.pushed.min(app.cap);
                 let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.pushed - held];
+                let tk = std::time::Instant::now();
                 let mut done = crate::gpu::ink_attn(qs, rs, ss, app.dev_k, app.dev_v, l.table_dev, m, geom, (hd as f32).powf(-0.5), out);
                 if !done && self.release_experts(512 << 20) {
                     // The card was full: experts give way to the attention scratch.
                     done = crate::gpu::ink_attn(qs, rs, ss, app.dev_k, app.dev_v, l.table_dev, m, geom, (hd as f32).powf(-0.5), out);
                 }
+                prof_add(9, tk);
                 if !done {
                     return Err(bad(format!("device attention failed (rc {}): {}", crate::gpu::ink_attn_rc(), crate::gpu::last_error())));
                 }
@@ -2736,6 +2763,69 @@ mod tests {
         }
     }
 
+    /// The key-split decode path against the host, at a span long enough to
+    /// split (5000 keys = 3 blocks per KV head).
+    #[test]
+    fn device_attention_split_matches_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_attention_split_matches_host: no GPU");
+            return;
+        }
+        let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 1024usize);
+        let kv = kvh * hd;
+        let mut seed = 11u64;
+        let total = 5000usize;
+        for &window in &[None, Some(1024usize)] {
+            let cap = total;
+            let mut app = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            let mut dev = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            assert!(dev.device(kv));
+            let k: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed) * 3.0).collect();
+            let v: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed)).collect();
+            for t in 0..total {
+                app.push(&k[t * kv..(t + 1) * kv], &v[t * kv..(t + 1) * kv], kv);
+            }
+            assert!(dev.push_device(&k, &v, kv, total));
+            let q: Vec<f32> = (0..h * hd).map(|_| rnd(&mut seed)).collect();
+            let r: Vec<f32> = (0..h * dr).map(|_| rnd(&mut seed)).collect();
+            let sink: Vec<f32> = (0..h).map(|_| rnd(&mut seed) * 4.0).collect();
+            let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
+            let mut dev_table = Vec::with_capacity(dr * ext);
+            for d in 0..ext {
+                for kk in 0..dr {
+                    dev_table.push(table[kk * ext + d]);
+                }
+            }
+            let tdev = crate::gpu::alloc(table.len() * 4).unwrap();
+            assert!(crate::gpu::copy_in(tdev, &dev_table.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()));
+            let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, total - 1, 1, (h, kvh, hd));
+            let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, total - 1, 0];
+            let mut got = vec![0.0f32; h * hd];
+            // Both the unsplit kernel and the split one, against the host and
+            // against each other: a split bug moves the second number.
+            std::env::set_var("WEAVER_INK_ATTN_KSPLIT", "1");
+            let mut one = vec![0.0f32; h * hd];
+            assert!(crate::gpu::ink_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, 1, geom, (hd as f32).powf(-0.5), &mut one));
+            std::env::remove_var("WEAVER_INK_ATTN_KSPLIT");
+            assert!(crate::gpu::ink_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, 1, geom, (hd as f32).powf(-0.5), &mut got));
+            let worst = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let (wh, wu) = (worst(&got, &want), worst(&one, &want));
+            eprintln!(
+                "split attention window={window:?} span {total}: split vs host {wh:.3e}, unsplit vs host {wu:.3e}, split vs unsplit {:.3e}",
+                worst(&got, &one)
+            );
+            assert!(worst(&got, &one) < 1e-5, "key-split attention ({window:?}) differs from the unsplit kernel by {}", worst(&got, &one));
+            assert!(wh < 1e-3, "key-split attention ({window:?}) differs from host by {wh}");
+            crate::gpu::free_ptr(tdev);
+        }
+    }
+
     /// The card's attention against the host's on identical f16-exact K/V:
     /// windowed and full, with the ring wrapped. Needs a GPU (under the lock).
     #[test]
@@ -2760,8 +2850,14 @@ mod tests {
             };
             assert!(dev.device(kv));
             let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
+            let mut dev_table = Vec::with_capacity(dr * ext);
+            for d in 0..ext {
+                for k in 0..dr {
+                    dev_table.push(table[k * ext + d]);
+                }
+            }
             let tdev = crate::gpu::alloc(table.len() * 4).unwrap();
-            assert!(crate::gpu::copy_in(tdev, &table.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+            assert!(crate::gpu::copy_in(tdev, &dev_table.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
             let mut worst = 0.0f32;
             let mut p0 = 0;
             while p0 < total {

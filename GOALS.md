@@ -818,6 +818,39 @@ Opt-in only (`WEAVER_INK_RAM_TIER_MIB=N|auto`). Decode per token on a quiet card
 ~190 ms, of which reading misses from the checkpoint ~70-100 ms, copies ~14 ms,
 attention ~15-23 ms, 782 small dense GPU calls ~21 ms, per-layer host work ~27 ms.
 
+**Long context (measured 2026-11-25).** Two changes, both in the attention path and
+both llama.cpp's flash-attention ideas carried into `wg_ink_attn`:
+
+- **The relative table is distance-major on the card** (`[extent][d_rel]`, transposed at
+  upload; the host keeps the checkpoint's `[d_rel][extent]`). One key's bias was 16
+  loads 4 KB apart, so 16 cache lines per key per query head; it is one 64-byte read
+  now. At 96 tokens of context the device call fell from ~11 ms to **2.2 ms a token**
+  with nothing else changed.
+- **Decode splits the visible span across blocks.** One block per KV head was 8 blocks
+  on 24 SMs with three warps busy. Each split writes its online-softmax state (`m`, `l`,
+  128 accumulators) and a combine kernel merges them; split 0 owns the sink's logit so
+  it is counted once. `WEAVER_INK_ATTN_KSPLIT` pins the count, 1 disables the path.
+  `ink_attn_bench` (synthetic KV) shows the kernel going **1.19 -> 0.35 ms** a layer at
+  8k and **5.50 -> 1.18 ms** at 32k.
+
+64 decode tokens, one session, `--file /tmp/p{96,1k,4k,8k}.txt`:
+
+| context | decode tok/s | attention | device call | misses/token | loading |
+|---|---|---|---|---|---|
+| 96 | 10.18 | 15.8 ms | **2.2** | 29.6 | 35.5 ms |
+| 1k | 10.13 | 24.3 | 10.5 | 20.7 | 26.6 |
+| 4k | 9.96 | 25.7 | 11.8 | 18.5 | 27.2 |
+| 8k | 7.44 | 26.3 | 12.0 | 46.2 | 58.5 |
+| 16k | 5.03 | 55.1 | **12.3** | 58.2 | 89.7 |
+
+The device call used to grow ~1.3 ms per 1k of context (19.5 ms at 8k) and is flat from
+4k out, so **96 -> 4k is speed-neutral (10.2 -> 10.0 tok/s)**. What grows at 8k+ is the
+pager, not attention: misses/token rise 20 -> 58 as routing spreads over a long context,
+and 2.2 MB a miss is the wall P2-3 was killed on. Prefill is unchanged by either change:
+8k 122 s, 16k 442 s. Parity: `device_attention_matches_host` 5e-7,
+`device_attention_split_matches_host` (5000-key span, split vs unsplit) 1.2e-7, 5/5
+inkling tests green serially.
+
 ---
 
 ## v3 — 20 tok/s decode at 100k in agent mode (opened 2026-11-24)
