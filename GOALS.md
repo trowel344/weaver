@@ -989,3 +989,36 @@ cold tier) or more drive (faster random reads / more VRAM for slots).
 Instruments kept in-tree: `WEAVER_A2_TRACE` demand trace, `WEAVER_ROUTE_TRACE`
 router weights, `A2IO` read/copy-ms split, reader pread/copy atomics
 (`reader_io_ns`), `read_lat` pager probe.
+
+### 2026-11-28: the host-RAM tier is worth +18%; the lookahead prefetcher is not
+
+Decode was re-diagnosed as **per-layer read latency**, not drive bandwidth: `begin_layer`
+already fires a whole layer's misses together, so ~1.8 misses cost one round trip, but
+there are 40 such round trips per token. `WEAVER_RAM_GIB` (built, wired in serve, left
+off by default) turns a VRAM miss into a ~0.13 ms PCIe promote instead of a ~2 ms read.
+All rows: 35B, real 99,594-token prompt, 133 decode tokens, 2,596 VRAM slots, 8 readers.
+
+| config | decode | hit | disk/token | wait ms/token |
+|---|---|---|---|---|
+| tree default (no tier) | **10.0** | 77.3% | 74 | 81 |
+| `WEAVER_RAM_GIB=6` (3,853 slots) | **11.8** | 85.6% | 45.6 | 64 |
+| + `WEAVER_PREFETCH=router` (16 slots) | **12.2** | 89.7% | 32.8 | 50 |
+| + `WEAVER_HINT_AHEAD=2` | 11.3 | 88.4% | 36.7 | 54 |
+| + `WEAVER_READERS=16` | 11.5 | 88.3% | 37.2 | 57 |
+| `WEAVER_EXPERT_BATCH=1` (on the 6 GiB tier) | 11.8 | 85.5% | 46.1 | 65 |
+
+**The RAM tier is the whole gain (+18%).** Prefetch adds +3%, inside run-to-run noise,
+because the hint costs one extra device sync per layer (~12 ms/token) and buys back only
+~14 ms of wait. Two layers of lead hurts: the extra speculative reads queue ahead of the
+same layer's demand misses in an 8-thread pool. 16 readers hurt for the same reason.
+
+Ceiling confirmed: non-wait is ~20 ms/token, so the entire remaining gap is exposed
+latency, and hiding it needs a miss to overlap the *next* layer's compute. `WEAVER_DEFER`
+is the only mechanism that does, and it pays +4.5% perplexity for it — opt-in only, so it
+cannot be the answer. **12.2 tok/s is the quality-neutral ceiling on this box**, against
+the ~12-14 predicted above. 20 needs the working set to fit (24 GiB VRAM) or fewer bytes
+per miss (a low-bit cold tier), not another paging knob.
+
+Fixed while testing: `stage_ids` now promotes from the RAM tier (`Job::Promote`) instead
+of always issuing a disk read, so a prefetch no longer re-reads from the SSD a blob the
+RAM tier is holding.

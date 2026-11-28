@@ -629,12 +629,30 @@ impl Session {
                     }
                     _ => 0,
                 };
-                let paged = Q4Paged::new(cont, layout, c.n_experts, slots, use_gpu).with_ram(ram_slots);
+                let mut paged =
+                    Q4Paged::new(cont, layout, c.n_experts, slots, use_gpu).with_ram(ram_slots);
                 if ram_slots > 0 {
                     note!(
                         "  experts: + {ram_slots} ram slots ({:.1} GiB)",
                         (ram_slots * layout.blob_bytes()) as f64 / (1u64 << 30) as f64
                     );
+                }
+                // `WEAVER_PREFETCH=router[:m]`: decode asks the pager to read
+                // layer L+1's predicted misses while layer L is still computing.
+                // The prediction is layer L+1's own router on the residual after
+                // L's attention, so it costs one extra 256-wide GEMV per layer and
+                // the window comes out of the VRAM cache.
+                let pf = std::env::var("WEAVER_PREFETCH").unwrap_or_default();
+                if let Some(rest) = pf.strip_prefix("router") {
+                    let m = rest
+                        .strip_prefix(':')
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(2 * c.top_k);
+                    paged = paged.with_router_prefetch(m);
+                    let staged = paged.prefetch_slots();
+                    if staged > 0 {
+                        note!("  experts: + {staged} prefetch slots (router lookahead)");
+                    }
                 }
                 let name = dense
                     .parent()

@@ -1183,19 +1183,43 @@ impl Q4Paged {
             let dst = self.dev_base(slot);
             match &mut self.tier {
                 Tier::Device { pool, .. } => {
-                    self.stats.bytes_read += blob;
-                    self.pending.insert(
-                        idx,
-                        Pending {
-                            slot,
-                            ready: false,
-                            ram: None,
-                        },
-                    );
-                    // `ram: 0` on purpose: a guess must not evict a resident of
-                    // the RAM tier either, and a promotion it does not need is a
-                    // second copy of the blob to pay for.
-                    pool.submit(Job::Disk { idx, ram: 0, dst });
+                    // The RAM tier already holds it: a device copy lands the
+                    // guess for a fraction of a drive read. Reading from disk
+                    // here instead would re-read exactly the blobs the RAM tier
+                    // is keeping, and cost more than the demand miss it hides.
+                    let promote = match self.ram.as_mut() {
+                        Some(r) => r.find(next, e).map(|rs| {
+                            r.touch(rs, tick);
+                            r.busy[rs] = true;
+                            (rs, r.addr(rs))
+                        }),
+                        None => None,
+                    };
+                    if let Some((rs, src)) = promote {
+                        self.pending.insert(
+                            idx,
+                            Pending {
+                                slot,
+                                ready: false,
+                                ram: Some(rs),
+                            },
+                        );
+                        pool.submit(Job::Promote { idx, src, dst });
+                    } else {
+                        self.stats.bytes_read += blob;
+                        self.pending.insert(
+                            idx,
+                            Pending {
+                                slot,
+                                ready: false,
+                                ram: None,
+                            },
+                        );
+                        // `ram: 0` on purpose: a guess must not evict a resident
+                        // of the RAM tier, and a promotion it does not need is a
+                        // second copy of the blob to pay for.
+                        pool.submit(Job::Disk { idx, ram: 0, dst });
+                    }
                 }
                 Tier::Host => {
                     // The host tier is the correctness path and has no reader
