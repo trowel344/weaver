@@ -966,7 +966,18 @@ pub fn moe_block(
         .collect();
     crate::pftrace::add(13, tb);
     let tpg = std::time::Instant::now();
-    experts.begin_layer(layer, &wanted);
+    // A prefill chunk can route to more distinct experts than a small expert
+    // cache has slots (a 96-row chunk touches nearly every expert of a layer).
+    // Announcing all of them asks for slots the pager does not have: the
+    // surplus experts are never handed out and the layer silently loses their
+    // contribution. Chunk by the slots the source can hold, announcing and
+    // running each chunk before the next one. One-row decode is unchanged.
+    let room = experts.layer_capacity().unwrap_or(usize::MAX).max(1);
+    let grouped = n >= crate::gpu::prefill_min_rows();
+    let chunked = grouped && wanted.len() > room;
+    if !chunked {
+        experts.begin_layer(layer, &wanted);
+    }
     // The tail of a prefill chunk: what its last rows chose is what decode, which
     // continues from them, is most likely to choose next.
     if n >= crate::gpu::prefill_min_rows() {
@@ -1029,27 +1040,44 @@ pub fn moe_block(
     // request order (`WEAVER_DETERMINISTIC=1`) the order, and the bits, are
     // fixed. Grouping does not matter either way: each token's experts are
     // added one at a time in hand-out order however the groups fall.
-    let mut remaining = wanted.clone();
     // A prefill-sized batch: everything that has landed goes to the card as one
     // grouped launch, then whatever landed meanwhile, until the layer is done.
-    let grouped = n >= crate::gpu::prefill_min_rows();
     // The layer's rows go to the card once; groups gather from them there.
     let tst = std::time::Instant::now();
     let staged = grouped && !batched && crate::gpu::moe_begin(&x[..n * hidden], n, hidden);
     crate::pftrace::add(15, tst);
-    while !batched && grouped {
-        let tw = std::time::Instant::now();
-        let Some(first) = experts.next_ready(layer, &mut remaining) else {
-            break;
-        };
-        let mut group = vec![first];
-        group.extend(experts.ready_now(layer, &mut remaining));
-        crate::pftrace::add(7, tw);
-        let te = std::time::Instant::now();
-        // With host rows a refused launch falls back inside, so this is always true.
-        let ran = run_group(&group, layer, x, &buckets, hidden, p.inter, experts, &mut out, staged);
-        debug_assert!(ran);
-        crate::pftrace::add(8, te);
+    let mut remaining = wanted.clone();
+    if chunked {
+        for chunk in wanted.chunks(room) {
+            experts.begin_layer(layer, chunk);
+            let mut rem = chunk.to_vec();
+            while let Some(first) = experts.next_ready(layer, &mut rem) {
+                let tw = std::time::Instant::now();
+                let mut group = vec![first];
+                group.extend(experts.ready_now(layer, &mut rem));
+                crate::pftrace::add(7, tw);
+                let te = std::time::Instant::now();
+                // With host rows a refused launch falls back inside, so this is always true.
+                let ran = run_group(&group, layer, x, &buckets, hidden, p.inter, experts, &mut out, staged);
+                debug_assert!(ran);
+                crate::pftrace::add(8, te);
+            }
+        }
+    } else {
+        while !batched && grouped {
+            let tw = std::time::Instant::now();
+            let Some(first) = experts.next_ready(layer, &mut remaining) else {
+                break;
+            };
+            let mut group = vec![first];
+            group.extend(experts.ready_now(layer, &mut remaining));
+            crate::pftrace::add(7, tw);
+            let te = std::time::Instant::now();
+            // With host rows a refused launch falls back inside, so this is always true.
+            let ran = run_group(&group, layer, x, &buckets, hidden, p.inter, experts, &mut out, staged);
+            debug_assert!(ran);
+            crate::pftrace::add(8, te);
+        }
     }
     // The shared expert over the same staged rows: one more "expert" whose
     // rows are every token and whose weight is the shared gate, added into the

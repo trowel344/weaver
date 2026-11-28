@@ -25,6 +25,13 @@ use weaver_pager::q4::Layout;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn gpu() -> bool {
+    // These are parity tests: the device must give the host path's logits. The
+    // pager's default hand-out is arrival-ordered, so a paged expert sum can
+    // differ from the host's router order in the last bits and diverge a few
+    // tokens later. Pin request order before any pager exists; the shipped
+    // default schedule is covered by `paged_gpu_runs_are_bit_reproducible` and
+    // the paged benchmarks, not by these comparisons.
+    std::env::set_var("WEAVER_DETERMINISTIC", "1");
     if !weaver_engine::gpu::init() {
         eprintln!("SKIP devdec: no GPU");
         return false;
