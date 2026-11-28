@@ -27,6 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use weaver_model::json::Json;
 
 use super::Session;
+use crate::attn::KvWidth;
+use crate::budget::KvGeometry;
+use crate::expert::PagingStats;
 use crate::gen::{resume_prefix, sample, GenConfig, Rng};
 
 /// Both limits exist so a harness cannot wedge the server: an idle connection
@@ -512,6 +515,42 @@ fn slot_dir<'a>(
     dense.as_deref().or(model.as_deref())
 }
 
+/// The context a packed checkpoint plans for when its own limit can reach it.
+///
+/// This is the v3 agent target. It is a *target*, not a universal default: a
+/// packed checkpoint whose own limit is below it keeps the expert-cache-
+/// favouring cap in [`PACKED_KV_BUDGET`].
+const LONG_CTX_TARGET: usize = 100_000;
+
+/// The most KV the server will reserve for a long-context packed model.
+///
+/// 100k on the 35B costs ~1.08 GiB at the 8-bit width; a model whose 100k
+/// cache would need more than this keeps [`PACKED_KV_BUDGET`] instead of
+/// starving the expert pager for a context it cannot hold anyway.
+const LONG_KV_BUDGET_MAX: u64 = 1280 << 20;
+
+/// The old cap: the KV budget a packed checkpoint gets when it cannot reach
+/// [`LONG_CTX_TARGET`].
+///
+/// A packed checkpoint loads with an 8-bit KV cache (one byte plus a bf16 scale
+/// per 32 elements), and its VRAM mirror is reserved before the expert cache is
+/// sized, so this is really "how much expert cache to give up for context".
+/// 768 MiB is ~15k tokens on the 30B (48 attention layers) and ~68k on the
+/// 35B (10), which is why a harness configured for 100k used to fail before its
+/// first request. It was 1.5 GiB sized for f32, which capped the 35B at 37,713.
+const PACKED_KV_BUDGET: u64 = 768 << 20;
+
+/// Bytes to reserve for a packed checkpoint's KV, capped by what the box has
+/// free right now.
+fn packed_kv_budget(geo: &KvGeometry, near_max: usize, width: KvWidth, free: u64) -> u64 {
+    let want = if near_max >= LONG_CTX_TARGET {
+        geo.total_bytes(LONG_CTX_TARGET, width).min(LONG_KV_BUDGET_MAX)
+    } else {
+        PACKED_KV_BUDGET
+    };
+    free.min(want)
+}
+
 /// The context to ask for: the checkpoint's own limit, reduced to what the box
 /// can hold.
 ///
@@ -520,32 +559,21 @@ fn slot_dir<'a>(
 /// picks the widest cache width the remainder allows. This only has to keep the
 /// request from being hopeless, and [`suggested_ctx`] catches the rest.
 fn planned_ctx(dir: Option<&std::path::Path>, near_max: usize, packed: bool) -> usize {
-    // A packed checkpoint loads with an 8-bit KV cache (see Session::load), and
-    // its VRAM mirror is reserved before the expert cache is sized, so the
-    // budget here is really "how much expert cache to give up for context":
-    // 768 MiB is ~75k tokens on the 35B (10 attention layers) and ~16k on the
-    // 30B (48). It was 1.5 GiB sized for f32, which capped the 35B at 37,713.
-    const PACKED_KV_BUDGET: u64 = 768 << 20;
-
     let Some(dir) = dir else {
         return near_max;
     };
     let Ok(cfg) = crate::cfg::ArchConfig::from_dir(dir) else {
         return near_max;
     };
-    let geo = crate::budget::KvGeometry::of(&cfg);
+    let geo = KvGeometry::of(&cfg);
     let Some(mem) = crate::budget::Memory::from_host() else {
         return near_max;
     };
+    let width = if packed { KvWidth::I8 } else { KvWidth::BF16 };
     let budget = if packed {
-        mem.free_for_kv().min(PACKED_KV_BUDGET)
+        packed_kv_budget(&geo, near_max, width, mem.free_for_kv())
     } else {
         mem.free_for_kv()
-    };
-    let width = if packed {
-        crate::attn::KvWidth::I8
-    } else {
-        crate::attn::KvWidth::BF16
     };
     let cap = geo.max_ctx(budget, width);
     near_max.min(cap).max(512)
@@ -908,13 +936,20 @@ fn render_xml(req: &ChatRequest, thinking: bool) -> String {
         .iter()
         .filter(|m| m.role != "system" && m.role != "developer")
         .collect();
-    let last_query = msgs.iter().rposition(|m| m.role == "user");
     for (i, m) in msgs.iter().enumerate() {
         let content = m.content.trim();
         match m.role.as_str() {
             "assistant" => {
                 out.push_str("<|im_start|>assistant\n");
-                if last_query.is_some_and(|q| i > q) {
+                // The generation prompt opens an empty reasoning block for a
+                // thinking checkpoint. Any re-sent assistant turn without its
+                // own block must render those exact bytes, even when a new
+                // user message follows it: otherwise the parked prefix
+                // diverges here and an agent re-prefills the whole
+                // conversation. Keep a block the harness supplied instead of
+                // adding a second one.
+                let has_think = content.trim_start().starts_with(THINK_OPEN);
+                if thinking && !has_think {
                     out.push_str("<think>\n\n</think>\n\n");
                 }
                 out.push_str(content);
@@ -1153,6 +1188,11 @@ struct Outcome {
     elapsed_ms: f64,
     /// Time to read the uncached part of the prompt (time to first token).
     prefill_ms: f64,
+    /// Expert-cache counters for the prefill and for the decode, separately:
+    /// prefill is all misses on a cold turn, and averaging it into decode hides
+    /// the number that decides the token rate.
+    prefill_cache: PagingStats,
+    decode_cache: PagingStats,
 }
 
 #[derive(Clone, Copy)]
@@ -1381,6 +1421,7 @@ fn generate(
     emit: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Outcome, String> {
     let t0 = Instant::now();
+    let cache0 = sess.experts.stats();
     // Resume from the parked conversation that re-reads the least: its whole
     // context when that is a prefix of this prompt, or else the end of its
     // prompt (re-reading only the reply and what follows) when the harness
@@ -1453,6 +1494,7 @@ fn generate(
     }
     let mut logits = model.forward(&ids[from..], sess.experts.as_mut());
     let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let cache_prefill = sess.experts.stats();
     let snap = model.recurrent_snapshot();
 
     let cfg = GenConfig {
@@ -1518,6 +1560,8 @@ fn generate(
     if alive {
         scanner.finish(emit);
     }
+    let prefill_cache = stats_delta(cache_prefill, cache0);
+    let decode_cache = stats_delta(sess.experts.stats(), cache_prefill);
 
     // The cache covers the prompt plus every generated token that was actually
     // forwarded; the last sampled token never is, which is what makes the next
@@ -1584,7 +1628,23 @@ fn generate(
         resumed,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         prefill_ms,
+        prefill_cache,
+        decode_cache,
     })
+}
+
+/// Counters accumulated between two snapshots of the same source.
+fn stats_delta(a: PagingStats, b: PagingStats) -> PagingStats {
+    PagingStats {
+        hits: a.hits.saturating_sub(b.hits),
+        ram_hits: a.ram_hits.saturating_sub(b.ram_hits),
+        misses: a.misses.saturating_sub(b.misses),
+        bytes_read: a.bytes_read.saturating_sub(b.bytes_read),
+        wait_ns: a.wait_ns.saturating_sub(b.wait_ns),
+        prefetch_issued: a.prefetch_issued.saturating_sub(b.prefetch_issued),
+        prefetch_used: a.prefetch_used.saturating_sub(b.prefetch_used),
+        prefetch_wasted_bytes: a.prefetch_wasted_bytes.saturating_sub(b.prefetch_wasted_bytes),
+    }
 }
 
 fn completions(
@@ -1790,6 +1850,29 @@ fn log_turn(o: &Outcome) {
             format!(" · {} call(s)", o.calls.len())
         }
     );
+    // `WEAVER_SERVE_STATS=1`: what the pager saw, split the way the token rate
+    // is split. Prefill on a cold turn is all misses; the decode line is the
+    // number that says whether a long context is actually affordable.
+    if std::env::var_os("WEAVER_SERVE_STATS").is_some() {
+        for (label, s, tokens) in [
+            ("prefill", &o.prefill_cache, o.prompt_tokens.saturating_sub(o.resumed)),
+            ("decode", &o.decode_cache, o.completion_tokens.saturating_sub(1)),
+        ] {
+            let n = s.accesses();
+            let mib = s.bytes_read as f64 / (1 << 20) as f64;
+            let per_tok = if tokens > 0 { mib / tokens as f64 } else { 0.0 };
+            eprintln!(
+                "  cache {label}: requests={n} hits={} ram={} disk={} hit_rate={:.4} read={:.1} MiB ({:.1} MiB/tok) wait={:.0} ms",
+                s.hits,
+                s.ram_hits,
+                s.misses,
+                s.cache_hit_rate(),
+                mib,
+                per_tok,
+                s.wait_ns as f64 / 1e6
+            );
+        }
+    }
 }
 
 fn message_json(content: &str, calls: &[Call]) -> String {
@@ -1907,6 +1990,45 @@ mod tests {
         assert_eq!(sc.calls[0].name, "read");
         assert_eq!(sc.calls[0].arguments, r#"{"path":"007","limit":20}"#);
         assert_eq!(out.trim(), "Reading it.");
+    }
+
+    #[test]
+    fn xml_assistant_turn_before_a_user_followup_keeps_the_cached_prefix() {
+        // Turn 1: the server's generation prompt plus what it wrote.
+        let step1 = req(&format!(
+            r#"{{"messages":[{{"role":"system","content":"sys"}},{{"role":"user","content":"explain"}}],"tools":{TOOLS}}}"#
+        ));
+        let gen = "The expert cache is in paged.rs.";
+        let cached = format!("{}{}", render_xml(&step1, true), gen);
+        // Turn 2: the harness resends the reply and a *user* follow-up. The
+        // assistant turn now sits before the last user message, but it still
+        // has to render the same empty reasoning block the generation prompt
+        // left, or the cache misses at the first assistant token.
+        let step2 = req(&format!(
+            r#"{{"messages":[{{"role":"system","content":"sys"}},{{"role":"user","content":"explain"}},{{"role":"assistant","content":"{gen}"}},{{"role":"user","content":"which file?"}}],"tools":{TOOLS}}}"#
+        ));
+        let p2 = render_xml(&step2, true);
+        assert!(p2.starts_with(&cached), "\n--cached--\n{cached}\n--next--\n{p2}");
+    }
+
+    #[test]
+    fn xml_keeps_a_reasoning_block_the_harness_supplied() {
+        let think = format!("{}\nwhy{}\nanswer", THINK_OPEN, THINK_CLOSE);
+        let r = req(&format!(
+            r#"{{"messages":[{{"role":"system","content":"sys"}},{{"role":"user","content":"q"}},{{"role":"assistant","content":{}}},{{"role":"user","content":"next"}}],"tools":{TOOLS}}}"#,
+            quote(&think)
+        ));
+        let p = render_xml(&r, true);
+        assert!(
+            p.contains(&format!("<|im_start|>assistant\n{think}<|im_end|>")),
+            "{p}"
+        );
+        assert!(
+            !p.contains(&format!(
+                "assistant\n{THINK_OPEN}\n\n{THINK_CLOSE}\n\n{THINK_OPEN}"
+            )),
+            "{p}"
+        );
     }
 
     #[test]
@@ -2081,6 +2203,39 @@ mod tests {
     fn rejects_missing_messages() {
         assert!(parse_request(br#"{"model":"x"}"#).is_err());
         assert!(parse_request(b"not json").is_err());
+    }
+
+    /// The 35B's geometry: 40 layers, 10 full attention (2 KV heads x 256) and
+    /// 30 GatedDeltaNet layers with a fixed 2.1 MiB state each.
+    fn ornith_geometry() -> KvGeometry {
+        let linear = 32 * 128 * 128 + 3 * (2 * 16 * 128 + 32 * 128);
+        KvGeometry {
+            elements_per_token: 10 * 2 * 2 * 256,
+            fixed_elements: 30 * linear,
+            full_layers: 10,
+            linear_layers: 30,
+        }
+    }
+
+    #[test]
+    fn a_100k_capable_packed_model_plans_100k() {
+        let geo = ornith_geometry();
+        let budget = packed_kv_budget(&geo, 262_144, KvWidth::I8, 8 << 30);
+        assert_eq!(geo.max_ctx(budget, KvWidth::I8), LONG_CTX_TARGET);
+    }
+
+    #[test]
+    fn a_packed_model_below_the_target_keeps_the_expert_cache_budget() {
+        // The 30B: 48 full-attention layers, 4 KV heads x 128, no GDN state.
+        let geo = KvGeometry {
+            elements_per_token: 48 * 2 * 4 * 128,
+            fixed_elements: 0,
+            full_layers: 48,
+            linear_layers: 0,
+        };
+        let budget = packed_kv_budget(&geo, 40_960, KvWidth::I8, 8 << 30);
+        assert_eq!(budget, PACKED_KV_BUDGET);
+        assert!(geo.max_ctx(budget, KvWidth::I8) < LONG_CTX_TARGET);
     }
 
     #[test]

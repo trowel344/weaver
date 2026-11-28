@@ -677,7 +677,23 @@ pub fn expert_vram_bytes(
     // and builds the engine on the first step must not find the card full, or
     // decode silently falls back to the host path.
     let engine = engine_reserve(cfg) as i64;
-    (free - (256 << 20) - mirror - engine).max(0) as usize
+    // A device-resident prefill keeps the chunk's residual stream and its
+    // normed copy on the card. At the default chunk that fits in the fixed
+    // slack; at 32k rows on a 2048-wide model it is 512 MiB, and without this
+    // reserve the first chunk finds the card full and the whole prompt silently
+    // falls back to the host path (measured 3.2x slower on the 35B: 137 vs
+    // 445 tok/s). Reserve twice the two streams: the measured working point at
+    // 32k on the 35B (2,600 slots of 3,239) is 1 GiB, which is the attention
+    // and MoE staging on top of the residual.
+    let chunk = if plan_ctx > 0 { crate::model::prefill_chunk().min(plan_ctx) } else { crate::model::prefill_chunk() };
+    let prefill = prefill_reserve(chunk, cfg.hidden) as i64;
+    (free - (256 << 20) - mirror - engine - prefill).max(0) as usize
+}
+
+/// VRAM kept for a prefill chunk's residual stream and normed copy, plus the
+/// staging that runs beside them.
+fn prefill_reserve(chunk: usize, hidden: usize) -> u64 {
+    (chunk as u64) * (hidden as u64) * 16
 }
 
 /// VRAM held back from the expert cache for the device-resident decode's own
@@ -1078,17 +1094,22 @@ mod tests {
         // decode's own buffers, when no engine holds them yet).
         let free = 7i64 << 30;
         let engine = engine_reserve(&c);
+        let prefill = prefill_reserve(crate::model::prefill_chunk().min(131072), c.hidden);
         assert_eq!(
             expert_vram_bytes(free, &c, 131072, CacheWidth::I8, 0) as u64,
-            (7u64 << 30) - (256 << 20) - mirror_bytes(&c, 131072, CacheWidth::I8) - engine
+            (7u64 << 30) - (256 << 20) - mirror_bytes(&c, 131072, CacheWidth::I8) - engine - prefill
         );
         // Once the mirror is reserved it is out of `free` already: no second
         // subtraction.
         let m = mirror_bytes(&c, 131072, CacheWidth::I8);
         assert_eq!(
             expert_vram_bytes(free - m as i64, &c, 131072, CacheWidth::I8, m) as u64,
-            (7u64 << 30) - (256 << 20) - m - engine
+            (7u64 << 30) - (256 << 20) - m - engine - prefill
         );
+        // A longer chunk keeps more of the card for its residual stream.
+        assert_eq!(prefill_reserve(4096, 2048), 128 << 20);
+        assert_eq!(prefill_reserve(32768, 2048), 1024 << 20);
+        assert!(prefill_reserve(32768, 2048) > prefill_reserve(4096, 2048));
     }
 
     #[test]

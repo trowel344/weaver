@@ -38,7 +38,7 @@ extern "C" {
     pub(crate) fn wg_last_error() -> *const std::ffi::c_char;
     pub(crate) fn wg_alloc(bytes: usize) -> *mut u8;
     pub(crate) fn wg_free(p: *mut u8);
-    pub(crate) fn wg_ink_rows_begin(
+    pub(crate) fn wg_loop_rows_begin(
         x: *const f32,
         n: i32,
         d: i32,
@@ -48,9 +48,9 @@ extern "C" {
         wts: *const f32,
         asg: *const i32,
     ) -> i32;
-    pub(crate) fn wg_ink_rows_groups(fmt: i32, groups: *const InkGroupDev, g: i32, d: i32, inter: i32, gc: f32, uc: f32) -> i32;
-    pub(crate) fn wg_ink_rows_end(n: i32, k: i32, d: i32, out: *mut f32) -> i32;
-    pub(crate) fn wg_ink_attn(
+    pub(crate) fn wg_loop_rows_groups(fmt: i32, groups: *const LoopGroupDev, g: i32, d: i32, inter: i32, gc: f32, uc: f32) -> i32;
+    pub(crate) fn wg_loop_rows_end(n: i32, k: i32, d: i32, out: *mut f32) -> i32;
+    pub(crate) fn wg_loop_attn(
         q: *const f32,
         r: *const f32,
         sink: *const f32,
@@ -69,13 +69,14 @@ extern "C" {
         first_kept: i32,
         scale: f32,
         ctx: *mut f32,
+        q4: i32,
     ) -> i32;
-    pub(crate) fn wg_ink_kv_put(dst: *mut u8, src: *const u16, halves: usize) -> i32;
-    pub(crate) fn wg_ink_set_tc(on: i32);
-    pub(crate) fn wg_ink_set_attn_tiled(on: i32);
-    pub(crate) fn wg_ink_moe(
+    pub(crate) fn wg_loop_kv_put(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_loop_set_tc(on: i32);
+    pub(crate) fn wg_loop_set_attn_tiled(on: i32);
+    pub(crate) fn wg_loop_moe(
         fmt: i32,
-        tab: *const InkExpertDev,
+        tab: *const LoopExpertDev,
         n: i32,
         d: i32,
         inter: i32,
@@ -97,6 +98,16 @@ extern "C" {
         x: *const f32,
         out: *mut f32,
         bias: *const f32,
+    ) -> i32;
+    pub(crate) fn wg_gemv_q4_many(
+        n: i32,
+        q: *const u64,
+        s: *const u64,
+        rows: *const i32,
+        cols: i32,
+        log2group: i32,
+        x: *const f32,
+        out: *mut f32,
     ) -> i32;
     pub(crate) fn wg_gemv_q4_batch(
         q: *const u64,
@@ -301,12 +312,12 @@ extern "C" {
     ) -> f32;
 }
 
-/// One selected expert for `wg_ink_moe`: device addresses of its packed
+/// One selected expert for `wg_loop_moe`: device addresses of its packed
 /// gate/up and down matrices and their block scales, the NVFP4 outer scales
 /// (1 for MXFP8), and its routing weight.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct InkExpertDev {
+pub struct LoopExpertDev {
     pub p13: u64,
     pub s13: u64,
     pub p2: u64,
@@ -316,10 +327,10 @@ pub struct InkExpertDev {
     pub w: f32,
 }
 
-/// One expert's group of assignments for `wg_ink_rows_groups`.
+/// One expert's group of assignments for `wg_loop_rows_groups`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct InkGroupDev {
+pub struct LoopGroupDev {
     pub p13: u64,
     pub s13: u64,
     pub p2: u64,

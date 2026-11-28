@@ -1,0 +1,1130 @@
+use super::*;
+use std::io;
+use std::sync::Arc;
+
+use weaver_model::safetensors::SafeTensors;
+
+// ---------------------------------------------------------------------------
+// VRAM expert cache
+// ---------------------------------------------------------------------------
+
+/// Slots for one encoding's experts (all such layers share a shape).
+#[derive(Default)]
+pub(crate) struct Pool {
+    slot_bytes: usize,
+    pub(crate) slots: Vec<u64>,
+    owner: Vec<Option<(usize, usize)>>,
+    last_use: Vec<u64>,
+}
+
+/// Experts resident on the card in their stored encoding, LRU over
+/// `(layer, expert)`. A miss reads the expert's four tensors from the
+/// checkpoint and copies them into a slot; nothing is re-encoded.
+pub struct GpuExperts {
+    pub(crate) pools: Vec<Pool>,
+    pub(crate) map: std::collections::HashMap<(usize, usize), (usize, usize)>,
+    clock: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) bytes: u64,
+    staging: Vec<u8>,
+    /// Host-RAM tier: expert blobs kept after they were copied to the card.
+    pub(crate) ram: RamTier,
+}
+
+/// An LRU of expert blobs in ordinary (pageable) host memory. A VRAM miss that
+/// finds its expert here is a copy, not a read from the checkpoint. Sized at
+/// load from MemAvailable (see [`RamTier::from_env`]).
+#[derive(Default)]
+pub(crate) struct RamTier {
+    map: std::collections::HashMap<(usize, usize), Vec<u8>>,
+    order: std::collections::VecDeque<(usize, usize)>,
+    pub(crate) bytes: usize,
+    pub(crate) cap: usize,
+    pub(crate) hits: u64,
+}
+
+impl RamTier {
+    /// Off unless `WEAVER_LOOP_RAM_TIER_MIB` asks for it (`auto`:
+    /// `min(4 GiB, MemAvailable - 4 GiB)`).
+    ///
+    /// Measured 2026-11-24, interleaved, 3 GiB tier: decode 4.07 tok/s against
+    /// 4.42 / 5.13 off, and in 3 of 4 runs MemAvailable fell below 2 GiB (the
+    /// watchdog killed them). The tier duplicates what the page cache already
+    /// holds for the same reads, and its anonymous memory pushes that cache
+    /// out: checkpoint reads went *up* (103 -> 115 ms per token). Kept for a
+    /// box with RAM to spare.
+    fn from_env() -> RamTier {
+        let cap = match std::env::var("WEAVER_LOOP_RAM_TIER_MIB").ok().as_deref() {
+            Some("auto") => mem_available().map_or(0, |a| a.saturating_sub(4 << 30).min(4 << 30)),
+            Some(v) => v.parse::<usize>().map_or(0, |mib| mib << 20),
+            None => 0,
+        };
+        RamTier { cap, ..Default::default() }
+    }
+
+    fn take(&mut self, key: (usize, usize)) -> Option<Vec<u8>> {
+        let b = self.map.remove(&key)?;
+        self.bytes -= b.len();
+        self.order.retain(|k| *k != key);
+        self.hits += 1;
+        Some(b)
+    }
+
+    fn put(&mut self, key: (usize, usize), b: Vec<u8>) {
+        if self.cap == 0 || b.len() > self.cap {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes -= old.len();
+            self.order.retain(|k| *k != key);
+        }
+        while self.bytes + b.len() > self.cap {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(ob) = self.map.remove(&old) {
+                self.bytes -= ob.len();
+            }
+        }
+        self.bytes += b.len();
+        self.order.push_back(key);
+        self.map.insert(key, b);
+    }
+}
+
+/// `MemAvailable` from /proc/meminfo, in bytes.
+fn mem_available() -> Option<usize> {
+    let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = t.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    line.split_whitespace().nth(1)?.parse::<usize>().ok().map(|kb| kb << 10)
+}
+
+/// Byte offsets of `(scale13, packed2, scale2)` in a slot, 256-aligned.
+pub(crate) fn slot_layout(ex: &Experts) -> (usize, usize, usize, usize) {
+    let al = |v: usize| v.div_ceil(256) * 256;
+    let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+    let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+    let o_s13 = al(p13);
+    let o_p2 = o_s13 + al(s13);
+    let o_s2 = o_p2 + al(p2);
+    (o_s13, o_p2, o_s2, o_s2 + al(s2))
+}
+
+fn fmt_index(f: ExpertFmt) -> usize {
+    match f {
+        ExpertFmt::Nvfp4 => 0,
+        ExpertFmt::Mxfp8 => 1,
+        ExpertFmt::Int3 => 2,
+    }
+}
+
+/// The int3 expert container: one fixed-size slot per (layer, expert), written
+/// by `loopedtrans_pack`. Its prefix (`.bin` and `.json`) is `WEAVER_LOOP_Q3` if set, and
+/// otherwise `<checkpoint dir>-q3` / `<checkpoint dir>.q3`, so a model that was
+/// quantised beside itself needs no environment at all.
+pub struct Q3Store {
+    file: std::fs::File,
+    slot: usize,
+    experts: usize,
+}
+
+fn json_field(text: &str, key: &str) -> Option<usize> {
+    let pat = format!("\"{key}\":");
+    let at = text.find(&pat)? + pat.len();
+    text[at..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
+impl Q3Store {
+    fn open(prefix: &str) -> io::Result<Q3Store> {
+        let meta = std::fs::read_to_string(format!("{prefix}.json"))?;
+        let need = |k: &str| {
+            json_field(&meta, k).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("int3 container: no {k}")))
+        };
+        Ok(Q3Store { file: std::fs::File::open(format!("{prefix}.bin"))?, slot: need("slot")?, experts: need("experts")? })
+    }
+
+    fn read_at(&self, layer: usize, e: usize, out: &mut [u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.file.read_exact_at(out, ((layer * self.experts + e) * self.slot) as u64)
+    }
+}
+
+/// Prefix of the int3 container, if any. Set once: an explicit
+/// `WEAVER_LOOP_Q3`, else the names `loopedtrans_pack` containers are built under beside
+/// the checkpoint.
+static Q3_PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Look for an int3 container beside a checkpoint being loaded.
+pub fn q3_autoload(dir: &std::path::Path) {
+    Q3_PREFIX.get_or_init(|| {
+        // An empty `WEAVER_LOOP_Q3` turns the int3 tier off, for A/B runs.
+        if let Ok(p) = std::env::var("WEAVER_LOOP_Q3") {
+            return (!p.is_empty()).then_some(p);
+        }
+        let base = dir.to_string_lossy();
+        [format!("{base}-q3"), format!("{base}.q3")].into_iter().find(|p| {
+            std::path::Path::new(&format!("{p}.bin")).exists() && std::path::Path::new(&format!("{p}.json")).exists()
+        })
+    });
+}
+
+fn q3_prefix() -> Option<&'static str> {
+    Q3_PREFIX.get().and_then(|p| p.as_deref())
+}
+
+pub(crate) fn q3_store() -> Option<&'static Q3Store> {
+    static S: std::sync::OnceLock<Option<Q3Store>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let p = q3_prefix()?.to_string();
+        match Q3Store::open(&p) {
+            Ok(s) => {
+                eprintln!("inkling: int3 experts from {p}.bin");
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("inkling: int3 container {p}: {e}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+impl GpuExperts {
+    /// Size the pools from free VRAM (less a reserve for staging and the
+    /// driver), split by each encoding's share of the expert bytes.
+    /// `WEAVER_LOOP_EXPERT_MIB` sets the budget explicitly.
+    pub(crate) fn new(cfg: &LoopConfig, layers: &[LoopLayer], kv_reserve: usize) -> Option<GpuExperts> {
+        let mut bytes_by = [0usize; 3];
+        let mut slot_by = [0usize; 3];
+        let mut count_by = [0usize; 3];
+        for l in layers {
+            let k = fmt_index(l.experts.fmt);
+            let sz = slot_layout(&l.experts).3;
+            slot_by[k] = slot_by[k].max(sz);
+            bytes_by[k] += sz * cfg.n_experts;
+            count_by[k] += cfg.n_experts;
+        }
+        let budget = match std::env::var("WEAVER_LOOP_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(mib) => mib << 20,
+            None => {
+                let (free, _) = crate::gpu::mem_info()?;
+                // Beyond the KV: prefill scratch — the unembedding GEMM's
+                // output alone is `chunk x vocab` floats — plus staging.
+                let scratch = 8 * cfg.vocab * 4 + MOE_ROWS * cfg.top_k * (4 * cfg.inter + cfg.hidden) * 4 + ATTN_ROWS * cfg.heads * cfg.head_dim * 4 * 3;
+                // 1.2 GiB of headroom, not 640 MiB: with the smaller reserve the
+                // attention scratch could not allocate at prefill (rc -3) and the
+                // run fell back to host attention or refused outright — 512
+                // tokens of prefill panicked at the default budget and worked at
+                // WEAVER_LOOP_EXPERT_MIB=5200 (measured 2026-11-25).
+                (free.max(0) as usize).saturating_sub((1228 << 20) + kv_reserve + scratch)
+            }
+        };
+        let total: usize = bytes_by.iter().sum();
+        if total == 0 || budget < 64 << 20 {
+            return None;
+        }
+        let mut pools = Vec::new();
+        for k in 0..3 {
+            let mut p = Pool { slot_bytes: slot_by[k], ..Default::default() };
+            if slot_by[k] > 0 {
+                let share = (budget as f64 * bytes_by[k] as f64 / total as f64) as usize;
+                let want = (share / slot_by[k]).min(count_by[k]);
+                for _ in 0..want {
+                    match crate::gpu::alloc(slot_by[k]) {
+                        Some(a) => p.slots.push(a),
+                        None => break,
+                    }
+                }
+                p.owner = vec![None; p.slots.len()];
+                p.last_use = vec![0; p.slots.len()];
+            }
+            pools.push(p);
+        }
+        if pools.iter().all(|p| p.slots.is_empty()) {
+            return None;
+        }
+        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTier::from_env() })
+    }
+
+    /// Free least-recently-used slots, from the pool with the most, until about
+    /// `bytes` are released. Slots of the call in progress are kept.
+    pub(crate) fn release(&mut self, bytes: usize) -> usize {
+        let mut freed = 0usize;
+        while freed < bytes {
+            let Some(k) = (0..self.pools.len()).filter(|&k| !self.pools[k].slots.is_empty()).max_by_key(|&k| self.pools[k].slots.len()) else { break };
+            let pool = &mut self.pools[k];
+            let Some(s) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
+            if let Some(old) = pool.owner[s].take() {
+                self.map.remove(&old);
+            }
+            crate::gpu::free_ptr(pool.slots.swap_remove(s));
+            pool.owner.swap_remove(s);
+            pool.last_use.swap_remove(s);
+            // swap_remove moved the last slot into `s`: repoint its map entry.
+            if s < pool.slots.len() {
+                if let Some(o) = pool.owner[s] {
+                    self.map.insert(o, (k, s));
+                }
+            }
+            freed += pool.slot_bytes;
+        }
+        freed
+    }
+
+    /// Load every expert of `es` that is not resident, reading them from the
+    /// checkpoint in parallel (one reader per expert, up to eight at once)
+    /// before copying each into its slot. Each miss takes a distinct
+    /// least-recently-used slot outside the call in progress; when the pool
+    /// runs out, the rest are left to [`fetch`](Self::fetch).
+    fn load_many(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, es: &[usize], pf: Option<&Prefetch>) -> io::Result<()> {
+        let k = fmt_index(ex.fmt);
+        let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+        if total > self.pools[k].slot_bytes {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut jobs: Vec<(usize, usize)> = Vec::new(); // (expert, slot)
+        for &e in es {
+            if !seen.insert(e) {
+                continue;
+            }
+            if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
+                self.pools[pk].last_use[slot] = self.clock;
+                continue;
+            }
+            let pool = &mut self.pools[k];
+            let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
+            pool.last_use[slot] = self.clock; // reserved for this call
+            if let Some(old) = pool.owner[slot].take() {
+                self.map.remove(&old);
+            }
+            jobs.push((e, slot));
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let _ = (o_s13, o_p2, o_s2);
+        // A prefetched copy (read ahead while the previous layer computed)
+        // replaces the read.
+        let read = |e: usize| -> io::Result<Vec<u8>> {
+            match pf.and_then(|p| p.take(layer, e)) {
+                Some(b) => Ok(b),
+                None => read_blob(st, ex, e),
+            }
+        };
+        for batch in jobs.chunks(8) {
+            let tr = std::time::Instant::now();
+            // RAM-tier hits need no read; the rest are read in parallel.
+            let held: Vec<Option<Vec<u8>>> = batch.iter().map(|&(e, _)| self.ram.take((layer, e))).collect();
+            let bufs: Vec<io::Result<Vec<u8>>> = std::thread::scope(|s| {
+                let hs: Vec<_> = batch.iter().zip(held).map(|(&(e, _), h)| s.spawn(move || match h { Some(b) => Ok(b), None => read(e) })).collect();
+                hs.into_iter().map(|h| h.join().expect("expert reader")).collect()
+            });
+            prof_add(4, tr);
+            let tc = std::time::Instant::now();
+            // One DMA queue for the batch: the copies are queued back to back
+            // and waited on once, instead of a pageable copy and a stream sync
+            // per blob.
+            let mut queued = Vec::with_capacity(batch.len());
+            for (&(e, slot), buf) in batch.iter().zip(bufs) {
+                let buf = buf?;
+                let addr = self.pools[k].slots[slot];
+                if crate::gpu::copy_in_async(addr, &buf) {
+                    queued.push((e, slot));
+                } else {
+                    self.pools[k].last_use[slot] = 0;
+                }
+                self.ram.put((layer, e), buf);
+            }
+            if !queued.is_empty() && !crate::gpu::copy_wait() {
+                for (_, slot) in queued.drain(..) {
+                    self.pools[k].last_use[slot] = 0;
+                }
+            }
+            for (e, slot) in queued {
+                let pool = &mut self.pools[k];
+                pool.owner[slot] = Some((layer, e));
+                self.map.insert((layer, e), (k, slot));
+                self.misses += 1;
+                self.bytes += total as u64;
+            }
+            prof_add(5, tc);
+        }
+        Ok(())
+    }
+
+    /// The device address of `(layer, e)`, loading it on a miss. Slots used in
+    /// the current call (`last_use == clock`) are never evicted.
+    fn fetch(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, e: usize) -> io::Result<Option<u64>> {
+        let k = fmt_index(ex.fmt);
+        if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
+            self.pools[pk].last_use[slot] = self.clock;
+            self.hits += 1;
+            return Ok(Some(self.pools[pk].slots[slot]));
+        }
+        let pool = &mut self.pools[k];
+        let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else {
+            return Ok(None);
+        };
+        let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+        if total > pool.slot_bytes {
+            return Ok(None);
+        }
+        let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+        let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+        self.staging.clear();
+        self.staging.resize(total, 0);
+        if let Some(q) = q3_store() {
+            q.read_at(ex.layer, e, &mut self.staging)?;
+        } else {
+            st.read_raw_at(&ex.w13, (e * p13) as u64, &mut self.staging[..p13])?;
+            st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut self.staging[o_s13..o_s13 + s13])?;
+            st.read_raw_at(&ex.w2, (e * p2) as u64, &mut self.staging[o_p2..o_p2 + p2])?;
+            st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut self.staging[o_s2..o_s2 + s2])?;
+        }
+        let addr = pool.slots[slot];
+        if !crate::gpu::copy_in(addr, &self.staging) {
+            return Ok(None);
+        }
+        if let Some(old) = pool.owner[slot].take() {
+            self.map.remove(&old);
+        }
+        pool.owner[slot] = Some((layer, e));
+        pool.last_use[slot] = self.clock;
+        self.map.insert((layer, e), (k, slot));
+        self.misses += 1;
+        self.bytes += total as u64;
+        Ok(Some(addr))
+    }
+
+    /// `n` rows' MoE on the card: the assignments sorted by expert, one group
+    /// per expert, launched in batches of resident experts. When the pool
+    /// cannot hold every expert the chunk needs at once, a batch is flushed
+    /// (the launch synchronises) and the call's slots become evictable again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_rows(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
+        let (d, k) = (c.hidden, c.top_k);
+        // A layer's experts are loaded once for all the rows, then the rows go
+        // through in tiles that bound the card's assignment scratch.
+        self.clock += 1;
+        let mut all: Vec<usize> = picked.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        let t = std::time::Instant::now();
+        self.load_many(st, layer, ex, &all, None)?;
+        prof_add(3, t);
+        if n > MOE_ROWS {
+            let mut y = Vec::with_capacity(n * d);
+            for r0 in (0..n).step_by(MOE_ROWS) {
+                let m = MOE_ROWS.min(n - r0);
+                match self.run_rows_tile(st, c, layer, ex, &picked[r0 * k..(r0 + m) * k], &weights[r0 * k..(r0 + m) * k], &x[r0 * d..(r0 + m) * d], m)? {
+                    Some(o) => y.extend(o),
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(y));
+        }
+        self.run_rows_tile(st, c, layer, ex, picked, weights, x, n)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows_tile(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
+        let (d, k) = (c.hidden, c.top_k);
+        let total = n * k;
+        // Assignment order: by expert, then by row.
+        let mut order: Vec<usize> = (0..total).collect();
+        order.sort_by_key(|&a| (picked[a], a));
+        let mut x_index = vec![0i32; total];
+        let mut wts = vec![0f32; total];
+        let mut asg = vec![0i32; total];
+        for (pos, &a) in order.iter().enumerate() {
+            x_index[pos] = (a / k) as i32;
+            wts[pos] = weights[a];
+            asg[a] = pos as i32;
+        }
+        if !crate::gpu::loop_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg) && (self.release(256 << 20) == 0 || !crate::gpu::loop_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg)) {
+            return Ok(None);
+        }
+        let fmt = fmt_index(ex.fmt) as i32;
+        let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
+        let nv = ex.fmt == ExpertFmt::Nvfp4;
+        let mut batch: Vec<crate::gpu::LoopGroupDev> = Vec::new();
+        let mut a0 = 0usize;
+        while a0 < total {
+            let e = picked[order[a0]];
+            let mut a1 = a0;
+            while a1 < total && picked[order[a1]] == e {
+                a1 += 1;
+            }
+            let addr = match self.fetch(st, layer, ex, e)? {
+                Some(a) => a,
+                None => {
+                    // Pool full of this call's experts: run what is staged,
+                    // then let the call's slots be reused.
+                    if !crate::gpu::loop_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap) {
+                        return Ok(None);
+                    }
+                    batch.clear();
+                    self.clock += 1;
+                    match self.fetch(st, layer, ex, e)? {
+                        Some(a) => a,
+                        None => return Ok(None),
+                    }
+                }
+            };
+            batch.push(crate::gpu::LoopGroupDev {
+                p13: addr,
+                s13: addr + o_s13 as u64,
+                p2: addr + o_p2 as u64,
+                s2: addr + o_s2 as u64,
+                o13: if nv { ex.outer13[e] } else { 1.0 },
+                o2: if nv { ex.outer2[e] } else { 1.0 },
+                a0: a0 as i32,
+                cnt: (a1 - a0) as i32,
+            });
+            a0 = a1;
+        }
+        if !crate::gpu::loop_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap) {
+            return Ok(None);
+        }
+        let mut out = vec![0.0f32; n * d];
+        if !crate::gpu::loop_rows_end(n, k, d, &mut out) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// One MoE application on the card; `Ok(None)` sends it to the host path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
+        self.clock += 1;
+        let tl = std::time::Instant::now();
+        self.load_many(st, layer, ex, picked, pf)?;
+        prof_add(3, tl);
+        let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
+        let mut tab = Vec::with_capacity(picked.len());
+        for (&e, &w) in picked.iter().zip(weights) {
+            let Some(a) = self.fetch(st, layer, ex, e)? else { return Ok(None) };
+            let nv = ex.fmt == ExpertFmt::Nvfp4;
+            tab.push(crate::gpu::LoopExpertDev {
+                p13: a,
+                s13: a + o_s13 as u64,
+                p2: a + o_p2 as u64,
+                s2: a + o_s2 as u64,
+                o13: if nv { ex.outer13[e] } else { 1.0 },
+                o2: if nv { ex.outer2[e] } else { 1.0 },
+                w,
+            });
+        }
+        let mut out = vec![0.0f32; c.hidden];
+        let fmt = fmt_index(ex.fmt) as i32;
+        if !crate::gpu::loop_moe(fmt, &tab, c.hidden, c.inter, c.gate_cap, c.up_cap, x, &mut out) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rnd(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    /// Every projection shape this family uses, many rows at once, on the card
+    /// (tensor-core GEMM) against the host. Needs a GPU (under the lock).
+    #[test]
+    fn device_projections_match_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_projections_match_host: no GPU");
+            return;
+        }
+        let mut seed = 11u64;
+        let n = 100;
+        for &(rows, cols) in &[(3072usize, 2304usize), (1024, 2304), (384, 2304), (24, 2304), (32, 2304), (128, 2304), (2304, 3072), (64, 4608), (2304, 64), (70000, 256), (201024, 64)] {
+            let w: Vec<u16> = (0..rows * cols).map(|_| crate::math::f32_to_bf16(rnd(&mut seed) * 0.05)).collect();
+            let lin = Lin { w, rows, cols };
+            let xs: Vec<f32> = (0..n * cols).map(|_| rnd(&mut seed)).collect();
+            let mut want = vec![0.0f32; n * rows];
+            bf16_matmul_host(&lin.w, rows, cols, &xs, n, &mut want);
+            assert!(crate::gpu::upload_bf16_raw(&lin.w));
+            let got = lin.mm(&xs, n);
+            crate::gpu::forget(lin.w.as_ptr() as usize, lin.w.len());
+            let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            let worst = got.iter().zip(&want).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+            eprintln!("mm {rows}x{cols}: worst |delta| {worst:.3e} of {scale:.3e}");
+            assert!(worst <= 2e-3 * scale, "mm {rows}x{cols} on the card differs by {worst} (scale {scale})");
+        }
+    }
+
+    /// The grouped expert kernels (scalar and tensor-core) against the host's
+    /// packed GEMV, both encodings, on random experts and an uneven routing.
+    /// Needs a GPU (under the lock).
+    #[test]
+    fn device_grouped_experts_match_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_grouped_experts_match_host: no GPU");
+            return;
+        }
+        let (d, inter, ne, n, k) = (256usize, 128usize, 3usize, 37usize, 2usize);
+        let mut seed = 5u64;
+        let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
+        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8, ExpertFmt::Int3] {
+            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+            let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
+            let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+            let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+            let mut blobs = Vec::new();
+            for _ in 0..ne {
+                let mut b = vec![0u8; total];
+                let val = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0, 255),
+                        ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
+                        ExpertFmt::Int3 => byte(0, 255),
+                    }
+                };
+                let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0x28, 0x40),
+                        ExpertFmt::Mxfp8 => byte(118, 128),
+                        ExpertFmt::Int3 => byte(0, 1),
+                    }
+                };
+                for x in &mut b[..p13] { *x = val(&mut byte); }
+                for x in &mut b[o_s13..o_s13 + s13] { *x = sc(&mut byte); }
+                for x in &mut b[o_p2..o_p2 + p2] { *x = val(&mut byte); }
+                for x in &mut b[o_s2..o_s2 + s2] { *x = sc(&mut byte); }
+                if fmt == ExpertFmt::Int3 {
+                    // f16 scales in 0.02..0.08, the range `loopedtrans_pack` produces.
+                    let mut fs = 0x9e37u64 ^ (blobs.len() as u64);
+                    for r in [o_s13..o_s13 + s13, o_s2..o_s2 + s2] {
+                        for ch in b[r].chunks_mut(2) {
+                            let v = 0.05 + 0.03 * rnd(&mut fs);
+                            ch.copy_from_slice(&crate::math::f32_to_f16(v).to_le_bytes());
+                        }
+                    }
+                }
+                blobs.push(b);
+            }
+            let mut seed2 = 99u64 + fmt_index(fmt) as u64;
+            let xs: Vec<f32> = (0..n * d).map(|_| rnd(&mut seed2)).collect();
+            // Routing: row t picks experts (t % ne, (t + 1 + t / 5) % ne) — uneven groups.
+            let mut picked = Vec::new();
+            let mut weights = Vec::new();
+            for t in 0..n {
+                let (a, b) = (t % ne, (t + 1 + t / 5) % ne);
+                let b = if b == a { (a + 1) % ne } else { b };
+                picked.extend([a, b]);
+                weights.extend([0.6 + 0.1 * (t % 3) as f32, 0.4]);
+            }
+            // Host.
+            let mut want = vec![0.0f32; n * d];
+            for t in 0..n {
+                for j in 0..k {
+                    let (e, w) = (picked[t * k + j], weights[t * k + j]);
+                    let bl = &blobs[e];
+                    let mut gu = vec![0.0f32; 2 * inter];
+                    let o13 = if fmt == ExpertFmt::Nvfp4 { ex.outer13[e] } else { 1.0 };
+                    packed_gemv(fmt, &bl[..p13], &bl[o_s13..o_s13 + s13], 2 * inter, d, o13, &xs[t * d..(t + 1) * d], &mut gu);
+                    let act: Vec<f32> = (0..inter).map(|q| { let (g, u) = (gu[2 * q], gu[2 * q + 1]); 4.0 * (g / 4.0).tanh() * crate::math::sigmoid(g) * (25.0 * (u / 25.0).tanh()) * w }).collect();
+                    let mut y = vec![0.0f32; d];
+                    let o2 = if fmt == ExpertFmt::Nvfp4 { ex.outer2[e] } else { 1.0 };
+                    packed_gemv(fmt, &bl[o_p2..o_p2 + p2], &bl[o_s2..o_s2 + s2], d, inter, o2, &act, &mut y);
+                    for (o, v) in want[t * d..(t + 1) * d].iter_mut().zip(&y) { *o += v; }
+                }
+            }
+            // Card: the same staging run_rows does.
+            let slots: Vec<u64> = blobs.iter().map(|b| { let a = crate::gpu::alloc(total).unwrap(); assert!(crate::gpu::copy_in(a, b)); a }).collect();
+            let total_a = n * k;
+            let mut order: Vec<usize> = (0..total_a).collect();
+            order.sort_by_key(|&a| (picked[a], a));
+            let (mut xi, mut wt, mut asg) = (vec![0i32; total_a], vec![0f32; total_a], vec![0i32; total_a]);
+            for (pos, &a) in order.iter().enumerate() { xi[pos] = (a / k) as i32; wt[pos] = weights[a]; asg[a] = pos as i32; }
+            let mut groups = Vec::new();
+            let mut a0 = 0;
+            while a0 < total_a {
+                let e = picked[order[a0]];
+                let mut a1 = a0;
+                while a1 < total_a && picked[order[a1]] == e { a1 += 1; }
+                let s = slots[e];
+                let nv = fmt == ExpertFmt::Nvfp4;
+                groups.push(crate::gpu::LoopGroupDev { p13: s, s13: s + o_s13 as u64, p2: s + o_p2 as u64, s2: s + o_s2 as u64, o13: if nv { ex.outer13[e] } else { 1.0 }, o2: if nv { ex.outer2[e] } else { 1.0 }, a0: a0 as i32, cnt: (a1 - a0) as i32 });
+                a0 = a1;
+            }
+            for tc in [false, true] {
+                crate::gpu::loop_set_tc(tc);
+                assert!(crate::gpu::loop_rows_begin(&xs, n, d, inter, k, &xi, &wt, &asg));
+                assert!(crate::gpu::loop_rows_groups(fmt_index(fmt) as i32, &groups, d, inter, 4.0, 25.0));
+                let mut got = vec![0.0f32; n * d];
+                assert!(crate::gpu::loop_rows_end(n, k, d, &mut got));
+                let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+                let worst = got.iter().zip(&want).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+                eprintln!("grouped experts {fmt:?} tc={tc}: worst |delta| {worst:.3e} of {scale:.3e}");
+                let tol = if tc { 4e-3 } else { 1e-5 };
+                assert!(worst <= tol * scale, "{fmt:?} tc={tc}: {worst} vs scale {scale}");
+            }
+            crate::gpu::loop_set_tc(true);
+            for a in slots { crate::gpu::free_ptr(a); }
+        }
+    }
+
+    /// The decode expert kernel (one token: gate/up, capped SwiGLU, down, sum,
+    /// in one call) against the host's packed GEMV, both encodings. Needs a GPU.
+    #[test]
+    fn device_decode_experts_match_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_decode_experts_match_host: no GPU");
+            return;
+        }
+        let (d, inter, ne) = (256usize, 128usize, 3usize);
+        let mut seed = 17u64;
+        let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
+        for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8, ExpertFmt::Int3] {
+            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+            let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
+            let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+            let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+            let mut blobs = Vec::new();
+            for _ in 0..ne {
+                let mut b = vec![0u8; total];
+                let val = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0, 255),
+                        ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
+                        ExpertFmt::Int3 => byte(0, 255),
+                    }
+                };
+                let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
+                    match fmt {
+                        ExpertFmt::Nvfp4 => byte(0x28, 0x40),
+                        ExpertFmt::Mxfp8 => byte(118, 128),
+                        ExpertFmt::Int3 => byte(0, 1),
+                    }
+                };
+                for x in &mut b[..p13] { *x = val(&mut byte); }
+                for x in &mut b[o_s13..o_s13 + s13] { *x = sc(&mut byte); }
+                for x in &mut b[o_p2..o_p2 + p2] { *x = val(&mut byte); }
+                for x in &mut b[o_s2..o_s2 + s2] { *x = sc(&mut byte); }
+                if fmt == ExpertFmt::Int3 {
+                    // f16 scales in 0.02..0.08, the range `loopedtrans_pack` produces.
+                    let mut fs = 0x9e37u64 ^ (blobs.len() as u64);
+                    for r in [o_s13..o_s13 + s13, o_s2..o_s2 + s2] {
+                        for ch in b[r].chunks_mut(2) {
+                            let v = 0.05 + 0.03 * rnd(&mut fs);
+                            ch.copy_from_slice(&crate::math::f32_to_f16(v).to_le_bytes());
+                        }
+                    }
+                }
+                blobs.push(b);
+            }
+            let mut seed2 = 71u64 + fmt_index(fmt) as u64;
+            let xs: Vec<f32> = (0..d).map(|_| rnd(&mut seed2)).collect();
+            let wts: Vec<f32> = (0..ne).map(|e| 0.5 + 0.2 * e as f32).collect();
+            let mut want = vec![0.0f32; d];
+            for (e, bl) in blobs.iter().enumerate() {
+                let (o13, o2) = if fmt == ExpertFmt::Nvfp4 { (ex.outer13[e], ex.outer2[e]) } else { (1.0, 1.0) };
+                let mut gu = vec![0.0f32; 2 * inter];
+                packed_gemv(fmt, &bl[..p13], &bl[o_s13..o_s13 + s13], 2 * inter, d, o13, &xs, &mut gu);
+                let act: Vec<f32> = (0..inter)
+                    .map(|q| {
+                        let (g, u) = (gu[2 * q], gu[2 * q + 1]);
+                        4.0 * (g / 4.0).tanh() * crate::math::sigmoid(g) * (25.0 * (u / 25.0).tanh()) * wts[e]
+                    })
+                    .collect();
+                let mut y = vec![0.0f32; d];
+                packed_gemv(fmt, &bl[o_p2..o_p2 + p2], &bl[o_s2..o_s2 + s2], d, inter, o2, &act, &mut y);
+                for (o, v) in want.iter_mut().zip(&y) { *o += v; }
+            }
+            let slots: Vec<u64> = blobs.iter().map(|b| { let a = crate::gpu::alloc(total).unwrap(); assert!(crate::gpu::copy_in(a, b)); a }).collect();
+            let tab: Vec<crate::gpu::LoopExpertDev> = (0..ne)
+                .map(|e| {
+                    let s = slots[e];
+                    let (o13, o2) = if fmt == ExpertFmt::Nvfp4 { (ex.outer13[e], ex.outer2[e]) } else { (1.0, 1.0) };
+                    crate::gpu::LoopExpertDev { p13: s, s13: s + o_s13 as u64, p2: s + o_p2 as u64, s2: s + o_s2 as u64, o13, o2, w: wts[e] }
+                })
+                .collect();
+            let mut got = vec![0.0f32; d];
+            assert!(
+                crate::gpu::loop_moe(fmt_index(fmt) as i32, &tab, d, inter, 4.0, 25.0, &xs, &mut got),
+                "loop_moe refused {fmt:?}: {}",
+                crate::gpu::last_error()
+            );
+            let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            let worst = got.iter().zip(&want).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+            eprintln!("decode experts {fmt:?}: worst |delta| {worst:.3e} of {scale:.3e}");
+            assert!(worst <= 1e-5 * scale, "{fmt:?}: {worst} vs scale {scale}");
+            for a in slots { crate::gpu::free_ptr(a); }
+        }
+    }
+
+    /// The key-split decode path against the host, at a span long enough to
+    /// split (5000 keys = 3 blocks per KV head).
+    #[test]
+    fn device_attention_split_matches_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_attention_split_matches_host: no GPU");
+            return;
+        }
+        let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 1024usize);
+        let kv = kvh * hd;
+        let mut seed = 11u64;
+        let total = 5000usize;
+        for &window in &[None, Some(1024usize)] {
+            let cap = total;
+            let mut app = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            let mut dev = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            assert!(dev.device(kv));
+            let k: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed) * 3.0).collect();
+            let v: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed)).collect();
+            for t in 0..total {
+                app.push(&k[t * kv..(t + 1) * kv], &v[t * kv..(t + 1) * kv], kv);
+            }
+            assert!(dev.push_device(&k, &v, kv, total));
+            let q: Vec<f32> = (0..h * hd).map(|_| rnd(&mut seed)).collect();
+            let r: Vec<f32> = (0..h * dr).map(|_| rnd(&mut seed)).collect();
+            let sink: Vec<f32> = (0..h).map(|_| rnd(&mut seed) * 4.0).collect();
+            let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
+            let mut dev_table = Vec::with_capacity(dr * ext);
+            for d in 0..ext {
+                for kk in 0..dr {
+                    dev_table.push(table[kk * ext + d]);
+                }
+            }
+            let tdev = crate::gpu::alloc(table.len() * 4).unwrap();
+            assert!(crate::gpu::copy_in(tdev, &dev_table.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()));
+            let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, total - 1, 1, (h, kvh, hd));
+            let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, total - 1, 0, 0];
+            let mut got = vec![0.0f32; h * hd];
+            // Both the unsplit kernel and the split one, against the host and
+            // against each other: a split bug moves the second number.
+            std::env::set_var("WEAVER_LOOP_ATTN_KSPLIT", "1");
+            let mut one = vec![0.0f32; h * hd];
+            assert!(crate::gpu::loop_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, 1, geom, (hd as f32).powf(-0.5), &mut one));
+            std::env::remove_var("WEAVER_LOOP_ATTN_KSPLIT");
+            assert!(crate::gpu::loop_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, 1, geom, (hd as f32).powf(-0.5), &mut got));
+            let worst = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let (wh, wu) = (worst(&got, &want), worst(&one, &want));
+            eprintln!(
+                "split attention window={window:?} span {total}: split vs host {wh:.3e}, unsplit vs host {wu:.3e}, split vs unsplit {:.3e}",
+                worst(&got, &one)
+            );
+            assert!(worst(&got, &one) < 1e-5, "key-split attention ({window:?}) differs from the unsplit kernel by {}", worst(&got, &one));
+            assert!(wh < 1e-3, "key-split attention ({window:?}) differs from host by {wh}");
+            crate::gpu::free_ptr(tdev);
+        }
+    }
+
+    /// The card's attention against the host's on identical f16-exact K/V:
+    /// windowed and full, with the ring wrapped. Needs a GPU (under the lock).
+    #[test]
+    fn device_attention_matches_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_attention_matches_host: no GPU");
+            return;
+        }
+        let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 24usize);
+        let kv = kvh * hd;
+        let mut seed = 7u64;
+        // Both kernels; uneven row counts so a block's last query tile is partial.
+        for &(tiled, window, cap, total, n) in &[(false, Some(16usize), 24usize, 40usize, 5usize), (false, None, 64, 50, 7), (true, Some(16), 24 + 19, 60, 19), (true, None, 200, 150, 37), (true, Some(40), 40 + 33, 120, 33)] {
+            crate::gpu::loop_set_attn_tiled(tiled);
+            let mut app = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            let mut dev = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            assert!(dev.device(kv));
+            let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
+            let mut dev_table = Vec::with_capacity(dr * ext);
+            for d in 0..ext {
+                for k in 0..dr {
+                    dev_table.push(table[k * ext + d]);
+                }
+            }
+            let tdev = crate::gpu::alloc(table.len() * 4).unwrap();
+            assert!(crate::gpu::copy_in(tdev, &dev_table.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+            let mut worst = 0.0f32;
+            let mut p0 = 0;
+            while p0 < total {
+                let n = n.min(total - p0);
+                let k: Vec<f32> = (0..n * kv).map(|_| rnd(&mut seed) * 3.0).collect();
+                let v: Vec<f32> = (0..n * kv).map(|_| rnd(&mut seed)).collect();
+                let q: Vec<f32> = (0..n * h * hd).map(|_| rnd(&mut seed)).collect();
+                let r: Vec<f32> = (0..n * h * dr).map(|_| rnd(&mut seed)).collect();
+                let sink: Vec<f32> = (0..n * h).map(|_| rnd(&mut seed) * 4.0).collect();
+                for t in 0..n {
+                    app.push(&k[t * kv..(t + 1) * kv], &v[t * kv..(t + 1) * kv], kv);
+                }
+                let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, p0, n, (h, kvh, hd));
+                assert!(dev.push_device(&k, &v, kv, n));
+                let held = dev.pushed.min(dev.cap);
+                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, p0, dev.pushed - held, 0];
+                let mut got = vec![0.0f32; n * h * hd];
+                assert!(crate::gpu::loop_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, n, geom, (hd as f32).powf(-0.5), &mut got));
+                for (g, w) in got.iter().zip(&want) {
+                    worst = worst.max((g - w).abs());
+                }
+                p0 += n;
+            }
+            crate::gpu::free_ptr(tdev);
+            crate::gpu::loop_set_attn_tiled(true);
+            eprintln!("device attention tiled={tiled} {:?}: worst |delta| {worst:.3e}", window);
+            assert!(worst < 1e-4, "device attention ({window:?}) differs from host by {worst}");
+        }
+    }
+
+    /// The packer: every value within half a step of the block's scale, and a
+    /// 128-value row is 576 bytes (against 2560 as f16).
+    #[test]
+    fn kv_q4_round_trip() {
+        let mut seed = 5u64;
+        let kv = 1024;
+        let x: Vec<f32> = (0..kv).map(|_| rnd(&mut seed) * 4.0).collect();
+        let mut p = vec![0u8; kv_q4_row_bytes(kv)];
+        kv_q4_pack(&x, &mut p);
+        let mut y = vec![0.0f32; kv];
+        kv_q4_unpack(&p, &mut y);
+        assert_eq!(p.len(), 576);
+        for b in 0..kv / 32 {
+            let amax = x[b * 32..(b + 1) * 32].iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            for i in b * 32..(b + 1) * 32 {
+                assert!((y[i] - x[i]).abs() <= amax / 14.0 + 1e-5, "value {i}: {} vs {}", y[i], x[i]);
+            }
+        }
+    }
+
+    /// The packed ring against the same packed values on the host, then against
+    /// the unquantized ones: the first checks nibble addressing and scales, the
+    /// second measures what 4 bits cost attention.
+    #[test]
+    fn device_attention_q4_matches_host() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_attention_q4_matches_host: no GPU");
+            return;
+        }
+        let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 1024usize);
+        let kv = kvh * hd;
+        let row = kv_q4_row_bytes(kv);
+        let mut seed = 13u64;
+        // Chunked pushes with the ring wrapped, both row counts, and the
+        // one-warp kernel the prefill path takes on a full layer.
+        for &(window, cap, total, n, tiled) in &[
+            (None, 64usize, 50usize, 7usize, true),
+            (None, 200, 150, 37, true),
+            (Some(1024usize), 2048, 300, 96, true),
+            (None, 3000, 3000, 1, true),
+            (None, 3000, 3000, 1, false),
+            (Some(1024usize), 2048, 300, 96, false),
+            (None, 200, 150, 37, false),
+        ] {
+            crate::gpu::loop_set_attn_tiled(tiled);
+            let k: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed) * 3.0).collect();
+            let v: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed)).collect();
+            let mut dev = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: true,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            assert!(dev.device(kv));
+            let mut app = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            let mut exact = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            let (mut pk, mut pv) = (vec![0u8; total * row], vec![0u8; total * row]);
+            let (mut kd, mut vd) = (vec![0.0f32; total * kv], vec![0.0f32; total * kv]);
+            for t in 0..total {
+                kv_q4_pack(&k[t * kv..(t + 1) * kv], &mut pk[t * row..(t + 1) * row]);
+                kv_q4_pack(&v[t * kv..(t + 1) * kv], &mut pv[t * row..(t + 1) * row]);
+                kv_q4_unpack(&pk[t * row..(t + 1) * row], &mut kd[t * kv..(t + 1) * kv]);
+                kv_q4_unpack(&pv[t * row..(t + 1) * row], &mut vd[t * kv..(t + 1) * kv]);
+            }
+            let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
+            let mut dev_table = Vec::with_capacity(dr * ext);
+            for d in 0..ext {
+                for kk in 0..dr {
+                    dev_table.push(table[kk * ext + d]);
+                }
+            }
+            let tdev = crate::gpu::alloc(table.len() * 4).unwrap();
+            assert!(crate::gpu::copy_in(tdev, &dev_table.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()));
+            let worst = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let (mut wq, mut wx, mut sig) = (0.0f32, 0.0f32, 0.0f32);
+            let mut p0 = 0usize;
+            while p0 < total {
+                let m = n.min(total - p0);
+                for t in p0..p0 + m {
+                    app.push(&kd[t * kv..(t + 1) * kv], &vd[t * kv..(t + 1) * kv], kv);
+                    exact.push(&k[t * kv..(t + 1) * kv], &v[t * kv..(t + 1) * kv], kv);
+                }
+                assert!(dev.push_device(&k[p0 * kv..(p0 + m) * kv], &v[p0 * kv..(p0 + m) * kv], kv, m));
+                let q: Vec<f32> = (0..m * h * hd).map(|_| rnd(&mut seed)).collect();
+                let r: Vec<f32> = (0..m * h * dr).map(|_| rnd(&mut seed)).collect();
+                let sink: Vec<f32> = (0..m * h).map(|_| rnd(&mut seed) * 4.0).collect();
+                let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, p0, m, (h, kvh, hd));
+                let exact_o = attend_host(window, &table, ext, dr, &exact, &q, &r, &sink, p0, m, (h, kvh, hd));
+                let held = dev.pushed.min(dev.cap);
+                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, p0, dev.pushed - held, 1];
+                let mut got = vec![0.0f32; m * h * hd];
+                assert!(crate::gpu::loop_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, m, geom, (hd as f32).powf(-0.5), &mut got));
+                wq = wq.max(worst(&got, &want));
+                wx = wx.max(worst(&got, &exact_o));
+                sig = sig.max(exact_o.iter().fold(0.0f32, |a, &x| a.max(x.abs())));
+                p0 += m;
+            }
+            eprintln!(
+                "q4 attention window={window:?} cap {cap} total {total} n {n} tiled {tiled}: vs packed host {wq:.3e}, vs f32 host {wx:.3e} (signal {sig:.2})",
+            );
+            assert!(wq < 1e-3, "q4 attention ({window:?} cap {cap} n {n} tiled {tiled}) differs from the packed host by {wq}");
+            // Uniform random K over +-3 makes the logits harsher than the
+            // model's L2-clipped ones, so this is a ceiling, not the quality
+            // number: PPL on real text decides that.
+            assert!(wx / sig.max(1e-6) < 0.25, "q4 attention ({window:?} cap {cap} n {n} tiled {tiled}) is {:.1}% off the f32 host", 100.0 * wx / sig.max(1e-6));
+            crate::gpu::free_ptr(tdev);
+        }
+        crate::gpu::loop_set_attn_tiled(true);
+    }
+}
+
+/// One expert's four tensors, read from the checkpoint into a slot-shaped blob.
+pub(crate) fn read_blob(st: &SafeTensors, ex: &Experts, e: usize) -> io::Result<Vec<u8>> {
+    let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+    if let Some(q) = q3_store() {
+        let mut b = vec![0u8; total];
+        q.read_at(ex.layer, e, &mut b)?;
+        return Ok(b);
+    }
+    let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
+    let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
+    let mut b = vec![0u8; total];
+    st.read_raw_at(&ex.w13, (e * p13) as u64, &mut b[..p13])?;
+    st.read_raw_at(&format!("{}_scale", ex.w13), (e * s13) as u64, &mut b[o_s13..o_s13 + s13])?;
+    st.read_raw_at(&ex.w2, (e * p2) as u64, &mut b[o_p2..o_p2 + p2])?;
+    st.read_raw_at(&format!("{}_scale", ex.w2), (e * s2) as u64, &mut b[o_s2..o_s2 + s2])?;
+    Ok(b)
+}
+
+/// Decode read-ahead: reader threads fetch predicted experts from the
+/// checkpoint into a small bounded set of blobs, which a later miss takes
+/// instead of reading. Only the disk / page-cache read is hidden; the copy to
+/// the card still happens at the miss.
+pub struct Prefetch {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<(usize, usize)>>>,
+    shared: Arc<PfShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct PfShared {
+    /// Signalled when a read lands.
+    landed: std::sync::Condvar,
+    ready: std::sync::Mutex<(std::collections::HashMap<(usize, usize), Vec<u8>>, std::collections::VecDeque<(usize, usize)>)>,
+    pending: std::sync::Mutex<std::collections::HashSet<(usize, usize)>>,
+    issued: std::sync::atomic::AtomicU64,
+    used: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+/// Blobs held at most (about 5-8 MB each).
+const PREFETCH_CAP: usize = 48;
+
+impl Prefetch {
+    pub(crate) fn new(st: Arc<SafeTensors>, specs: Vec<Experts>) -> Prefetch {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let shared = Arc::new(PfShared::default());
+        let specs = Arc::new(specs);
+        let workers = (0..4)
+            .map(|_| {
+                let (rx, shared, st, specs) = (rx.clone(), shared.clone(), st.clone(), specs.clone());
+                std::thread::spawn(move || loop {
+                    let job = { rx.lock().expect("prefetch queue").recv() };
+                    let Ok((layer, e)) = job else { return };
+                    let blob = read_blob(&st, &specs[layer], e);
+                    if let Ok(b) = blob {
+                        let mut r = shared.ready.lock().expect("prefetch");
+                        if r.0.len() >= PREFETCH_CAP {
+                            if let Some(old) = r.1.pop_front() {
+                                if r.0.remove(&old).is_some() {
+                                    shared.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        r.0.insert((layer, e), b);
+                        r.1.push_back((layer, e));
+                    }
+                    // Pending ends after the blob is in `ready`, so a waiter
+                    // never sees neither.
+                    shared.pending.lock().expect("prefetch").remove(&(layer, e));
+                    shared.landed.notify_all();
+                })
+            })
+            .collect();
+        Prefetch { tx: std::sync::Mutex::new(Some(tx)), shared, workers }
+    }
+
+    pub(crate) fn request(&self, layer: usize, e: usize) {
+        if self.shared.ready.lock().expect("prefetch").0.contains_key(&(layer, e)) {
+            return;
+        }
+        if !self.shared.pending.lock().expect("prefetch").insert((layer, e)) {
+            return;
+        }
+        if let Some(tx) = self.tx.lock().expect("prefetch").as_ref() {
+            if tx.send((layer, e)).is_ok() {
+                self.shared.issued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn take(&self, layer: usize, e: usize) -> Option<Vec<u8>> {
+        // A read still in flight is nearer done than a fresh one: wait for it
+        // (bounded) rather than read the same bytes twice.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            let pending = self.shared.pending.lock().expect("prefetch");
+            if !pending.contains(&(layer, e)) {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = self.shared.landed.wait_timeout(pending, left).expect("prefetch");
+        }
+        let mut r = self.shared.ready.lock().expect("prefetch");
+        let b = r.0.remove(&(layer, e))?;
+        r.1.retain(|k| *k != (layer, e));
+        self.shared.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(b)
+    }
+
+    pub(crate) fn stats(&self) -> (u64, u64, u64) {
+        let g = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+        (g(&self.shared.issued), g(&self.shared.used), g(&self.shared.dropped))
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.tx.lock().expect("prefetch").take();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}

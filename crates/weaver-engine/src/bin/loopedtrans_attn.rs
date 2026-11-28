@@ -1,6 +1,6 @@
 //! Time the Inkling attention kernel on synthetic KV, without a checkpoint.
 //!
-//!     cargo run --release -p weaver-engine --bin ink_attn_bench -- [--span 8192] [--reps 20]
+//!     cargo run --release -p weaver-engine --bin loopedtrans_attn -- [--span 8192] [--reps 20]
 //!
 //! Geometry is Inkling-2-Mini's: 24 heads, 8 KV heads, head_dim 128, d_rel 16,
 //! relative extent 1024. `--window 1024` measures a local layer. `--gap MS`
@@ -37,18 +37,14 @@ fn main() {
     for &span in &spans {
         let cap = if window > 0 { (window + 1024).min(span) } else { span };
         let rows = cap.min(span);
-        let mut kh = vec![0u16; rows * kv];
-        let mut vh = vec![0u16; rows * kv];
-        for (i, x) in kh.iter_mut().enumerate() {
-            *x = weaver_engine::math::f32_to_f16(((i * 7919) % 2001) as f32 * 1e-3 - 1.0);
-        }
-        for (i, x) in vh.iter_mut().enumerate() {
-            *x = weaver_engine::math::f32_to_f16(((i * 6151) % 2001) as f32 * 1e-3 - 1.0);
-        }
+        let half = |k: usize, v: usize| -> Vec<u8> {
+            (0..rows * kv).flat_map(|i| weaver_engine::math::f32_to_f16(((i * k + v) % 2001) as f32 * 1e-3 - 1.0).to_le_bytes()).collect()
+        };
+        let (kh, vh) = (half(7919, 0), half(6151, 7));
         let kd = weaver_engine::gpu::alloc(rows * kv * 2).expect("k");
         let vd = weaver_engine::gpu::alloc(rows * kv * 2).expect("v");
-        assert!(weaver_engine::gpu::ink_kv_put(kd, &kh));
-        assert!(weaver_engine::gpu::ink_kv_put(vd, &vh));
+        assert!(weaver_engine::gpu::loop_kv_put(kd, &kh));
+        assert!(weaver_engine::gpu::loop_kv_put(vd, &vh));
 
         let q: Vec<f32> = (0..h * hd).map(|i| ((i * 131) % 97) as f32 * 0.01).collect();
         let r: Vec<f32> = (0..h * dr).map(|i| ((i * 71) % 41) as f32 * 0.01).collect();
@@ -57,14 +53,14 @@ fn main() {
             *s = -((i % 5) as f32);
         }
         let mut ctx = vec![0.0f32; h * hd];
-        let geom = [h, kvh, hd, dr, ext, window, cap, rows - 1, 0];
+        let geom = [h, kvh, hd, dr, ext, window, cap, rows - 1, 0, 0];
         let mut best = f64::INFINITY;
         let mut tot = 0.0;
         for _ in 0..reps {
             let t = Instant::now();
-            let ok = weaver_engine::gpu::ink_attn(&q, &r, &sink, kd, vd, tdev, 1, geom, (hd as f32).powf(-0.5), &mut ctx);
+            let ok = weaver_engine::gpu::loop_attn(&q, &r, &sink, kd, vd, tdev, 1, geom, (hd as f32).powf(-0.5), &mut ctx);
             let ms = t.elapsed().as_secs_f64() * 1e3;
-            assert!(ok, "rc {}", weaver_engine::gpu::ink_attn_rc());
+            assert!(ok, "rc {}", weaver_engine::gpu::loop_attn_rc());
             best = best.min(ms);
             tot += ms;
             if gap > 0 {

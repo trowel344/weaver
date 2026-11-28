@@ -23,7 +23,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::ffi::{
     wg_gemm_bf16, wg_gemm_q4, wg_gemv, wg_gemv_bf16, wg_gemv_q4, wg_gemv_q4_batch,
-    wg_gemv_q4_batch_x,
+    wg_gemv_q4_batch_x, wg_gemv_q4_many,
 };
 use super::mirror::{lookup, lookup_f32, mirror, mirror_b, upload};
 use super::prof::{prof_add, PROF_BATCH, PROF_BATCH_X, PROF_BF16, PROF_F32, PROF_Q4_DENSE, PROF_Q4_EXPERT};
@@ -462,6 +462,56 @@ pub fn q4_matvec_bf16(w: &[u16], rows: usize, cols: usize, x: &[f32], out: &mut 
         }
         _ => false,
     }
+}
+
+/// `out = W_i * x` for a group of 4-bit weights that share one input, written
+/// back to back: one staging copy and one readback for the group. False when
+/// any weight is not registered at 4 bits (the caller falls back to `mm`).
+pub fn q4_matvec_many_bf16(items: &[(&[u16], usize, usize)], x: &[f32], out: &mut [f32]) -> bool {
+    let n = items.len();
+    if n < 2 || !super::init() {
+        return false;
+    }
+    let (mut q, mut s, mut rows) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let (mut cols, mut group, mut total) = (0usize, 0usize, 0usize);
+    for (i, &(w, r, c)) in items.iter().enumerate() {
+        let dev = {
+            let m = q4_map().lock().expect("q4 lock");
+            m.get(&(w.as_ptr() as usize, w.len())).copied()
+        };
+        let Some(d) = dev else { return false };
+        if d.rows != r || d.cols != c || c == 0 {
+            return false;
+        }
+        if i == 0 {
+            cols = c;
+            group = d.group;
+        } else if c != cols || d.group != group {
+            return false;
+        }
+        q.push(d.q);
+        s.push(d.s);
+        rows.push(r as i32);
+        total += r;
+    }
+    if total != out.len() || x.len() != cols {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    let rc = unsafe {
+        wg_gemv_q4_many(
+            n as i32,
+            q.as_ptr(),
+            s.as_ptr(),
+            rows.as_ptr(),
+            cols as i32,
+            group.trailing_zeros() as i32,
+            x.as_ptr(),
+            out.as_mut_ptr(),
+        )
+    };
+    prof_add(PROF_Q4_DENSE, t0.elapsed().as_nanos() as u64, total);
+    rc == 0
 }
 
 /// Release every 4-bit dense tensor the device holds.

@@ -323,7 +323,7 @@ pub fn dense_forward(m: &DenseMlp, x: &[f32]) -> Vec<f32> {
 
 /// Rows at the end of a prefill chunk whose routing seeds the post-prefill
 /// re-warm ([`ExpertSource::note_recent`]).
-const REWARM_TAIL: usize = 32;
+const REWARM_TAIL: usize = 128;
 
 /// Rows from which a MoE layer prefetches the next layer's experts whole:
 /// `WEAVER_PREFILL_LOOKAHEAD_MIN`, default 1024 (0 turns it off). At 1024 rows

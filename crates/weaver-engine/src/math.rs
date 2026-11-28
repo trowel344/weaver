@@ -312,6 +312,37 @@ pub fn rope_inplace_yarn(
 /// GPTQ checkpoint uses, which is why a GPTQ payload can be carried here without
 /// a single weight being re-rounded.
 ///
+/// Drop the resident pages of an allocation without unmapping it.
+///
+/// Interior pages only: the first and last can share a page with allocator
+/// metadata, and zeroing that would corrupt the heap. The caller must never
+/// read the bytes again. Returns the bytes dropped.
+fn drop_pages(ptr: usize, len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let page = 4096usize;
+    let start = (ptr + page - 1) & !(page - 1);
+    let end = (ptr + len) & !(page - 1);
+    if end <= start {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        // SAFETY: `start..end` is a page-aligned range inside the allocation.
+        // The mapping stays; only the backing pages are dropped.
+        let ok = unsafe { madvise(start as *mut core::ffi::c_void, end - start, MADV_DONTNEED) } == 0;
+        if ok {
+            return (end - start) as u64;
+        }
+    }
+    0
+}
+
 /// The device copy is uploaded once and kept: `gpu::alloc` plus `gpu::copy_in`
 /// are the same two calls the pager makes for an expert blob, and the same
 /// `gpu::q4_gemv` kernel reads it. Nothing here re-quantizes anything — the
@@ -409,6 +440,19 @@ impl Q4Weight {
         }
         *g = Some((dq, ds));
         Some((dq, ds))
+    }
+
+    /// Drop the host nibbles and scales once the device copy exists. The
+    /// device lookup checks its cached pointers before the host payload, so a
+    /// released host copy still serves every GPU matvec.
+    pub fn release_host_pages(&self) -> u64 {
+        let uploaded = self.dev.lock().map(|g| g.is_some()).unwrap_or(false);
+        if !uploaded {
+            return 0;
+        }
+        let mut freed = drop_pages(self.q.as_ptr() as usize, self.q.len());
+        freed += drop_pages(self.s.as_ptr() as usize, self.s.len() * 4);
+        freed
     }
 
     /// Expand one row back to f32, in the natural column order.
@@ -643,6 +687,21 @@ impl W {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Drop the resident pages of a host copy whose 4-bit device mirror is
+    /// already registered. The q4 map is keyed by this allocation's address,
+    /// so the virtual range must stay; only the pages go. Interior pages only:
+    /// the first and last can share a page with allocator metadata.
+    ///
+    /// Returns the bytes released. The host bytes must not be read again; the
+    /// GPU path resolves the device payload from the address.
+    pub fn release_host_pages(&self) -> u64 {
+        match self {
+            W::F32(v) => drop_pages(v.as_ptr() as usize, v.len() * 4),
+            W::Bf16(v) => drop_pages(v.as_ptr() as usize, v.len() * 2),
+            W::Q4(q) => q.release_host_pages(),
+        }
     }
 
     pub fn as_f32(&self) -> Option<&[f32]> {

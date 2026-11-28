@@ -455,6 +455,32 @@ impl Model {
                 n.set(n.get() + 1);
             }
         };
+        // A projection that `WEAVER_DENSE_Q4` is about to register at 4 bits is
+        // not mirrored at bf16 first. The mirror would hold the whole dense half
+        // on the card and then be freed, so on a dense half larger than the card
+        // (a 100B-class model) the upload fills VRAM and the 4-bit copy has
+        // nowhere to go. Skipping it costs nothing: the host weights are what
+        // the registration reads.
+        let q4_direct = std::env::var("WEAVER_DENSE_Q4").map(|v| v == "1").unwrap_or(false)
+            && std::env::var("WEAVER_DENSE_UPLOAD").map_or(true, |v| v == "0");
+        let head_bits = std::env::var("WEAVER_HEAD_BITS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        // Only the projections `shed_dense_to_q4` registers are skipped. The
+        // ones it leaves at full width (MLA's low-rank pair, GDN's `in_b`/`in_a`,
+        // a head kept at `WEAVER_HEAD_BITS=0`) still need their bf16 mirror, or
+        // the device engine refuses the model.
+        let proj = |w: &W| {
+            if !q4_direct {
+                up(w);
+            }
+        };
+        let head = |w: &W| {
+            if !q4_direct || head_bits != 4 {
+                up(w);
+            }
+        };
         // Untied: `embed` is a row lookup (`embed.row_into`), so at batch 1 it
         // costs one 4 KB copy per token and never a matvec — keeping it on the
         // host turns 1.02 GB of VRAM into expert cache, which at this model's
@@ -467,10 +493,10 @@ impl Model {
         // would cost VRAM for nothing.
         let head_separate = !self.lm_head.is_empty();
         if !host_embed && !(self.tied && head_separate) {
-            up(&self.embed);
+            head(&self.embed);
         }
         if !self.tied {
-            up(&self.lm_head);
+            head(&self.lm_head);
         }
         // Tied head: no second tensor and no alias to register. `forward` hands
         // `embed` to the projection, so the pointer-keyed device map already finds
@@ -481,10 +507,10 @@ impl Model {
             // device; uploading them only cost VRAM and load time.
             match &l.attn {
                 Attn::Gqa(g) => {
-                    up(&g.q);
-                    up(&g.k);
-                    up(&g.v);
-                    up(&g.o);
+                    proj(&g.q);
+                    proj(&g.k);
+                    proj(&g.v);
+                    proj(&g.o);
                     for opt in [&g.q_b, &g.k_b, &g.v_b, &g.q_norm, &g.k_norm] {
                         if let Some(w) = opt {
                             upv(w);
@@ -501,27 +527,27 @@ impl Model {
                     up(&m.o);
                 }
                 Attn::Gdn(d) => {
-                    up(&d.in_qkv);
-                    up(&d.in_z);
+                    proj(&d.in_qkv);
+                    proj(&d.in_z);
                     up(&d.in_b);
                     up(&d.in_a);
-                    up(&d.out_proj);
+                    proj(&d.out_proj);
                     // conv taps, A_log, dt_bias and the gated norm are read
                     // host-side per token; they stay where they are.
                 }
             }
             match &l.mlp {
                 Mlp::Dense(d) => {
-                    up(&d.gate);
-                    up(&d.up);
-                    up(&d.down);
+                    proj(&d.gate);
+                    proj(&d.up);
+                    proj(&d.down);
                 }
                 Mlp::Moe(p) => {
                     upv(&p.gate);
                     if let Some(s) = &p.shared {
-                        up(&s.gate);
-                        up(&s.up);
-                        up(&s.down);
+                        proj(&s.gate);
+                        proj(&s.up);
+                        proj(&s.down);
                     }
                 }
             }
@@ -663,6 +689,55 @@ impl Model {
             }
         }
         (n.get(), before)
+    }
+
+    /// Drop host pages of the dense projections once their 4-bit device copies
+    /// are registered. The GPU path resolves those copies from the allocation's
+    /// address, so the virtual range must stay, but the bytes are dead. The
+    /// embedding and logits head stay: the token lookup reads them on the host.
+    ///
+    /// This is how the RAM the dense half occupied becomes expert-cache slots.
+    /// Returns the bytes released.
+    pub fn release_host_pages(&self) -> u64 {
+        let mut freed = 0u64;
+        let mut rel = |w: &W| freed += w.release_host_pages();
+        for l in &self.layers {
+            match &l.attn {
+                Attn::Gqa(g) => {
+                    rel(&g.q);
+                    rel(&g.k);
+                    rel(&g.v);
+                    rel(&g.o);
+                }
+                Attn::Gdn(d) => {
+                    rel(&d.in_qkv);
+                    rel(&d.in_z);
+                    rel(&d.out_proj);
+                }
+                Attn::Mla(m) => {
+                    rel(&m.q_a);
+                    rel(&m.q_b);
+                    rel(&m.kv_a);
+                    rel(&m.kv_b);
+                    rel(&m.o);
+                }
+            }
+            match &l.mlp {
+                Mlp::Dense(d) => {
+                    rel(&d.gate);
+                    rel(&d.up);
+                    rel(&d.down);
+                }
+                Mlp::Moe(p) => {
+                    if let Some(s) = &p.shared {
+                        rel(&s.gate);
+                        rel(&s.up);
+                        rel(&s.down);
+                    }
+                }
+            }
+        }
+        freed
     }
 
     /// Whether the dense half already carries a 4-bit payload.
@@ -1060,11 +1135,27 @@ impl Model {
             last
         };
         // A prefill borrowed staging VRAM; decode wants it back for the KV
-        // mirror. Decode steps themselves never take it.
-        if tokens.len() >= crate::gpu::prefill_min_rows() {
+        // mirror. Decode steps themselves never take it. An agent's appended
+        // turn is a prefill too: it can be short (a new user message) and still
+        // routes to nearly every expert of every layer, so it evicts the decode
+        // hot set. Re-warm from its tail here rather than leaving the next
+        // decode to start cold. One-row decode steps stay below the threshold.
+        if tokens.len() >= PREFILL_END_MIN {
             experts.prefill_end();
             crate::gpu::prefill_release();
             crate::pftrace::dump();
+            // With WEAVER_PROF=1, the device categories prefill used: a dense
+            // MLP that fell back to the host shows up as an empty q4_dense and
+            // a wall time that nothing else accounts for.
+            if std::env::var("WEAVER_PROF").map(|v| v == "1").unwrap_or(false) {
+                let t = crate::gpu::prof_totals();
+                let names = crate::gpu::prof_names();
+                let mut line = String::from("PROF prefill");
+                for (i, name) in names.iter().enumerate().take(t.len()) {
+                    line += &format!(" {name}={}ms/{}calls", t[i].0 / 1_000_000, t[i].1);
+                }
+                eprintln!("{line}");
+            }
         }
         last
     }
@@ -1746,6 +1837,11 @@ static RS_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 pub fn device_resident_chunks() -> u64 {
     RS_CHUNKS.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Rows from which a forward is treated as a prefill for the expert cache's
+/// post-prefill re-warm. One row is a decode step; an agent's appended turn is
+/// usually tens to thousands and should re-warm before decoding continues.
+const PREFILL_END_MIN: usize = 8;
 
 /// Tokens per prefill chunk: `WEAVER_PREFILL_CHUNK`, default 4096.
 ///

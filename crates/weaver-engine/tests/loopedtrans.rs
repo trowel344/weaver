@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use weaver_engine::inkling::{InkConfig, InkModel};
+use weaver_engine::loopedtrans::{LoopConfig, LoopModel};
 
 fn read_ref(path: &Path) -> Option<(usize, usize, Vec<f32>)> {
     let b = std::fs::read(path).ok()?;
@@ -42,7 +42,7 @@ fn fixture(family: &str) -> Option<(PathBuf, usize, usize, Vec<f32>)> {
 /// Compare every position; `tol` is relative to the row's largest logit.
 /// Returns the worst relative error and the number of argmax disagreements
 /// that are not near-ties.
-fn compare(family: &str, how: &str, m: &InkModel, got: &[Vec<f32>], want: &[f32], v: usize, tol: f32) -> f32 {
+fn compare(family: &str, how: &str, m: &LoopModel, got: &[Vec<f32>], want: &[f32], v: usize, tol: f32) -> f32 {
     let u = m.cfg.unpadded_vocab;
     let mut worst = 0.0f32;
     for (p, g) in got.iter().enumerate() {
@@ -63,12 +63,12 @@ fn compare(family: &str, how: &str, m: &InkModel, got: &[Vec<f32>], want: &[f32]
     worst
 }
 
-fn decode(m: &InkModel, ids: &[u32]) -> Vec<Vec<f32>> {
+fn decode(m: &LoopModel, ids: &[u32]) -> Vec<Vec<f32>> {
     let mut st = m.new_state(256);
     ids.iter().map(|&id| m.step(&mut st, id, true).expect("step").expect("scores")).collect()
 }
 
-fn prefill(m: &InkModel, ids: &[u32], chunk: usize) -> Vec<Vec<f32>> {
+fn prefill(m: &LoopModel, ids: &[u32], chunk: usize) -> Vec<Vec<f32>> {
     let mut st = m.new_state(256);
     m.forward_chunked(&mut st, ids, true, chunk).expect("forward")
 }
@@ -78,7 +78,7 @@ fn check(family: &str) {
     let ids = ids();
     assert_eq!(t, ids.len(), "{family}: reference covers a different sequence");
     // The host path is f32 throughout: tight.
-    let host = InkModel::load_opts(&dir, false).expect("load");
+    let host = LoopModel::load_opts(&dir, false).expect("load");
     compare(family, "host decode", &host, &decode(&host, &ids), &want, v, 2e-3);
     compare(family, "host prefill, chunks of 13", &host, &prefill(&host, &ids, 13), &want, v, 2e-3);
     // Decode after a prefill: the prefill's state must be the decode's state.
@@ -91,19 +91,19 @@ fn check(family: &str) {
     drop(host);
     // The card stores K and V at f16 and runs batched projections as the
     // tensor-core GEMM (fp16 activations). Each kernel is checked for exactness
-    // directly against the host on synthetic data (`inkling::tests`:
+    // directly against the host on synthetic data (`loopedtrans::tests`:
     // attention to 4e-7, every projection shape); here the whole model on the
     // card is checked against the f32 reference with a bound for that storage
     // (on this random-weight fixture f16 KV alone moves the scores ~2%, and
     // tiny summation-order differences amplify to ~1%; on the real checkpoint
     // the same paths give PPL within 0.2% of decode).
-    if std::env::var_os("WEAVER_INK_EXPERT_MIB").is_none() {
-        std::env::set_var("WEAVER_INK_EXPERT_MIB", "96");
+    if std::env::var_os("WEAVER_LOOP_EXPERT_MIB").is_none() {
+        std::env::set_var("WEAVER_LOOP_EXPERT_MIB", "96");
     }
     // These are exactness checks: the bf16 dense half, not the default 4-bit
     // one (whose cost is measured on the real checkpoint, +1.55% PPL).
-    std::env::set_var("WEAVER_INK_DENSE_Q4", "0");
-    let gpu = InkModel::load_opts(&dir, true).expect("load");
+    std::env::set_var("WEAVER_LOOP_DENSE_Q4", "0");
+    let gpu = LoopModel::load_opts(&dir, true).expect("load");
     if !gpu.on_gpu() {
         eprintln!("{family}: no GPU; card checks skipped");
         return;
@@ -129,5 +129,5 @@ fn looped_depth_mixed_matches_reference() {
 #[test]
 fn config_recognises_the_family_by_its_fields() {
     let j = weaver_model::json::Json::parse(r#"{"text_config":{"hidden_size":8}}"#).unwrap();
-    assert!(InkConfig::from_json(&j).unwrap().is_none(), "a config without depth blocks is another family");
+    assert!(LoopConfig::from_json(&j).unwrap().is_none(), "a config without depth blocks is another family");
 }

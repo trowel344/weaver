@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::cfg::{ArchConfig, AttnKind};
@@ -34,8 +35,6 @@ const BACKDROP: &str = "\x1b[48;2;5;6;7m";
 const PANEL: &str = "\x1b[48;2;11;12;14m";
 const PANEL_SOFT: &str = "\x1b[48;2;9;10;12m";
 const PANEL_RAISED: &str = "\x1b[48;2;20;22;25m";
-/// A user turn's card: a step above the backdrop, a step below a pane.
-const CARD: &str = "\x1b[48;2;8;9;11m";
 const BORDER: &str = "\x1b[38;2;38;47;55m";
 const BORDER_LIT: &str = "\x1b[38;2;76;108;130m";
 const ACCENT: &str = "\x1b[38;2;101;141;166m";
@@ -43,7 +42,6 @@ const ACCENT_BOLD: &str = "\x1b[1m\x1b[38;2;141;181;204m";
 const TEAL: &str = "\x1b[38;2;138;175;192m";
 const GREEN: &str = "\x1b[38;2;126;168;141m";
 const RED: &str = "\x1b[38;2;200;138;128m";
-const AMBER: &str = "\x1b[38;2;196;168;120m";
 const GRAY: &str = "\x1b[38;2;156;166;172m";
 const FAINT: &str = "\x1b[38;2;94;105;112m";
 const TEXT: &str = "\x1b[38;2;227;231;233m";
@@ -54,6 +52,10 @@ const LABEL: &str = "\x1b[1m\x1b[38;2;107;117;124m";
 /// Code and table rows: a cool tint that separates model-formatted blocks from
 /// prose without the weight of a background fill.
 const CODE: &str = "\x1b[38;2;160;190;205m";
+/// Emphasis: italic in the prose colour, so it never outshines the text.
+const ITALIC: &str = "\x1b[3m\x1b[38;2;227;231;233m";
+/// A link's label: underlined accent. The URL follows it in [`FAINT`].
+const LINK: &str = "\x1b[4m\x1b[38;2;141;181;204m";
 const CURSOR: &str = "\x1b[7m";
 const SEL_BG: &str = PANEL_RAISED;
 
@@ -66,7 +68,6 @@ type Ink = ((u8, u8, u8), (u8, u8, u8));
 const RAIL_TOP: Ink = ((76, 108, 130), (141, 181, 204));
 const RAIL_MID: Ink = ((74, 80, 86), (142, 148, 154));
 const RAIL_END: Ink = ((26, 29, 32), (50, 54, 58));
-const RAIL_HOT: (&str, &str) = ("\x1b[38;2;76;108;130m", "\x1b[38;2;141;181;204m");
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -202,6 +203,9 @@ struct Input {
     stdin: io::Stdin,
     buf: Vec<u8>,
     esc_at: Option<Instant>,
+    /// Keys read while a reply was streaming, handed back in order so typed
+    /// ahead input is not swallowed by the cancel check.
+    pushback: Vec<Key>,
 }
 
 impl Input {
@@ -210,11 +214,40 @@ impl Input {
             stdin: io::stdin(),
             buf: Vec::new(),
             esc_at: None,
+            pushback: Vec::new(),
+        }
+    }
+
+    /// Hand a key back to the next [`read_key`](Self::read_key).
+    fn unread(&mut self, key: Key) {
+        self.pushback.push(key);
+    }
+
+    /// Take a key that is already waiting, without sleeping for one. Raw mode
+    /// is `min 0 time 0`, so the read returns as soon as the queue is empty.
+    fn poll(&mut self) -> Option<Key> {
+        if !self.pushback.is_empty() {
+            return Some(self.pushback.remove(0));
+        }
+        loop {
+            if let Some(key) = self.next_key() {
+                return Some(key);
+            }
+            let mut tmp = [0u8; 1];
+            match self.stdin.read(&mut tmp) {
+                Ok(0) => return None,
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
         }
     }
 
     /// Read one key. `Some(Duration::ZERO)` is a non-blocking poll.
     fn read_key(&mut self, timeout: Option<Duration>) -> Option<Key> {
+        if !self.pushback.is_empty() {
+            return Some(self.pushback.remove(0));
+        }
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             if let Some(key) = self.next_key() {
@@ -487,6 +520,16 @@ impl Canvas {
     }
 
     fn render(&self) -> Result<(), String> {
+        let out = self.frame();
+        let mut stdout = io::stdout();
+        stdout
+            .write_all(out.as_bytes())
+            .and_then(|_| stdout.flush())
+            .map_err(|e| e.to_string())
+    }
+
+    /// One repaint, as the bytes that go to the terminal.
+    fn frame(&self) -> String {
         let mut out = String::with_capacity(self.w * self.h + 128);
         // Absolute rows instead of CR/LF: a row that fills the last cell can
         // leave a terminal in a pending-wrap state, and some terminals scroll
@@ -512,16 +555,16 @@ impl Canvas {
             let tail = self.w.saturating_sub(line.width);
             if tail > 0 {
                 out.push_str(&" ".repeat(tail));
+                // Erase only when cells are left over. On a row that already
+                // fills the width the cursor sits in the last column with a
+                // wrap pending, and an erase there eats that final cell (the
+                // corner of a full-width bar or a right-aligned measurement).
+                out.push_str("\x1b[K");
             }
-            out.push_str("\x1b[K");
             out.push_str(RESET);
         }
         out.push_str("\x1b[J\x1b[?2026l");
-        let mut stdout = io::stdout();
-        stdout
-            .write_all(out.as_bytes())
-            .and_then(|_| stdout.flush())
-            .map_err(|e| e.to_string())
+        out
     }
 }
 
@@ -3171,7 +3214,7 @@ fn runnable(dir: &Path, packed: bool) -> Result<(), String> {
 fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
     // The depth-mixed family (Inkling 2) has its own config shape and decoder;
     // `ArchConfig` does not parse it, and should not have to.
-    if let Ok(Some(c)) = crate::inkling::InkConfig::from_dir(dir) {
+    if let Ok(Some(c)) = crate::loopedtrans::LoopConfig::from_dir(dir) {
         // Attention is GQA; the MLP is experts only, so the dense backbone is
         // the projections plus the embedding table.
         let h = c.hidden as f64;
@@ -3328,7 +3371,6 @@ fn selected_model(opts: &Opts, models: &[ModelEntry]) -> usize {
 
 struct ChatMeta {
     name: String,
-    device: &'static str,
     ctx: usize,
     thinking: bool,
 }
@@ -3349,19 +3391,41 @@ struct ChatMessage {
 }
 
 struct ChatLine {
+    /// A marker drawn before the text in its own style: `❯` for the user's
+    /// turn, `▏` down the side of the model's reasoning.
+    lead: Option<(&'static str, &'static str)>,
     text: String,
     style: &'static str,
-    /// Row background: `BACKDROP` for prose, `PANEL` for a user turn's card.
-    bg: &'static str,
+    /// Prose gets inline `code` and **bold** runs; code rows stay literal.
+    rich: bool,
 }
 
 impl ChatLine {
-    fn new(text: impl Into<String>, style: &'static str) -> ChatLine {
-        ChatLine { text: text.into(), style, bg: BACKDROP }
+    fn plain(text: impl Into<String>, style: &'static str) -> ChatLine {
+        ChatLine { lead: None, text: text.into(), style, rich: false }
     }
 
-    fn card(text: impl Into<String>, style: &'static str) -> ChatLine {
-        ChatLine { text: text.into(), style, bg: CARD }
+    fn rich(text: impl Into<String>, style: &'static str) -> ChatLine {
+        ChatLine { lead: None, text: text.into(), style, rich: true }
+    }
+
+    fn marked(
+        glyph: &'static str,
+        glyph_style: &'static str,
+        text: impl Into<String>,
+        style: &'static str,
+    ) -> ChatLine {
+        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: false }
+    }
+
+    /// A marked row that still gets inline `code` / **bold** runs.
+    fn marked_rich(
+        glyph: &'static str,
+        glyph_style: &'static str,
+        text: impl Into<String>,
+        style: &'static str,
+    ) -> ChatLine {
+        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: true }
     }
 }
 
@@ -3374,12 +3438,17 @@ struct Chat {
     show_thinking: bool,
     /// When generation started, for the spinner and elapsed clock.
     streaming_since: Option<Instant>,
+    /// When each transcript row first appeared, for the fade-in.
+    fade: Vec<Instant>,
 }
 
 #[derive(Clone, Copy)]
 struct ChatLayout {
     page_w: usize,
     x: usize,
+    /// The composer bar is docked to the terminal, so it spans every cell
+    /// even when the conversation column is held to a readable width.
+    bar_w: usize,
     chat_y: usize,
     chat_h: usize,
     input_gap_y: usize,
@@ -3393,10 +3462,11 @@ fn chat_layout(w: usize, h: usize) -> ChatLayout {
     let footer_y = h.saturating_sub(2);
     let input_y = footer_y.saturating_sub(2);
     let input_gap_y = input_y.saturating_sub(1);
-    let chat_y = 4;
+    let chat_y = 3;
     ChatLayout {
         page_w,
         x,
+        bar_w: w,
         chat_y,
         chat_h: input_gap_y.saturating_sub(chat_y + 1),
         input_gap_y,
@@ -3415,13 +3485,13 @@ impl Chat {
             streaming: false,
             show_thinking: true,
             streaming_since: None,
+            fade: Vec::new(),
         }
     }
 
     fn run(session: &mut Session, input: &mut Input) -> Result<(), String> {
         let meta = ChatMeta {
             name: session.name.clone(),
-            device: if session.on_gpu { "GPU" } else { "CPU" },
             ctx: session.max_ctx,
             thinking: session.thinking,
         };
@@ -3434,6 +3504,8 @@ impl Chat {
                 let now = Terminal::size();
                 if now != size {
                     size = now;
+                    chat.render(&meta, size.0, size.1, None)?;
+                } else if chat.fading() {
                     chat.render(&meta, size.0, size.1, None)?;
                 }
                 continue;
@@ -3461,7 +3533,7 @@ impl Chat {
                                 &format!("Unknown command {text}; try /help"),
                                 true,
                             ),
-                            _ => chat.send(session, &meta, text, size.0, size.1)?,
+                            _ => chat.send(session, input, &meta, text, size.0, size.1)?,
                         }
                     }
                 }
@@ -3528,6 +3600,7 @@ impl Chat {
     fn send(
         &mut self,
         session: &mut Session,
+        input: &mut Input,
         meta: &ChatMeta,
         text: String,
         w: usize,
@@ -3547,8 +3620,18 @@ impl Chat {
         let mut reasoning = String::new();
         self.render(meta, w, h, Some(("", "")))?;
         let mut last_paint = Instant::now();
+        let cancel = session.cancel.clone();
         let result = {
             let mut sink = |kind: StreamKind, chunk: &str| {
+                // Esc and Ctrl-C stop the reply at the next token. Any other
+                // key read here is put back, so typing ahead still lands in
+                // the composer once the turn ends.
+                while let Some(key) = input.poll() {
+                    match key {
+                        Key::Esc | Key::CtrlC => cancel.store(true, Ordering::Relaxed),
+                        key => input.unread(key),
+                    }
+                }
                 match kind {
                     StreamKind::Thinking => reasoning.push_str(chunk),
                     StreamKind::Answer => answer.push_str(chunk),
@@ -3609,6 +3692,15 @@ impl Chat {
         self.render(meta, w, h, None)
     }
 
+    /// True while a row is still fading in, so the idle loop paints again
+    /// instead of leaving the newest text dim until the next keystroke.
+    fn fading(&self) -> bool {
+        let now = Instant::now();
+        self.fade
+            .iter()
+            .any(|t| now.saturating_duration_since(*t) < FADE)
+    }
+
     fn clamp_scroll(&mut self, w: usize, h: usize) {
         if w < MIN_COLS || h < MIN_ROWS {
             return;
@@ -3619,97 +3711,111 @@ impl Chat {
     }
 
     fn transcript(&self, width: usize, stream: Option<(&str, &str)>) -> Vec<ChatLine> {
-        let body_w = width.saturating_sub(2).max(1);
+        let width = width.max(4);
         let mut out = Vec::new();
-
-        // The empty state is drawn by `render`, which knows the model meta.
-        if self.messages.is_empty() && stream.is_none() {
-            return out;
-        }
 
         for (i, message) in self.messages.iter().enumerate() {
             if i > 0 {
-                out.push(ChatLine::new("", TEXT));
-            }
-            // A user turn is a card: a soft panel behind the label and prose
-            // gives the eye an anchor when reading back a long conversation.
-            let card = message.role == ChatRole::User;
-            let mut push = |text: String, style: &'static str| {
-                out.push(if card {
-                    ChatLine::card(text, style)
-                } else {
-                    ChatLine::new(text, style)
-                });
-            };
-            if card {
-                push(String::new(), TEXT);
+                out.push(ChatLine::plain("", TEXT));
             }
 
+            // Reasoning sits in a quiet gutter of its own: a faint bar down the
+            // left, the text a step dimmer than an answer. No heading, so it
+            // reads as an aside rather than a second voice.
             if let Some(thinking) = &message.thinking {
                 if self.show_thinking {
-                    push("REASONING".to_string(), LABEL);
                     let text = thinking.trim_start_matches(['\n', '\r']);
-                    for line in wrap_chat(text, body_w) {
-                        push(format!("  {line}"), GRAY);
+                    for line in wrap_chat(text, width.saturating_sub(2)) {
+                        out.push(ChatLine::marked("▏ ", FAINT, line, GRAY));
                     }
                     if !message.text.is_empty() {
-                        push(String::new(), TEXT);
+                        out.push(ChatLine::plain("", TEXT));
                     }
                 } else {
-                    push(
+                    out.push(ChatLine::marked(
+                        "▏ ",
+                        FAINT,
                         format!(
-                            "REASONING · {} chars · ctrl-t",
+                            "reasoning · {} chars · ctrl-t",
                             with_commas(thinking.chars().count())
                         ),
                         FAINT,
-                    );
+                    ));
                 }
             }
 
-            let (label, label_style, body_style) = match message.role {
-                ChatRole::User => ("YOU", ACCENT_BOLD, TEXT),
-                ChatRole::Assistant => ("WEAVER", TEXT_BOLD, TEXT),
-                ChatRole::Notice => ("NOTICE", LABEL, GRAY),
-                ChatRole::Error => ("ERROR", RED, RED),
-            };
-            push(label.to_string(), label_style);
-            for (line, code) in wrap_chat_styled(&message.text, body_w) {
-                push(format!("  {line}"), if code { CODE } else { body_style });
-            }
-            if card {
-                push(String::new(), TEXT);
+            match message.role {
+                // The arrow is the only mark a turn needs: it matches the
+                // composer, so the eye reads the exchange as one column.
+                ChatRole::User => {
+                    let rows = wrap_md(&message.text, width.saturating_sub(2));
+                    for (n, (line, md)) in rows.into_iter().enumerate() {
+                        let (glyph, glyph_style) = if n == 0 { ("❯ ", ACCENT_BOLD) } else { ("  ", FAINT) };
+                        let (style, rich) = md_ink(md, TEXT_BOLD);
+                        out.push(if rich {
+                            ChatLine::marked_rich(glyph, glyph_style, line, style)
+                        } else {
+                            ChatLine::marked(glyph, glyph_style, line, style)
+                        });
+                    }
+                }
+                ChatRole::Assistant => {
+                    for (line, md) in wrap_md(&message.text, width) {
+                        let (style, rich) = md_ink(md, TEXT);
+                        out.push(if rich {
+                            ChatLine::rich(line, style)
+                        } else {
+                            ChatLine::plain(line, style)
+                        });
+                    }
+                }
+                ChatRole::Notice => {
+                    for line in wrap_chat(&message.text, width) {
+                        out.push(ChatLine::plain(line, FAINT));
+                    }
+                }
+                ChatRole::Error => {
+                    let rows = wrap_chat(&message.text, width.saturating_sub(2));
+                    for (n, line) in rows.into_iter().enumerate() {
+                        out.push(ChatLine::marked(
+                            if n == 0 { "! " } else { "  " },
+                            RED,
+                            line,
+                            RED,
+                        ));
+                    }
+                }
             }
         }
 
         if let Some((thinking, answer)) = stream {
             if !self.messages.is_empty() {
-                out.push(ChatLine::new("", TEXT));
+                out.push(ChatLine::plain("", TEXT));
             }
             let thinking = thinking.trim_start_matches(['\n', '\r']);
             let answer = answer.trim_start_matches(['\n', '\r']);
             let thinking_shown = self.show_thinking && !thinking.is_empty();
 
             if thinking_shown {
-                out.push(ChatLine::new("REASONING", LABEL));
-                for line in wrap_chat(thinking, body_w) {
-                    out.push(ChatLine::new(format!("  {line}"), GRAY));
+                for line in wrap_chat(thinking, width.saturating_sub(2)) {
+                    out.push(ChatLine::marked("▏ ", FAINT, line, GRAY));
+                }
+                if !answer.is_empty() {
+                    out.push(ChatLine::plain("", TEXT));
                 }
             }
 
+            // No placeholder row: the composer already carries the spinner, so
+            // an empty answer is an empty column, not a "thinking…" label.
             if !answer.is_empty() {
-                if thinking_shown {
-                    out.push(ChatLine::new("", TEXT));
+                for (line, md) in wrap_md(answer, width) {
+                    let (style, rich) = md_ink(md, TEXT);
+                    out.push(if rich {
+                        ChatLine::rich(line, style)
+                    } else {
+                        ChatLine::plain(line, style)
+                    });
                 }
-                out.push(ChatLine::new("WEAVER", ACCENT_BOLD));
-                for (line, code) in wrap_chat_styled(answer, body_w) {
-                    out.push(ChatLine::new(
-                        format!("  {line}"),
-                        if code { CODE } else { TEXT },
-                    ));
-                }
-            } else if !thinking_shown {
-                out.push(ChatLine::new("WEAVER", ACCENT_BOLD));
-                out.push(ChatLine::new("  thinking…", FAINT));
             }
         }
 
@@ -3717,12 +3823,23 @@ impl Chat {
     }
 
     fn render(
-        &self,
+        &mut self,
         meta: &ChatMeta,
         w: usize,
         h: usize,
         stream: Option<(&str, &str)>,
     ) -> Result<(), String> {
+        self.draw(meta, w, h, stream)?.render()
+    }
+
+    /// The frame the next [`render`](Self::render) would paint.
+    fn draw(
+        &mut self,
+        meta: &ChatMeta,
+        w: usize,
+        h: usize,
+        stream: Option<(&str, &str)>,
+    ) -> Result<Canvas, String> {
         let pal = Palette::new();
         let mut c = Canvas::new(w, h, pal);
 
@@ -3734,66 +3851,42 @@ impl Chat {
                 GRAY,
             );
             c.center(h / 2 + 3, "ctrl-c quit", FAINT);
-            return c.render();
+            return Ok(c);
         }
 
         let layout = chat_layout(w, h);
         let lines = self.transcript(layout.page_w, stream);
+        // Rows that were already on screen keep their age; only new ones start
+        // the fade now. This is why scrolling or a repaint never re-animates.
+        let now = Instant::now();
+        if self.fade.len() != lines.len() {
+            self.fade.resize_with(lines.len(), || now);
+        }
         let max_scroll = lines.len().saturating_sub(layout.chat_h);
         let scroll = self.scroll.min(max_scroll);
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(layout.chat_h);
 
-        // Header: brand, checkpoint, then a quiet instrument line on the
-        // right. A hairline rule below it separates chrome from conversation.
+        // Header: one centred line — the checkpoint, its context and the
+        // build. No bar under it; the conversation starts right below.
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         let scroll_chip = if scroll > 0 {
             format!("↑{scroll}  ·  ")
         } else {
             String::new()
         };
-        let tail = format!("{}  ·  ctx {}  ·  {version}", meta.device, with_commas(meta.ctx));
-        let right_w = width(&scroll_chip) + 2 + width(&tail);
+        let tail = format!("ctx {}  ·  {version}", with_commas(meta.ctx));
         let name = fit(
             &meta.name,
-            layout.page_w.saturating_sub(right_w + 12).max(1),
+            w.saturating_sub(width(&scroll_chip) + width(&tail) + 12).max(1),
         );
+        let head_w = width(&name) + 5 + width(&scroll_chip) + width(&tail);
         {
-            let mut row = PaneRow::at(&mut c, 1, layout.x, BACKDROP);
-            row.t(RAIL_HOT.0, "▌");
-            row.t(RAIL_HOT.1, "█");
-            row.t(ACCENT_BOLD, " weaver");
-            row.t(FAINT, "   ·   ");
+            let mut row = PaneRow::at(&mut c, 1, w.saturating_sub(head_w) / 2, BACKDROP);
             row.t(TEXT_BOLD, &name);
-            row.pad(layout.x + layout.page_w - right_w);
+            row.t(FAINT, "  ·  ");
             row.t(FAINT, &scroll_chip);
-            row.t(if meta.device == "GPU" { GREEN } else { AMBER }, "●");
-            row.t(FAINT, &format!(" {tail}"));
-        }
-        {
-            let mut row = PaneRow::at(&mut c, 2, layout.x, BACKDROP);
-            row.t(BORDER, &"─".repeat(layout.page_w));
-        }
-
-        if self.messages.is_empty() && stream.is_none() {
-            let y = layout.chat_y + 1;
-            let mut row = PaneRow::at(&mut c, y, layout.x, BACKDROP);
-            row.t(ACCENT, "◆");
-            row.t(
-                TEXT_BOLD,
-                &format!(
-                    "  {}",
-                    fit(&meta.name, layout.page_w.saturating_sub(4))
-                ),
-            );
-            let mut row = PaneRow::at(&mut c, y + 2, layout.x, BACKDROP);
-            row.t(TEXT, "Ready.");
-            let mut row = PaneRow::at(&mut c, y + 3, layout.x, BACKDROP);
-            row.t(FAINT, "Type a message to begin.  /help lists commands.");
-            if meta.thinking {
-                let mut row = PaneRow::at(&mut c, y + 4, layout.x, BACKDROP);
-                row.t(FAINT, "ctrl-t toggles the model's reasoning.");
-            }
+            row.t(FAINT, &tail);
         }
 
         for (i, line) in lines[start..end].iter().enumerate() {
@@ -3801,21 +3894,37 @@ impl Chat {
             if y >= layout.input_gap_y {
                 break;
             }
-            if line.text.is_empty() && line.bg == BACKDROP {
+            if line.text.is_empty() && line.lead.is_none() {
                 continue;
             }
-            let mut row = PaneRow::at(&mut c, y, layout.x, line.bg);
-            row.t(line.style, &line.text);
-            if line.bg != BACKDROP {
-                row.pad(layout.x + layout.page_w);
+            let age = now.saturating_duration_since(self.fade[start + i]);
+            let alpha = (age.as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0);
+            let mut row = PaneRow::at(&mut c, y, layout.x, BACKDROP);
+            if let Some((glyph, glyph_style)) = line.lead {
+                row.t(&fade_style(glyph_style, alpha), glyph);
+            }
+            if line.rich {
+                for (text, kind) in inline_runs(&line.text) {
+                    let style = match kind {
+                        Kind::Code => CODE,
+                        Kind::Bold => TEXT_BOLD,
+                        Kind::Italic => ITALIC,
+                        Kind::Link => LINK,
+                        Kind::Url => FAINT,
+                        Kind::Base => line.style,
+                    };
+                    row.t(&fade_style(style, alpha), &text);
+                }
+            } else if !line.text.is_empty() {
+                row.t(&fade_style(line.style, alpha), &line.text);
             }
         }
 
-        // Composer: a rule, then a single panel row. The panel makes the
-        // input feel like an object rather than a bare prompt at the bottom.
+        // Composer: a full-width bar docked to the bottom, so the writing
+        // surface always spans the terminal rather than the reading column.
         {
-            let mut row = PaneRow::at(&mut c, layout.input_gap_y, layout.x, BACKDROP);
-            row.t(BORDER, &"─".repeat(layout.page_w));
+            let mut row = PaneRow::at(&mut c, layout.input_gap_y, 0, BACKDROP);
+            row.t(BORDER, &"─".repeat(layout.bar_w));
         }
         let spin = SPIN[(self
             .streaming_since
@@ -3823,16 +3932,24 @@ impl Chat {
             .unwrap_or(0) as usize)
             % SPIN.len()];
         {
-            let mut row = PaneRow::at(&mut c, layout.input_y, layout.x, PANEL);
-            row.t(ACCENT_BOLD, "  › ");
+            let mut row = PaneRow::at(&mut c, layout.input_y, 0, BACKDROP);
+            row.t(ACCENT_BOLD, "❯ ");
             if self.streaming {
                 row.t(ACCENT, spin);
                 row.t(FAINT, " generating");
                 if let Some(t0) = self.streaming_since {
                     row.t(FAINT, &format!("  ·  {:.1}s", t0.elapsed().as_secs_f32()));
                 }
+            } else if self.input.is_empty() {
+                // Cursor on the placeholder's first cell: one tight column,
+                // no stray block between the arrow and the hint.
+                let mut hint = "send a message".chars();
+                if let Some(first) = hint.next() {
+                    row.t(CURSOR, &first.to_string());
+                    row.t(FAINT, hint.as_str());
+                }
             } else {
-                let visible = layout.page_w.saturating_sub(4).max(1);
+                let visible = layout.bar_w.saturating_sub(4).max(1);
                 let (start, end) = input_window(&self.input, self.cursor, visible);
                 let split = self.cursor.clamp(start, end);
                 let before: String = self.input[start..split].iter().collect();
@@ -3849,17 +3966,20 @@ impl Chat {
                 } else {
                     row.t(CURSOR, " ");
                 }
-                if self.input.is_empty() {
-                    row.t(FAINT, "Message weaver…");
-                }
             }
-            row.pad(layout.x + layout.page_w);
+        }
+        {
+            let y = layout.input_y + 1;
+            if y < layout.footer_y {
+                let mut row = PaneRow::at(&mut c, y, 0, BACKDROP);
+                row.t(BORDER, &"─".repeat(layout.bar_w));
+            }
         }
 
         // Footer: keys on the left, the last turn's measurements on the right.
         // The measurement is dropped before the keys are shortened twice.
         let mut hint = if self.streaming {
-            "generating · ctrl-c quit"
+            "generating · esc or ctrl-c stops"
         } else if meta.thinking {
             "↵ send · /help · ↑↓ scroll · ctrl-t reasoning · ctrl-c quit"
         } else {
@@ -3867,39 +3987,178 @@ impl Chat {
         };
         let short = "↵ send · /help · ctrl-c quit";
         let mut right = String::new();
+        let bar = layout.bar_w.saturating_sub(1);
         if let Some(detail) = self.messages.iter().rev().find_map(|m| m.detail.as_deref()) {
-            let d = fit(detail, layout.page_w.saturating_sub(18));
-            if width(hint) + width(&d) + 3 <= layout.page_w {
+            let d = fit(detail, bar.saturating_sub(18));
+            if width(hint) + width(&d) + 3 <= bar {
                 right = d;
-            } else if width(short) + width(&d) + 3 <= layout.page_w {
+            } else if width(short) + width(&d) + 3 <= bar {
                 hint = short;
                 right = d;
             }
         }
         {
-            let mut row = PaneRow::at(&mut c, layout.footer_y, layout.x, BACKDROP);
-            row.t(FAINT, &fit(hint, layout.page_w));
+            let mut row = PaneRow::at(&mut c, layout.footer_y, 0, BACKDROP);
+            // One backdrop cell is kept at the corner: a glyph painted flush
+            // into the final column leaves the cursor in a pending wrap, and
+            // the next escape can drop its colour.
+            row.t(FAINT, &fit(hint, bar));
             if !right.is_empty() {
-                row.pad(layout.x + layout.page_w - width(&right));
+                row.pad(bar.saturating_sub(width(&right)));
                 row.t(GRAY, &right);
             }
         }
 
-        c.render()
+        Ok(c)
     }
 }
 
-fn wrap_chat(text: &str, max: usize) -> Vec<String> {
-    wrap_chat_styled(text, max)
-        .into_iter()
-        .map(|(line, _)| line)
-        .collect()
+/// How long a row takes to reach full brightness after it first appears.
+const FADE: Duration = Duration::from_millis(240);
+
+/// Blend a row's foreground toward the backdrop. Palette styles are fixed
+/// truecolor sequences; anything else (reverse video, a terminal default) is
+/// returned unchanged, so the fade can never make text disappear.
+fn fade_style(style: &str, t: f32) -> String {
+    if t >= 1.0 {
+        return style.to_string();
+    }
+    let Some(at) = style.rfind("\x1b[38;2;") else {
+        return style.to_string();
+    };
+    let tail = &style[at + 7..];
+    let Some(end) = tail.find('m') else {
+        return style.to_string();
+    };
+    let mut rgb = tail[..end].split(';').filter_map(|v| v.parse::<f32>().ok());
+    let (Some(r), Some(g), Some(b)) = (rgb.next(), rgb.next(), rgb.next()) else {
+        return style.to_string();
+    };
+    let mix = |c: f32, floor: f32| (floor + (c - floor) * t).round().clamp(0.0, 255.0) as u8;
+    format!(
+        "{}\x1b[38;2;{};{};{}m",
+        &style[..at],
+        mix(r, 5.0),
+        mix(g, 6.0),
+        mix(b, 7.0)
+    )
 }
 
-/// Wrap display text, flagging rows that came from a fenced code block so the
-/// renderer can tint them. Fence lines are markup, not answer text, so they
-/// are dropped; the code between them is kept verbatim.
-fn wrap_chat_styled(text: &str, max: usize) -> Vec<(String, bool)> {
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Base,
+    Code,
+    Bold,
+    Italic,
+    Link,
+    Url,
+}
+
+/// The markdown block a wrapped row came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Md {
+    Prose,
+    Code,
+    Heading,
+    Quote,
+    Rule,
+}
+
+/// Colour, and whether inline spans apply, for each block kind.
+fn md_ink(md: Md, base: &'static str) -> (&'static str, bool) {
+    match md {
+        Md::Prose => (base, true),
+        Md::Heading => (ACCENT_BOLD, true),
+        Md::Quote => (GRAY, true),
+        Md::Code => (CODE, false),
+        Md::Rule => (BORDER, false),
+    }
+}
+
+/// Split one wrapped prose row into plain, `code`, **bold**, *italic* and link
+/// runs. A marker left unclosed (a span the wrapper cut in half) stays literal.
+fn inline_runs(line: &str) -> Vec<(String, Kind)> {
+    let mut out: Vec<(String, Kind)> = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        if let Some((label, url, whole)) = link_at(rest) {
+            if !plain.is_empty() {
+                out.push((std::mem::take(&mut plain), Kind::Base));
+            }
+            out.push((label.to_string(), Kind::Link));
+            out.push((format!(" {url}"), Kind::Url));
+            i += whole;
+            continue;
+        }
+        match span_at(rest) {
+            Some((inner, whole, kind)) => {
+                if !plain.is_empty() {
+                    out.push((std::mem::take(&mut plain), Kind::Base));
+                }
+                out.push((inner.to_string(), kind));
+                i += whole;
+            }
+            None => {
+                let len = rest.chars().next().map_or(1, |c| c.len_utf8());
+                plain.push_str(&rest[..len]);
+                i += len;
+            }
+        }
+    }
+    if !plain.is_empty() {
+        out.push((plain, Kind::Base));
+    }
+    if out.is_empty() {
+        out.push((String::new(), Kind::Base));
+    }
+    out
+}
+
+/// The emphasis or code span at the head of `rest`: its text and total length.
+fn span_at(rest: &str) -> Option<(&str, usize, Kind)> {
+    for (open, close, kind) in [
+        ("**", "**", Kind::Bold),
+        ("__", "__", Kind::Bold),
+        ("`", "`", Kind::Code),
+        ("*", "*", Kind::Italic),
+        ("_", "_", Kind::Italic),
+    ] {
+        let Some(after) = rest.strip_prefix(open) else {
+            continue;
+        };
+        let Some(off) = after.find(close) else {
+            continue;
+        };
+        if off > 0 {
+            return Some((&after[..off], open.len() + off + close.len(), kind));
+        }
+    }
+    None
+}
+
+/// `[label](url)` at the head of `rest`: label, URL and total length.
+fn link_at(rest: &str) -> Option<(&str, &str, usize)> {
+    let after = rest.strip_prefix('[')?;
+    let mid = after.find("](")?;
+    let close = after[mid + 2..].find(')')?;
+    let label = &after[..mid];
+    let url = &after[mid + 2..mid + 2 + close];
+    if label.is_empty() || url.is_empty() {
+        return None;
+    }
+    Some((label, url, 1 + mid + 2 + close + 1))
+}
+
+fn wrap_chat(text: &str, max: usize) -> Vec<String> {
+    wrap_md(text, max).into_iter().map(|(line, _)| line).collect()
+}
+
+/// Wrap markdown into rows, tagging each with the block it came from. Fence
+/// lines are markup and dropped; their contents are kept verbatim. Inline spans
+/// are split later, per row, by [`inline_runs`].
+fn wrap_md(text: &str, max: usize) -> Vec<(String, Md)> {
     let max = max.max(1);
     let mut out = Vec::new();
     // Model output is untrusted display text. Drop terminal control bytes so a
@@ -3924,26 +4183,66 @@ fn wrap_chat_styled(text: &str, max: usize) -> Vec<(String, bool)> {
         // cut long lines at the width instead of re-flowing words, which
         // collapsed indentation and misaligned columns.
         if in_fence || line.trim_start().starts_with('|') {
-            out.extend(hard_break(line.trim_end(), max).into_iter().map(|row| (row, in_fence)));
+            out.extend(hard_break(line.trim_end(), max).into_iter().map(|row| (row, Md::Code)));
+            continue;
+        }
+        let trimmed = line.trim();
+        // `---`, `***`, `___`: a rule, drawn to the column width.
+        let marks: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if marks.len() >= 3
+            && (marks.chars().all(|c| c == '-')
+                || marks.chars().all(|c| c == '*')
+                || marks.chars().all(|c| c == '_'))
+        {
+            out.push(("─".repeat(max), Md::Rule));
+            continue;
+        }
+        let head = line.trim_start();
+        // `### Heading`: the hashes are markup; the row is set bold.
+        let hashes = head.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && head[hashes..].starts_with(' ') {
+            for piece in wrap_words(head[hashes..].trim_start(), max) {
+                out.push((piece, Md::Heading));
+            }
+            continue;
+        }
+        // `> quoted` keeps its own gutter and loses the marker.
+        if let Some(rest) = head.strip_prefix('>') {
+            let rest = rest.strip_prefix(' ').unwrap_or(rest);
+            for piece in wrap_words(rest, max.saturating_sub(2)) {
+                out.push((format!("▏ {piece}"), Md::Quote));
+            }
+            continue;
+        }
+        let indent = (line.len() - head.len()).min(max / 2);
+        let pad = " ".repeat(indent);
+        // `- item`: the marker becomes a bullet and a hanging indent.
+        let bullet = head
+            .strip_prefix("- ")
+            .or_else(|| head.strip_prefix("* "))
+            .or_else(|| head.strip_prefix("+ "));
+        if let Some(rest) = bullet {
+            let room = max.saturating_sub(indent + 2).max(1);
+            for (i, piece) in wrap_words(rest, room).into_iter().enumerate() {
+                let lead = if i == 0 {
+                    format!("{pad}• ")
+                } else {
+                    format!("{pad}  ")
+                };
+                out.push((format!("{lead}{piece}"), Md::Prose));
+            }
             continue;
         }
         // Prose: keep the line's indent (nested lists) on every wrapped row.
-        let indent = line.len() - line.trim_start().len();
-        let indent = indent.min(max / 2);
-        let pieces = wrap_words(line, max - indent);
+        let pieces = wrap_words(line, max.saturating_sub(indent));
         if pieces.is_empty() {
-            out.push((String::new(), false));
+            out.push((String::new(), Md::Prose));
         } else {
-            let pad = " ".repeat(indent);
-            out.extend(
-                pieces
-                    .into_iter()
-                    .map(|p| (format!("{pad}{p}"), false)),
-            );
+            out.extend(pieces.into_iter().map(|p| (format!("{pad}{p}"), Md::Prose)));
         }
     }
     if out.is_empty() {
-        out.push((String::new(), false));
+        out.push((String::new(), Md::Prose));
     }
     out
 }
@@ -4079,6 +4378,17 @@ mod tests {
     }
 
     #[test]
+    fn keys_read_while_streaming_come_back_in_order() {
+        let mut input = Input::new();
+        input.unread(Key::Char('a'));
+        input.unread(Key::Char('b'));
+        input.unread(Key::Enter);
+        assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Char('a')));
+        assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Char('b')));
+        assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Enter));
+    }
+
+    #[test]
     fn fit_and_wrap_never_exceed_the_cell_budget() {
         assert_eq!(fit("abc😊def", 5), "abc…");
         for max in 4..16 {
@@ -4103,9 +4413,10 @@ mod tests {
             .into_iter()
             .map(|line| line.text)
             .collect();
-        assert!(shown.iter().any(|line| line == "REASONING"));
+        // No heading: the reasoning is a gutter, and the answer carries no label.
+        assert!(!shown.iter().any(|line| line == "REASONING" || line == "WEAVER"));
         assert!(shown.iter().any(|line| line.contains("private reasoning")));
-        assert!(shown.iter().any(|line| line == "WEAVER"));
+        assert!(shown.iter().any(|line| line == "Final answer."));
 
         chat.show_thinking = false;
         let collapsed: Vec<String> = chat
@@ -4116,22 +4427,162 @@ mod tests {
         assert!(!collapsed.iter().any(|line| line.contains("private reasoning")));
         assert!(collapsed
             .iter()
-            .any(|line| line.contains("REASONING · 17 chars · ctrl-t")));
+            .any(|line| line.contains("reasoning · 17 chars · ctrl-t")));
     }
 
     #[test]
-    fn streaming_thinking_keeps_the_answer_label_separate() {
+    fn streaming_reasoning_sits_above_a_bare_answer() {
         let chat = Chat::new();
-        let lines: Vec<String> = chat
-            .transcript(40, Some(("reasoning here", "answer here")))
-            .into_iter()
-            .map(|line| line.text)
-            .collect();
-        assert_eq!(lines[0], "REASONING");
-        assert_eq!(lines[1], "  reasoning here");
-        assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "WEAVER");
-        assert_eq!(lines[4], "  answer here");
+        let lines = chat.transcript(40, Some(("reasoning here", "answer here")));
+        assert_eq!(lines[0].text, "reasoning here");
+        assert_eq!(lines[0].lead, Some(("▏ ", FAINT)));
+        assert_eq!(lines[1].text, "");
+        assert_eq!(lines[2].text, "answer here");
+        assert!(lines[2].lead.is_none());
+    }
+
+    #[test]
+    fn user_turns_are_marked_with_the_composer_arrow() {
+        let mut chat = Chat::new();
+        chat.messages.push(ChatMessage {
+            role: ChatRole::User,
+            text: "hello there".to_string(),
+            thinking: None,
+            detail: None,
+        });
+        let lines = chat.transcript(40, None);
+        assert_eq!(lines[0].text, "hello there");
+        assert_eq!(lines[0].lead, Some(("❯ ", ACCENT_BOLD)));
+        assert!(!lines[0].text.contains("YOU"));
+    }
+
+
+    /// Visible cells only: the palette's SGR sequences carry no layout.
+    fn visible(text: &str) -> String {
+        let mut out = String::new();
+        let mut esc = false;
+        for ch in text.chars() {
+            if ch == '\x1b' {
+                esc = true;
+            } else if esc {
+                esc = ch != 'm';
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_frame_is_one_clean_column() {
+        let mut chat = Chat::new();
+        chat.messages.push(ChatMessage {
+            role: ChatRole::User,
+            text: "how do i build it with `cargo`?".to_string(),
+            thinking: None,
+            detail: None,
+        });
+        chat.messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            text: "## Build\n\nRun **this**:\n\n`cargo build --release`\n\n- one flag\n- another\n\n> it takes a minute\n\n[docs](https://x.dev)".to_string(),
+            thinking: Some("the user wants the build command".to_string()),
+            detail: Some("64 tok · 9.8 tok/s".to_string()),
+        });
+        let meta = ChatMeta {
+            name: "ornith-35b".to_string(),
+            ctx: 96000,
+            thinking: true,
+        };
+        let (w, h) = (88, 28);
+        let canvas = chat.draw(&meta, w, h, None).unwrap();
+        let rows: Vec<String> = canvas.lines.iter().map(|l| visible(&l.text)).collect();
+        for (i, row) in rows.iter().enumerate() {
+            println!("{i:>2}|{row}");
+        }
+        for (i, line) in canvas.lines.iter().enumerate() {
+            assert!(line.width <= w, "row {i} is {} cells wide", line.width);
+        }
+        let all = rows.join("\n");
+        // No role headings at all; the arrow and the gutter are the only marks.
+        for label in ["YOU", "WEAVER", "REASONING", "MODEL"] {
+            assert!(!all.contains(label), "{label} is still on screen:\n{all}");
+        }
+        assert!(all.contains("❯ how do i build it with cargo?"));
+        assert!(all.contains("▏ the user wants the build command"));
+        // Markdown: markup is gone, the blocks are there.
+        assert!(all.contains("Build") && !all.contains("## Build"), "{all}");
+        assert!(all.contains("• one flag"), "{all}");
+        assert!(all.contains("▏ it takes a minute"), "{all}");
+        assert!(all.contains("docs https://x.dev"), "{all}");
+        assert!(all.contains("cargo build --release"));
+        // Two rules close the composer bar; the header carries none.
+        let bars = rows.iter().filter(|r| r.trim_start().starts_with('─')).count();
+        assert_eq!(bars, 2, "{all}");
+        // The composer is the same arrow, on the same column.
+        assert!(all.lines().any(|r| r.trim_start().starts_with("❯ send a message")), "{all}");
+        // The composer bar is docked: its rules span the whole terminal.
+        let bars: Vec<&String> = rows.iter().filter(|r| r.starts_with('─')).collect();
+        assert_eq!(bars.len(), 2, "{all}");
+        for bar in bars {
+            assert_eq!(bar.chars().count(), w, "composer bar does not span the terminal");
+        }
+        // Header keeps only the model, context and build, and is centred.
+        let head = &rows[1];
+        assert!(!head.contains("weaver"), "{head}");
+        assert!(!head.contains('▌'), "{head}");
+        assert!(head.contains("ornith-35b"), "{head}");
+        assert!(head.contains("ctx 96,000") && head.contains("v"), "{head}");
+        let lead = head.chars().count() - head.trim_start().chars().count();
+        let centred = (w - head.trim().chars().count()) / 2;
+        assert!(lead.abs_diff(centred) <= 1, "header is not centred: {head:?}");
+        assert!(!rows[2].contains('─'), "a bar is still above the chat:\n{all}");
+        // The footer keeps a backdrop cell at the corner, so nothing is painted
+        // into the final column where an erase would drop it.
+        assert!(
+            canvas.lines[h - 2].width <= w - 1,
+            "footer reaches the corner"
+        );
+        assert!(canvas.lines[h - 2].text.contains(GRAY), "footer stats lost their colour");
+    }
+
+    #[test]
+    fn markdown_blocks_and_inline_spans() {
+        let rows = wrap_md("## Title\n\n- one\n- two\n\n> quoted\n\n---\n\nplain", 40);
+        assert!(rows.iter().any(|(t, md)| *md == Md::Heading && t == "Title"), "{rows:?}");
+        assert!(rows.iter().any(|(t, md)| *md == Md::Prose && t == "• one"), "{rows:?}");
+        assert!(rows.iter().any(|(t, md)| *md == Md::Quote && t == "▏ quoted"), "{rows:?}");
+        assert!(rows.iter().any(|(_, md)| *md == Md::Rule), "{rows:?}");
+        // Markers never reach the screen.
+        let shown: String = rows.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(!shown.contains("##") && !shown.contains("- one") && !shown.contains("> quoted"));
+
+        let runs = inline_runs("see [docs](https://x.dev) and *soft* dawn");
+        assert!(runs.iter().any(|(t, k)| t == "docs" && matches!(k, Kind::Link)), "{runs:?}");
+        assert!(runs.iter().any(|(t, k)| t.trim() == "https://x.dev" && matches!(k, Kind::Url)), "{runs:?}");
+        assert!(runs.iter().any(|(t, k)| t == "soft" && matches!(k, Kind::Italic)), "{runs:?}");
+        assert!(runs.iter().any(|(t, _)| t == "see "), "{runs:?}");
+    }
+
+    #[test]
+    fn prose_marks_up_code_and_bold_only() {
+        let runs = inline_runs("call `foo()` and **stop**");
+        let kinds: Vec<Kind> = runs.iter().map(|(_, k)| *k).collect();
+        assert!(matches!(kinds[1], Kind::Code));
+        assert!(matches!(kinds[3], Kind::Bold));
+        assert_eq!(runs[1].0, "foo()");
+        assert_eq!(runs[3].0, "stop");
+        // An unclosed marker is literal text, not a half-applied style.
+        assert_eq!(inline_runs("a `b").len(), 1);
+    }
+
+    #[test]
+    fn fade_starts_at_the_backdrop_and_keeps_bold() {
+        let dim = fade_style(TEXT, 0.0);
+        assert!(dim.contains("38;2;5;6;7"), "{dim}");
+        assert_eq!(fade_style(TEXT, 1.0), TEXT);
+        assert!(fade_style(TEXT_BOLD, 0.0).starts_with("\x1b[1m"));
+        // Reverse video has no colour to blend and must survive untouched.
+        assert_eq!(fade_style(CURSOR, 0.0), CURSOR);
     }
 
     #[test]

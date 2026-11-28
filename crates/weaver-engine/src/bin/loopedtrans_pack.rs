@@ -1,14 +1,14 @@
 //! Repack an Inkling 2 checkpoint's routed experts at 3 bits.
 //!
 //! ```text
-//! ink_q3 <checkpoint dir> <out prefix>
+//! loopedtrans_pack <checkpoint dir> <out prefix>
 //! ```
 //!
 //! Writes `<prefix>.bin` (one fixed-size slot per (layer, expert), in the
 //! engine's own slot layout) and `<prefix>.json` (the layout). The dense half is
 //! untouched: the engine reads experts from the bin and everything else from
 //! the checkpoint. Write it beside the checkpoint as `<checkpoint>-q3` and any
-//! load of that directory picks it up; `WEAVER_INK_Q3` overrides the prefix,
+//! load of that directory picks it up; `WEAVER_LOOP_Q3` overrides the prefix,
 //! and an empty one turns the tier off.
 //!
 //! Values are 3-bit offset binary (`q + 4`, so `q` in -4..3) with one f16 scale
@@ -23,13 +23,13 @@
 //!
 //! The source encoding is the checkpoint's own (NVFP4 or MXFP8); it is expanded
 //! to f32 and re-quantized, which is the point — this is a lossy cold tier, and
-//! `ink_probe --nll` is how its cost is measured.
+//! `loopedtrans_probe --nll` is how its cost is measured.
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use weaver_engine::inkling::e4m3_to_f32;
+use weaver_engine::loopedtrans::e4m3_to_f32;
 use weaver_engine::math::{f16_to_f32, f32_to_f16};
 use weaver_model::json::Json;
 use weaver_model::safetensors::{DType, SafeTensors};
@@ -159,11 +159,11 @@ fn quant_matrix(src: &Src, st: &SafeTensors, e: usize, outer: f32) -> io::Result
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(args.get(1).unwrap_or_else(|| {
-        eprintln!("usage: ink_q3 <checkpoint dir> <out prefix>");
+        eprintln!("usage: loopedtrans_pack <checkpoint dir> <out prefix>");
         std::process::exit(2)
     }));
     let out = PathBuf::from(args.get(2).unwrap_or_else(|| {
-        eprintln!("usage: ink_q3 <checkpoint dir> <out prefix>");
+        eprintln!("usage: loopedtrans_pack <checkpoint dir> <out prefix>");
         std::process::exit(2)
     }));
     let text = std::fs::read_to_string(dir.join("config.json")).expect("config.json");

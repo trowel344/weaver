@@ -1,7 +1,7 @@
 //! Run a depth-mixed (Inkling 2) checkpoint on a prompt.
 //!
 //! ```text
-//! ink_probe <dir> (--text T | --ids 1,2,3 | --file F --tokens N)
+//! loopedtrans_probe <dir> (--text T | --ids 1,2,3 | --file F --tokens N)
 //!           [--ref logits.f32] [--nll] [--decode] [--gen N] [--ctx N] [--chunk N] [--host]
 //! ```
 //!
@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use weaver_engine::inkling::{self, InkModel};
+use weaver_engine::loopedtrans::{self, LoopModel};
 use weaver_engine::tokenizer::Tokenizer;
 
 fn arg(args: &[String], k: &str) -> Option<String> {
@@ -45,18 +45,8 @@ fn rss_mib() -> f64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = PathBuf::from(args.get(1).expect("usage: ink_probe <dir> (--text T | --ids ... | --file F --tokens N) [...]"));
-    let t0 = Instant::now();
-    let m = InkModel::load_opts(&dir, !flag(&args, "--host")).unwrap_or_else(|e| panic!("load {}: {e}", dir.display()));
+    let dir = PathBuf::from(args.get(1).expect("usage: loopedtrans_probe <dir> (--text T | --ids ... | --file F --tokens N) [...]"));
     let tk = Tokenizer::open(&dir).ok();
-    eprintln!(
-        "loaded {} in {:.1}s: {:.1}B params, gpu={}, rss {:.0} MiB",
-        dir.display(),
-        t0.elapsed().as_secs_f64(),
-        m.n_params() as f64 / 1e9,
-        m.on_gpu(),
-        rss_mib()
-    );
     let mut ids: Vec<u32> = if let Some(s) = arg(&args, "--ids") {
         s.split(',').map(|x| x.trim().parse().unwrap()).collect()
     } else if let Some(f) = arg(&args, "--file") {
@@ -71,7 +61,21 @@ fn main() {
     }
     let gen: usize = arg(&args, "--gen").map_or(0, |v| v.parse().unwrap());
     let ctx: usize = arg(&args, "--ctx").map_or(ids.len() + gen + 8, |v| v.parse().unwrap());
-    let chunk: usize = arg(&args, "--chunk").map_or(inkling::prefill_chunk(), |v| v.parse().unwrap());
+    // The expert pool is sized at load from the room the KV will need, so the
+    // prompt has to be read first: loading at a 4096-token reserve and then
+    // running 100k oversubscribed the card and quietly fell back to host
+    // attention on the layers that could not allocate a ring.
+    let t0 = Instant::now();
+    let m = LoopModel::load_with(&dir, !flag(&args, "--host"), ctx).unwrap_or_else(|e| panic!("load {}: {e}", dir.display()));
+    eprintln!(
+        "loaded {} in {:.1}s: {:.1}B params, gpu={}, ctx {ctx}, rss {:.0} MiB",
+        dir.display(),
+        t0.elapsed().as_secs_f64(),
+        m.n_params() as f64 / 1e9,
+        m.on_gpu(),
+        rss_mib()
+    );
+    let chunk: usize = arg(&args, "--chunk").map_or(loopedtrans::prefill_chunk(), |v| v.parse().unwrap());
     let want_nll = flag(&args, "--nll");
     let reference = arg(&args, "--ref").map(|p| {
         let b = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
@@ -115,7 +119,7 @@ fn main() {
     let (mut nll, mut scored, mut worst, mut agree) = (0.0f64, 0usize, 0.0f32, 0usize);
     let mut last = Vec::new();
     let mut prev: Option<Vec<f32>> = None;
-    inkling::prof_reset();
+    loopedtrans::prof_reset();
     let tp = Instant::now();
     let mut pos = 0usize;
     let step_chunk = if flag(&args, "--decode") { 1 } else { chunk };
@@ -146,8 +150,8 @@ fn main() {
         pos += part.len();
     }
     let pf = tp.elapsed().as_secs_f64();
-    let (pa, pm, pl) = inkling::prof();
-    let (ld, rd, cp) = inkling::prof_load();
+    let (pa, pm, pl) = loopedtrans::prof();
+    let (ld, rd, cp) = loopedtrans::prof_load();
     println!("expert loading {ld:.1}s (reading {rd:.1}s, copying {cp:.1}s)");
     if scored > 0 {
         let mean = nll / scored as f64;
@@ -165,8 +169,8 @@ fn main() {
         st.bytes() as f64 / 1048576.0
     );
     if gen > 0 {
-        inkling::prof_reset();
-        inkling::prof_load_reset();
+        loopedtrans::prof_reset();
+        loopedtrans::prof_load_reset();
         let cache0 = m.expert_cache_stats();
         let mut out = Vec::new();
         let td = Instant::now();
@@ -180,10 +184,10 @@ fn main() {
             next = argmax(&l[..u]) as u32;
         }
         let dt = td.elapsed().as_secs_f64();
-        let (da, dm, dl) = inkling::prof();
-        let (ld, rd, cp) = inkling::prof_load();
-        let (gv, gn) = inkling::prof_gemv();
-        let (kvp, kat) = inkling::prof_attn_dev();
+        let (da, dm, dl) = loopedtrans::prof();
+        let (ld, rd, cp) = loopedtrans::prof_load();
+        let (gv, gn) = loopedtrans::prof_gemv();
+        let (kvp, kat) = loopedtrans::prof_attn_dev();
         let k = out.len().max(1) as f64 * 1e-3;
         println!(
             "decode per token (ms): total {:.1}; attention {:.1} (device call {:.1}, of which KV upload {:.1}); moe {:.1} (loading {:.1}: reading {:.1}, copying {:.1}); dense GEMVs {:.1} over {} calls; layer other {:.1}; outside layers {:.1}",

@@ -50,6 +50,14 @@ pub fn q4_matvec_bf16(
 ) -> bool {
     false
 }
+pub fn q4_matvec_many_bf16(
+    _items: &[(&[u16], usize, usize)],
+    _x: &[f32],
+    _out: &mut [f32],
+) -> bool {
+    false
+}
+
 pub fn q4_matvec(
     _w: &[f32],
     _rows: usize,
@@ -580,7 +588,7 @@ pub fn test_refusal_pending() -> bool {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct InkExpertDev {
+pub struct LoopExpertDev {
     pub p13: u64,
     pub s13: u64,
     pub p2: u64,
@@ -590,14 +598,14 @@ pub struct InkExpertDev {
     pub w: f32,
 }
 
-pub fn ink_moe(_fmt: i32, _tab: &[InkExpertDev], _d: usize, _inter: usize, _gc: f32, _uc: f32, _x: &[f32], _out: &mut [f32]) -> bool {
+pub fn loop_moe(_fmt: i32, _tab: &[LoopExpertDev], _d: usize, _inter: usize, _gc: f32, _uc: f32, _x: &[f32], _out: &mut [f32]) -> bool {
     false
 }
 
-/// One expert's group of assignments for `wg_ink_rows_groups`.
+/// One expert's group of assignments for `wg_loop_rows_groups`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct InkGroupDev {
+pub struct LoopGroupDev {
     pub p13: u64,
     pub s13: u64,
     pub p2: u64,
@@ -609,30 +617,30 @@ pub struct InkGroupDev {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn ink_rows_begin(_x: &[f32], _n: usize, _d: usize, _inter: usize, _k: usize, _xi: &[i32], _w: &[f32], _asg: &[i32]) -> bool {
+pub fn loop_rows_begin(_x: &[f32], _n: usize, _d: usize, _inter: usize, _k: usize, _xi: &[i32], _w: &[f32], _asg: &[i32]) -> bool {
     false
 }
-pub fn ink_rows_groups(_fmt: i32, _g: &[InkGroupDev], _d: usize, _inter: usize, _gc: f32, _uc: f32) -> bool {
+pub fn loop_rows_groups(_fmt: i32, _g: &[LoopGroupDev], _d: usize, _inter: usize, _gc: f32, _uc: f32) -> bool {
     false
 }
-pub fn ink_rows_end(_n: usize, _k: usize, _d: usize, _out: &mut [f32]) -> bool {
+pub fn loop_rows_end(_n: usize, _k: usize, _d: usize, _out: &mut [f32]) -> bool {
     false
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn ink_attn(_q: &[f32], _r: &[f32], _s: &[f32], _kc: u64, _vc: u64, _t: u64, _n: usize, _g: [usize; 9], _sc: f32, _ctx: &mut [f32]) -> bool {
+pub fn loop_attn(_q: &[f32], _r: &[f32], _s: &[f32], _kc: u64, _vc: u64, _t: u64, _n: usize, _g: [usize; 10], _sc: f32, _ctx: &mut [f32]) -> bool {
     false
 }
-pub fn ink_kv_put(_dst: u64, _src: &[u16]) -> bool {
+pub fn loop_kv_put(_dst: u64, _src: &[u8]) -> bool {
     false
 }
 
-pub fn ink_attn_rc() -> i32 {
+pub fn loop_attn_rc() -> i32 {
     0
 }
 
-pub fn ink_set_tc(_on: bool) {}
+pub fn loop_set_tc(_on: bool) {}
 
-pub fn ink_set_attn_tiled(_on: bool) {}
+pub fn loop_set_attn_tiled(_on: bool) {}
 
-pub fn ink_set_attn_policy(_p: i32) {}
+pub fn loop_set_attn_policy(_p: i32) {}

@@ -25,7 +25,7 @@ mod prof;
 pub use kernels::{
     gemm_min_rows, gemv, gemv_bf16, matmul, matmul_bf16, q4_gemm, q4_gemm_expert, q4_gemv,
     q4_gemv_batch, q4_gemv_batch_x, q4_gemv_expert, q4_matvec,
-    q4_matvec_bf16, q4_register, q4_register_bf16,
+    q4_matvec_bf16, q4_matvec_many_bf16, q4_register, q4_register_bf16,
 };
 pub use kv::{
     attn_bytes, attn_decode, attn_kernel_ms, kv_append_device, kv_decode_append, kv_decode_append_next, kv_plan,
@@ -173,54 +173,54 @@ mod tests {
     }
 }
 
-pub use ffi::{InkExpertDev, InkGroupDev};
+pub use ffi::{LoopExpertDev, LoopGroupDev};
 
 /// One routed-MoE application of a depth-mixed (Inkling 2) layer on the card:
 /// `out = sum_e w_e * down_e(act(gate_up_e(x)))` over `tab`, with the experts
 /// in their stored NVFP4 (`fmt` 0) or MXFP8 (`fmt` 1) encoding.
-pub fn ink_moe(fmt: i32, tab: &[InkExpertDev], d: usize, inter: usize, gate_cap: f32, up_cap: f32, x: &[f32], out: &mut [f32]) -> bool {
+pub fn loop_moe(fmt: i32, tab: &[LoopExpertDev], d: usize, inter: usize, gate_cap: f32, up_cap: f32, x: &[f32], out: &mut [f32]) -> bool {
     if tab.is_empty() || x.len() < d || out.len() < d || !init() {
         return false;
     }
     let rc = unsafe {
-        ffi::wg_ink_moe(fmt, tab.as_ptr(), tab.len() as i32, d as i32, inter as i32, gate_cap, up_cap, x.as_ptr(), out.as_mut_ptr())
+        ffi::wg_loop_moe(fmt, tab.as_ptr(), tab.len() as i32, d as i32, inter as i32, gate_cap, up_cap, x.as_ptr(), out.as_mut_ptr())
     };
     rc == 0
 }
 
-/// Stage a chunk's rows for grouped expert launches (see `wg_ink_rows_begin`).
+/// Stage a chunk's rows for grouped expert launches (see `wg_loop_rows_begin`).
 #[allow(clippy::too_many_arguments)]
-pub fn ink_rows_begin(x: &[f32], n: usize, d: usize, inter: usize, k: usize, x_index: &[i32], wts: &[f32], asg: &[i32]) -> bool {
+pub fn loop_rows_begin(x: &[f32], n: usize, d: usize, inter: usize, k: usize, x_index: &[i32], wts: &[f32], asg: &[i32]) -> bool {
     if !init() || x.len() < n * d || x_index.len() < n * k || wts.len() < n * k || asg.len() < n * k {
         return false;
     }
-    unsafe { ffi::wg_ink_rows_begin(x.as_ptr(), n as i32, d as i32, inter as i32, k as i32, x_index.as_ptr(), wts.as_ptr(), asg.as_ptr()) == 0 }
+    unsafe { ffi::wg_loop_rows_begin(x.as_ptr(), n as i32, d as i32, inter as i32, k as i32, x_index.as_ptr(), wts.as_ptr(), asg.as_ptr()) == 0 }
 }
 
 /// Run resident expert groups; synchronises before returning.
-pub fn ink_rows_groups(fmt: i32, groups: &[InkGroupDev], d: usize, inter: usize, gc: f32, uc: f32) -> bool {
-    groups.is_empty() || unsafe { ffi::wg_ink_rows_groups(fmt, groups.as_ptr(), groups.len() as i32, d as i32, inter as i32, gc, uc) == 0 }
+pub fn loop_rows_groups(fmt: i32, groups: &[LoopGroupDev], d: usize, inter: usize, gc: f32, uc: f32) -> bool {
+    groups.is_empty() || unsafe { ffi::wg_loop_rows_groups(fmt, groups.as_ptr(), groups.len() as i32, d as i32, inter as i32, gc, uc) == 0 }
 }
 
 /// Sum each row's assignments in router order and bring the rows home.
-pub fn ink_rows_end(n: usize, k: usize, d: usize, out: &mut [f32]) -> bool {
-    out.len() >= n * d && unsafe { ffi::wg_ink_rows_end(n as i32, k as i32, d as i32, out.as_mut_ptr()) == 0 }
+pub fn loop_rows_end(n: usize, k: usize, d: usize, out: &mut [f32]) -> bool {
+    out.len() >= n * d && unsafe { ffi::wg_loop_rows_end(n as i32, k as i32, d as i32, out.as_mut_ptr()) == 0 }
 }
 
-/// Inkling 2 attention for `n` rows over a device f16 KV ring (see
-/// `wg_ink_attn`). `geom` is `(heads, kv_heads, head_dim, d_rel, extent,
-/// window (0 = full), cap, pos0, first_kept)`.
+/// Inkling 2 attention for `n` rows over a device KV ring, f16 or 4-bit packed
+/// (see `wg_loop_attn`). `geom` is `(heads, kv_heads, head_dim, d_rel, extent,
+/// window (0 = full), cap, pos0, first_kept, q4)`.
 #[allow(clippy::too_many_arguments)]
-pub fn ink_attn(q: &[f32], r: &[f32], sink: &[f32], kc: u64, vc: u64, table: u64, n: usize, geom: [usize; 9], scale: f32, ctx: &mut [f32]) -> bool {
-    let [h, kvh, hd, dr, ext, window, cap, pos0, first_kept] = geom;
+pub fn loop_attn(q: &[f32], r: &[f32], sink: &[f32], kc: u64, vc: u64, table: u64, n: usize, geom: [usize; 10], scale: f32, ctx: &mut [f32]) -> bool {
+    let [h, kvh, hd, dr, ext, window, cap, pos0, first_kept, q4] = geom;
     if kc == 0 || vc == 0 || table == 0 || ctx.len() < n * h * hd {
         return false;
     }
     let rc = unsafe {
-        ffi::wg_ink_attn(
+        ffi::wg_loop_attn(
             q.as_ptr(), r.as_ptr(), sink.as_ptr(), kc as *const u8, vc as *const u8, table as *const f32,
             n as i32, h as i32, kvh as i32, hd as i32, dr as i32, ext as i32, window as i32, cap as i32,
-            pos0 as i32, first_kept as i32, scale, ctx.as_mut_ptr(),
+            pos0 as i32, first_kept as i32, scale, ctx.as_mut_ptr(), q4 as i32,
         )
     };
     if rc != 0 {
@@ -229,34 +229,34 @@ pub fn ink_attn(q: &[f32], r: &[f32], sink: &[f32], kc: u64, vc: u64, table: u64
     rc == 0
 }
 
-/// Copy f16 rows into device memory at `dst` (synchronous).
-pub fn ink_kv_put(dst: u64, src: &[u16]) -> bool {
-    dst != 0 && (src.is_empty() || unsafe { ffi::wg_ink_kv_put(dst as *mut u8, src.as_ptr(), src.len()) == 0 })
+/// Copy KV bytes into device memory at `dst` (synchronous).
+pub fn loop_kv_put(dst: u64, src: &[u8]) -> bool {
+    dst != 0 && (src.is_empty() || unsafe { ffi::wg_loop_kv_put(dst as *mut u8, src.as_ptr(), src.len()) == 0 })
 }
 
 static INK_ATTN_RC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// The last refusal code of [`ink_attn`] (see `wg_ink_attn`).
-pub fn ink_attn_rc() -> i32 {
+/// The last refusal code of [`loop_attn`] (see `wg_loop_attn`).
+pub fn loop_attn_rc() -> i32 {
     INK_ATTN_RC.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Grouped expert GEMMs on the tensor cores (`true`, the default) or the scalar
 /// kernel.
-pub fn ink_set_tc(on: bool) {
+pub fn loop_set_tc(on: bool) {
     if init() {
-        unsafe { ffi::wg_ink_set_tc(on as i32) }
+        unsafe { ffi::wg_loop_set_tc(on as i32) }
     }
 }
 
 /// Key-tiled attention everywhere (`true`) or one warp per (row, head).
-pub fn ink_set_attn_tiled(on: bool) {
-    ink_set_attn_policy(on as i32);
+pub fn loop_set_attn_tiled(on: bool) {
+    loop_set_attn_policy(on as i32);
 }
 
 /// 2: key-tiled on window layers only (the default); 1: everywhere; 0: never.
-pub fn ink_set_attn_policy(p: i32) {
+pub fn loop_set_attn_policy(p: i32) {
     if init() {
-        unsafe { ffi::wg_ink_set_attn_tiled(p) }
+        unsafe { ffi::wg_loop_set_attn_tiled(p) }
     }
 }

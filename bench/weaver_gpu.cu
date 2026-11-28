@@ -1015,6 +1015,37 @@ int wg_gemv_q4(const uint8_t *w, const float *scales, int rows, int cols, int lo
     return wg_end(rows, out_host, bias);
 }
 
+// Several 4-bit weights against one input, written back to back: one staging
+// copy and one readback for the group. The query-side projections of a layer
+// share their input, so decode used to pay six copies, six launches and six
+// stream syncs a layer application; the group pays one copy and one sync, and
+// the weight arithmetic is byte-for-byte the same kernel per matrix.
+int wg_gemv_q4_many(int n, const void *qb, const void *sb, const int *rows, int cols,
+                    int log2group, const float *x_host, float *out_host) {
+    int group = 1 << log2group;
+    if (n <= 0 || cols <= 0 || (cols & 31) != 0 || (group & 31) != 0) return -1;
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (rows[i] <= 0) return -1;
+        total += (size_t)rows[i];
+    }
+    if (wg_reserve((size_t)cols, total) != 0) return -1;
+    memcpy(h_x, x_host, (size_t)cols * sizeof(float));
+    if (cudaMemcpyAsync(g_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice,
+                        g_stream) != cudaSuccess) {
+        return -1;
+    }
+    const unsigned long long *qq = (const unsigned long long *)qb;
+    const unsigned long long *ss = (const unsigned long long *)sb;
+    size_t off = 0;
+    for (int i = 0; i < n; i++) {
+        wg_q4_dispatch((const uint8_t *)qq[i], (const float *)ss[i], rows[i], cols, log2group,
+                       g_x, g_out + off);
+        off += (size_t)rows[i];
+    }
+    return wg_finish(total, out_host);
+}
+
 }  // extern "C" — the tensor-core GEMM below is a template
 
 // --- tensor-core GEMM: prefill, many tokens against one resident weight --------
@@ -5229,14 +5260,14 @@ extern "C" {
 typedef struct {
     const uint8_t *p13, *s13, *p2, *s2;
     float o13, o2, w;
-} WgInkExpert;
+} WgLoopExpert;
 
 }
 
-__constant__ float c_ink_fp4[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+__constant__ float c_loop_fp4[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                                     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 
-__device__ __forceinline__ float ink_e4m3(uint32_t b) {
+__device__ __forceinline__ float loop_e4m3(uint32_t b) {
     uint32_t e = (b >> 3) & 15u, m = b & 7u;
     float v = e ? ldexpf(1.0f + (float)m * 0.125f, (int)e - 7) : ldexpf((float)m * 0.125f, -6);
     if (e == 15u && m == 7u) v = __int_as_float(0x7fc00000);
@@ -5258,31 +5289,31 @@ __device__ __forceinline__ float ink_e4m3(uint32_t b) {
 // `__constant__` load with a divergent address serializes (up to 16 replays per
 // lookup), while 16 shared entries taken by 32 lanes conflict at most two ways.
 
-#define INK_GEMV_ROWS 4
-#define INK_GEMV_RPB (8 * INK_GEMV_ROWS)  // rows per 256-thread block
+#define LT_GEMV_ROWS 4
+#define LT_GEMV_RPB (8 * LT_GEMV_ROWS)  // rows per 256-thread block
 
-__global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExpert *tab, int which, int rows,
+__global__ __launch_bounds__(256) void loop_gemv_kernel(int fmt, const WgLoopExpert *tab, int which, int rows,
                                                        int cols, const float *x, int x_stride, float *out) {
     __shared__ float tbl[16];
-    if (threadIdx.x < 16) tbl[threadIdx.x] = c_ink_fp4[threadIdx.x];
+    if (threadIdx.x < 16) tbl[threadIdx.x] = c_loop_fp4[threadIdx.x];
     __syncthreads();
     const int e = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * INK_GEMV_ROWS;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * LT_GEMV_ROWS;
     if (r0 >= rows) return;
-    const WgInkExpert t = tab[e];
+    const WgLoopExpert t = tab[e];
     const uint8_t *p = which ? t.p2 : t.p13;
     const uint8_t *s = which ? t.s2 : t.s13;
     const float *xe = x + (size_t)e * x_stride;
-    float acc[INK_GEMV_ROWS];
+    float acc[LT_GEMV_ROWS];
 #pragma unroll
-    for (int j = 0; j < INK_GEMV_ROWS; j++) acc[j] = 0.0f;
+    for (int j = 0; j < LT_GEMV_ROWS; j++) acc[j] = 0.0f;
     if (fmt == 0) {
         const int nb = cols / 16;
-        const uint8_t *pr[INK_GEMV_ROWS];
-        const uint8_t *sr[INK_GEMV_ROWS];
+        const uint8_t *pr[LT_GEMV_ROWS];
+        const uint8_t *sr[LT_GEMV_ROWS];
 #pragma unroll
-        for (int j = 0; j < INK_GEMV_ROWS; j++) {
+        for (int j = 0; j < LT_GEMV_ROWS; j++) {
             const bool ok = r0 + j < rows;
             const int r = ok ? r0 + j : 0;
             pr[j] = p + (size_t)r * (cols / 2);
@@ -5294,7 +5325,7 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
 #pragma unroll
             for (int v = 0; v < 16; v++) xv[v] = xb[v];
 #pragma unroll
-            for (int j = 0; j < INK_GEMV_ROWS; j++) {
+            for (int j = 0; j < LT_GEMV_ROWS; j++) {
                 if (r0 + j >= rows) break;
                 const uint2 q = *reinterpret_cast<const uint2 *>(pr[j] + b * 8);
                 float blk = 0.0f;
@@ -5306,19 +5337,19 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
                         blk += tbl[(wq >> (4 * n2)) & 15u] * xv[k * 4 + n2];
                     }
                 }
-                acc[j] += ink_e4m3(sr[j][b]) * blk;
+                acc[j] += loop_e4m3(sr[j][b]) * blk;
             }
         }
         const float outer = which ? t.o2 : t.o13;
 #pragma unroll
-        for (int j = 0; j < INK_GEMV_ROWS; j++) acc[j] *= outer;
+        for (int j = 0; j < LT_GEMV_ROWS; j++) acc[j] *= outer;
     } else if (fmt == 2) {
         // 3-bit: 32 values, 12 bytes, one f16 scale per block.
         const int nb = cols / 32;
-        const uint8_t *pr[INK_GEMV_ROWS];
-        const uint8_t *sr[INK_GEMV_ROWS];
+        const uint8_t *pr[LT_GEMV_ROWS];
+        const uint8_t *sr[LT_GEMV_ROWS];
 #pragma unroll
-        for (int j = 0; j < INK_GEMV_ROWS; j++) {
+        for (int j = 0; j < LT_GEMV_ROWS; j++) {
             const bool ok = r0 + j < rows;
             const int r = ok ? r0 + j : 0;
             pr[j] = p + (size_t)r * (size_t)nb * 12;
@@ -5330,7 +5361,7 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
 #pragma unroll
             for (int v = 0; v < 32; v++) xv[v] = xb[v];
 #pragma unroll
-            for (int j = 0; j < INK_GEMV_ROWS; j++) {
+            for (int j = 0; j < LT_GEMV_ROWS; j++) {
                 if (r0 + j >= rows) break;
                 const uint32_t *q3 = reinterpret_cast<const uint32_t *>(pr[j] + b * 12);
                 const uint32_t a = q3[0], bb = q3[1], c = q3[2];
@@ -5348,10 +5379,10 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
         }
     } else {
         const int nb = cols / 32;
-        const uint8_t *pr[INK_GEMV_ROWS];
-        const uint8_t *sr[INK_GEMV_ROWS];
+        const uint8_t *pr[LT_GEMV_ROWS];
+        const uint8_t *sr[LT_GEMV_ROWS];
 #pragma unroll
-        for (int j = 0; j < INK_GEMV_ROWS; j++) {
+        for (int j = 0; j < LT_GEMV_ROWS; j++) {
             const bool ok = r0 + j < rows;
             const int r = ok ? r0 + j : 0;
             pr[j] = p + (size_t)r * cols;
@@ -5363,7 +5394,7 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
 #pragma unroll
             for (int v = 0; v < 32; v++) xv[v] = xb[v];
 #pragma unroll
-            for (int j = 0; j < INK_GEMV_ROWS; j++) {
+            for (int j = 0; j < LT_GEMV_ROWS; j++) {
                 if (r0 + j >= rows) break;
                 const uint4 *q4 = reinterpret_cast<const uint4 *>(pr[j] + b * 32);
                 float blk = 0.0f;
@@ -5375,7 +5406,7 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
                     for (int k = 0; k < 4; k++) {
 #pragma unroll
                         for (int n2 = 0; n2 < 4; n2++) {
-                            blk += ink_e4m3((wv[k] >> (8 * n2)) & 255u) * xv[h * 16 + k * 4 + n2];
+                            blk += loop_e4m3((wv[k] >> (8 * n2)) & 255u) * xv[h * 16 + k * 4 + n2];
                         }
                     }
                 }
@@ -5384,7 +5415,7 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
         }
     }
 #pragma unroll
-    for (int j = 0; j < INK_GEMV_ROWS; j++) {
+    for (int j = 0; j < LT_GEMV_ROWS; j++) {
         // Every lane must take part: the reduction is a full-warp shuffle.
         const float total = wg_warp_reduce(acc[j]);
         if (lane == 0 && r0 + j < rows) out[(size_t)e * rows + r0 + j] = total;
@@ -5392,7 +5423,7 @@ __global__ __launch_bounds__(256) void ink_gemv_kernel(int fmt, const WgInkExper
 }
 
 // act[e, j] = cg tanh(g/cg) sigmoid(g) * cu tanh(u/cu) * w_e, rows interleaved g, u.
-__global__ void ink_act_kernel(const WgInkExpert *tab, int n, int inter, const float *gu, float gc,
+__global__ void loop_act_kernel(const WgLoopExpert *tab, int n, int inter, const float *gu, float gc,
                                float uc, float *act) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * inter) return;
@@ -5402,7 +5433,7 @@ __global__ void ink_act_kernel(const WgInkExpert *tab, int n, int inter, const f
     act[i] = gc * tanhf(g / gc) * sg * (uc * tanhf(u / uc)) * tab[e].w;
 }
 
-__global__ void ink_sum_kernel(int n, int d, const float *y, float *out) {
+__global__ void loop_sum_kernel(int n, int d, const float *y, float *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d) return;
     float s = 0.0f;
@@ -5410,52 +5441,52 @@ __global__ void ink_sum_kernel(int n, int d, const float *y, float *out) {
     out[i] = s;
 }
 
-static WgInkExpert *d_ink_tab = NULL;
-static int d_ink_tabcap = 0;
-static float *d_ink_gu = NULL, *d_ink_act = NULL, *d_ink_y = NULL;
-static size_t d_ink_cap = 0;
+static WgLoopExpert *d_loop_tab = NULL;
+static int d_loop_tabcap = 0;
+static float *d_loop_gu = NULL, *d_loop_act = NULL, *d_loop_y = NULL;
+static size_t d_loop_cap = 0;
 
 extern "C" {
 
-int wg_ink_moe(int fmt, const WgInkExpert *tab_host, int n, int d, int inter, float gc, float uc,
+int wg_loop_moe(int fmt, const WgLoopExpert *tab_host, int n, int d, int inter, float gc, float uc,
                const float *x_host, float *out_host) {
     if (n <= 0 || d <= 0 || inter <= 0) return -1;
     if (wg_begin(d, d, x_host) != 0) return -1;
-    if (d_ink_tabcap < n) {
-        if (d_ink_tab) cudaFree(d_ink_tab);
-        if (cudaMalloc((void **)&d_ink_tab, (size_t)n * sizeof(WgInkExpert)) != cudaSuccess) {
-            d_ink_tab = NULL;
-            d_ink_tabcap = 0;
+    if (d_loop_tabcap < n) {
+        if (d_loop_tab) cudaFree(d_loop_tab);
+        if (cudaMalloc((void **)&d_loop_tab, (size_t)n * sizeof(WgLoopExpert)) != cudaSuccess) {
+            d_loop_tab = NULL;
+            d_loop_tabcap = 0;
             return -1;
         }
-        d_ink_tabcap = n;
+        d_loop_tabcap = n;
     }
     size_t need = (size_t)n * (size_t)(2 * inter > d ? 2 * inter : d);
-    if (d_ink_cap < need) {
-        cudaFree(d_ink_gu);
-        cudaFree(d_ink_act);
-        cudaFree(d_ink_y);
-        d_ink_gu = d_ink_act = d_ink_y = NULL;
-        d_ink_cap = 0;
-        if (cudaMalloc((void **)&d_ink_gu, need * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void **)&d_ink_act, need * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void **)&d_ink_y, need * sizeof(float)) != cudaSuccess) {
+    if (d_loop_cap < need) {
+        cudaFree(d_loop_gu);
+        cudaFree(d_loop_act);
+        cudaFree(d_loop_y);
+        d_loop_gu = d_loop_act = d_loop_y = NULL;
+        d_loop_cap = 0;
+        if (cudaMalloc((void **)&d_loop_gu, need * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&d_loop_act, need * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void **)&d_loop_y, need * sizeof(float)) != cudaSuccess) {
             cudaGetLastError();
             return -1;
         }
-        d_ink_cap = need;
+        d_loop_cap = need;
     }
-    if (cudaMemcpyAsync(d_ink_tab, tab_host, (size_t)n * sizeof(WgInkExpert), cudaMemcpyHostToDevice,
+    if (cudaMemcpyAsync(d_loop_tab, tab_host, (size_t)n * sizeof(WgLoopExpert), cudaMemcpyHostToDevice,
                         g_stream) != cudaSuccess)
         return -1;
     int rows13 = 2 * inter;
-    dim3 g1((rows13 + INK_GEMV_RPB - 1) / INK_GEMV_RPB, n);
-    ink_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_ink_tab, 0, rows13, d, g_x, 0, d_ink_gu);
-    ink_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_ink_tab, n, inter, d_ink_gu, gc, uc,
-                                                                  d_ink_act);
-    dim3 g2((d + INK_GEMV_RPB - 1) / INK_GEMV_RPB, n);
-    ink_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_ink_tab, 1, d, inter, d_ink_act, inter, d_ink_y);
-    ink_sum_kernel<<<(d + 255) / 256, 256, 0, g_stream>>>(n, d, d_ink_y, g_out);
+    dim3 g1((rows13 + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
+    loop_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_tab, 0, rows13, d, g_x, 0, d_loop_gu);
+    loop_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_loop_tab, n, inter, d_loop_gu, gc, uc,
+                                                                  d_loop_act);
+    dim3 g2((d + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
+    loop_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y);
+    loop_sum_kernel<<<(d + 255) / 256, 256, 0, g_stream>>>(n, d, d_loop_y, g_out);
     if (cudaGetLastError() != cudaSuccess) return -1;
     return wg_finish((size_t)d, out_host);
 }
@@ -5476,14 +5507,14 @@ typedef struct {
     const uint8_t *p13, *s13, *p2, *s2;
     float o13, o2;
     int a0, cnt;  // this expert's assignments: a0 .. a0 + cnt
-} WgInkGroup;
+} WgLoopGroup;
 }
 
-#define INK_TT 8
+#define LT_TT 8
 
-__global__ void ink_gemm_kernel(int fmt, const WgInkGroup *groups, int which, int rows, int cols,
+__global__ void loop_gemm_kernel(int fmt, const WgLoopGroup *groups, int which, int rows, int cols,
                                 const float *x, const int *x_index, float *out) {
-    const WgInkGroup gr = groups[blockIdx.y];
+    const WgLoopGroup gr = groups[blockIdx.y];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int r = blockIdx.x * (blockDim.x >> 5) + warp;
     if (r >= rows) return;
@@ -5495,27 +5526,27 @@ __global__ void ink_gemm_kernel(int fmt, const WgInkGroup *groups, int which, in
     const size_t prow = fmt == 0 ? (size_t)cols / 2 : fmt == 2 ? (size_t)cols * 3 / 8 : (size_t)cols;
     const uint8_t *pr = p + (size_t)r * prow;
     const uint8_t *sr = s + (size_t)r * (fmt == 2 ? nb * 2 : nb);
-    for (int t0 = 0; t0 < gr.cnt; t0 += INK_TT) {
-        int tn = gr.cnt - t0 < INK_TT ? gr.cnt - t0 : INK_TT;
-        const float *xs[INK_TT];
+    for (int t0 = 0; t0 < gr.cnt; t0 += LT_TT) {
+        int tn = gr.cnt - t0 < LT_TT ? gr.cnt - t0 : LT_TT;
+        const float *xs[LT_TT];
 #pragma unroll
-        for (int j = 0; j < INK_TT; j++) {
+        for (int j = 0; j < LT_TT; j++) {
             int a = gr.a0 + t0 + (j < tn ? j : 0);
             int row = x_index ? x_index[a] : a;
             xs[j] = x + (size_t)row * cols;
         }
-        float acc[INK_TT];
+        float acc[LT_TT];
 #pragma unroll
-        for (int j = 0; j < INK_TT; j++) acc[j] = 0.0f;
+        for (int j = 0; j < LT_TT; j++) acc[j] = 0.0f;
         for (int b = lane; b < nb; b += 32) {
             float w[32];
             if (fmt == 0) {
                 uint2 q = *reinterpret_cast<const uint2 *>(pr + b * 8);
-                float sc = ink_e4m3(sr[b]);
+                float sc = loop_e4m3(sr[b]);
 #pragma unroll
                 for (int k = 0; k < 16; k++) {
                     uint32_t word = k < 8 ? q.x : q.y;
-                    w[k] = c_ink_fp4[(word >> (4 * (k & 7))) & 15u] * sc;
+                    w[k] = c_loop_fp4[(word >> (4 * (k & 7))) & 15u] * sc;
                 }
             } else if (fmt == 2) {
                 const uint32_t *q3 = reinterpret_cast<const uint32_t *>(pr + b * 12);
@@ -5537,7 +5568,7 @@ __global__ void ink_gemm_kernel(int fmt, const WgInkGroup *groups, int which, in
                     uint4 q = q4[h];
                     uint32_t wv[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
-                    for (int k = 0; k < 16; k++) w[h * 16 + k] = ink_e4m3((wv[k >> 2] >> (8 * (k & 3))) & 255u) * sc;
+                    for (int k = 0; k < 16; k++) w[h * 16 + k] = loop_e4m3((wv[k >> 2] >> (8 * (k & 3))) & 255u) * sc;
                 }
             }
             for (int j = 0; j < tn; j++) {
@@ -5553,14 +5584,14 @@ __global__ void ink_gemm_kernel(int fmt, const WgInkGroup *groups, int which, in
                 acc[j] += sum;
             }
         }
-        for (int j = 0; j < INK_TT; j++) {
+        for (int j = 0; j < LT_TT; j++) {
             float v = wg_warp_reduce(acc[j]);
             if (lane == 0 && j < tn) out[(size_t)(gr.a0 + t0 + j) * rows + r] = v * outer;
         }
     }
 }
 
-__global__ void ink_act_rows_kernel(int total, int inter, const float *gu, const float *wts, float gc, float uc,
+__global__ void loop_act_rows_kernel(int total, int inter, const float *gu, const float *wts, float gc, float uc,
                                     float *act) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total * inter) return;
@@ -5570,7 +5601,7 @@ __global__ void ink_act_rows_kernel(int total, int inter, const float *gu, const
     act[i] = gc * tanhf(g / gc) * sg * (uc * tanhf(u / uc)) * wts[a];
 }
 
-__global__ void ink_combine_kernel(int n, int k, int d, const int *asg, const float *y, float *out) {
+__global__ void loop_combine_kernel(int n, int k, int d, const int *asg, const float *y, float *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * d) return;
     int r = i / d, c = i % d;
@@ -5582,7 +5613,7 @@ __global__ void ink_combine_kernel(int n, int k, int d, const int *asg, const fl
 
 // --- Inkling 2 experts on the tensor cores (prefill) ---------------------------
 //
-// The grouped expert GEMM of `ink_gemm_kernel`, on `mma.sync.m16n8k16` (fp16 in,
+// The grouped expert GEMM of `loop_gemm_kernel`, on `mma.sync.m16n8k16` (fp16 in,
 // f32 accumulate). A block of four warps covers 64 weight rows x 32 of the
 // group's tokens and steps k by 16:
 //
@@ -5603,26 +5634,26 @@ __global__ void ink_combine_kernel(int n, int k, int d, const int *asg, const fl
 //   B (16 x 8 activations, k-major per token): b0 = (k 2t..2t+1, token g), b1 = (k 2t+8.., token g)
 //   C (16 x 8): c0 = (g, 2t), c1 = (g, 2t+1), c2 = (g+8, 2t), c3 = (g+8, 2t+1)
 
-#define INK_TC_BM 64
-#define INK_TC_BN 32
-#define INK_TC_LD 24  // halves per smem row (16 + 8): keeps fragment loads off one bank
+#define LT_TC_BM 64
+#define LT_TC_BN 32
+#define LT_TC_LD 24  // halves per smem row (16 + 8): keeps fragment loads off one bank
 
-__global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int rows, int cols, const float *x,
+__global__ void loop_tc_kernel(int fmt, const WgLoopGroup *groups, int which, int rows, int cols, const float *x,
                               const int *x_index, float *out) {
-    __shared__ __half sA[INK_TC_BM][INK_TC_LD];
-    __shared__ __half sB[INK_TC_BN][INK_TC_LD];
-    __shared__ float sS[INK_TC_BM];
-    const WgInkGroup gr = groups[blockIdx.y];
+    __shared__ __half sA[LT_TC_BM][LT_TC_LD];
+    __shared__ __half sB[LT_TC_BN][LT_TC_LD];
+    __shared__ float sS[LT_TC_BM];
+    const WgLoopGroup gr = groups[blockIdx.y];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
-    const int r0 = blockIdx.x * INK_TC_BM;
+    const int r0 = blockIdx.x * LT_TC_BM;
     const uint8_t *p = which ? gr.p2 : gr.p13;
     const uint8_t *s = which ? gr.s2 : gr.s13;
     const float outer = fmt == 0 ? (which ? gr.o2 : gr.o13) : 1.0f;
     const int blk = fmt == 0 ? 16 : 32;
     const int nb = cols / blk;
     const size_t prow = fmt == 0 ? (size_t)cols / 2 : fmt == 2 ? (size_t)cols * 3 / 8 : (size_t)cols;
-    for (int t0 = 0; t0 < gr.cnt; t0 += INK_TC_BN) {
-        const int tn = gr.cnt - t0 < INK_TC_BN ? gr.cnt - t0 : INK_TC_BN;
+    for (int t0 = 0; t0 < gr.cnt; t0 += LT_TC_BN) {
+        const int tn = gr.cnt - t0 < LT_TC_BN ? gr.cnt - t0 : LT_TC_BN;
         float acc[4][4];
 #pragma unroll
         for (int a = 0; a < 4; a++)
@@ -5637,7 +5668,7 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
                     if (fmt == 0) {
                         uint32_t w = *reinterpret_cast<const uint32_t *>(p + (size_t)r * prow + k0 / 2 + half * 4);
 #pragma unroll
-                        for (int j = 0; j < 8; j++) v[j] = __float2half(c_ink_fp4[(w >> (4 * j)) & 15u]);
+                        for (int j = 0; j < 8; j++) v[j] = __float2half(c_loop_fp4[(w >> (4 * j)) & 15u]);
                     } else if (fmt == 2) {
                         // 32 values in three words; this thread's eight all fall
                         // inside one block (k0 steps by 16, half by 8).
@@ -5649,7 +5680,7 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
                     } else {
                         uint2 w = *reinterpret_cast<const uint2 *>(p + (size_t)r * prow + k0 + half * 8);
 #pragma unroll
-                        for (int j = 0; j < 8; j++) v[j] = __float2half(ink_e4m3(((j < 4 ? w.x : w.y) >> (8 * (j & 3))) & 255u));
+                        for (int j = 0; j < 8; j++) v[j] = __float2half(loop_e4m3(((j < 4 ? w.x : w.y) >> (8 * (j & 3))) & 255u));
                     }
                 } else {
 #pragma unroll
@@ -5657,7 +5688,7 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
                 }
 #pragma unroll
                 for (int j = 0; j < 8; j++) sA[rr][half * 8 + j] = v[j];
-                if (tid < INK_TC_BM) {
+                if (tid < LT_TC_BM) {
                     const int rs = r0 + tid;
                     float sc = 0.0f;
                     if (rs < rows) {
@@ -5665,7 +5696,7 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
                             sc = __half2float(*reinterpret_cast<const __half *>(s + ((size_t)rs * nb + k0 / blk) * 2));
                         } else {
                             uint8_t b = s[(size_t)rs * nb + k0 / blk];
-                            sc = fmt == 0 ? ink_e4m3(b) : exp2f((float)b - 127.0f);
+                            sc = fmt == 0 ? loop_e4m3(b) : exp2f((float)b - 127.0f);
                         }
                     }
                     sS[tid] = sc;
@@ -5721,21 +5752,21 @@ __global__ void ink_tc_kernel(int fmt, const WgInkGroup *groups, int which, int 
     }
 }
 
-static int g_ink_tc = 1;
+static int g_loop_tc = 1;
 
 extern "C" {
 // 1: grouped expert GEMMs on the tensor cores (default); 0: the scalar kernel.
-void wg_ink_set_tc(int on) { g_ink_tc = on; }
+void wg_loop_set_tc(int on) { g_loop_tc = on; }
 }
 
-static WgInkGroup *d_ink_groups = NULL;
-static int d_ink_groupcap = 0;
-static int *d_ink_idx = NULL, *d_ink_asg = NULL;
-static float *d_ink_wts = NULL, *d_ink_rgu = NULL, *d_ink_ract = NULL, *d_ink_ry = NULL;
-static size_t c_ink_idx = 0, c_ink_asg = 0, c_ink_wts = 0, c_ink_gu = 0, c_ink_act = 0, c_ink_y = 0;
-static int g_ink_total = 0;
+static WgLoopGroup *d_loop_groups = NULL;
+static int d_loop_groupcap = 0;
+static int *d_loop_idx = NULL, *d_loop_asg = NULL;
+static float *d_loop_wts = NULL, *d_loop_rgu = NULL, *d_loop_ract = NULL, *d_loop_ry = NULL;
+static size_t c_loop_idx = 0, c_loop_asg = 0, c_loop_wts = 0, c_loop_gu = 0, c_loop_act = 0, c_loop_y = 0;
+static int g_loop_total = 0;
 
-static int ink_grow(void **p, size_t *cap, size_t need) {
+static int loop_grow(void **p, size_t *cap, size_t need) {
     if (*cap >= need) return 0;
     if (*p) cudaFree(*p);
     *p = NULL;
@@ -5753,71 +5784,71 @@ extern "C" {
 
 // Stage a chunk's rows (n x d), each assignment's source row and routing
 // weight, and each row's assignments in router order (n x k).
-int wg_ink_rows_begin(const float *x_host, int n, int d, int inter, int k, const int *x_index, const float *wts,
+int wg_loop_rows_begin(const float *x_host, int n, int d, int inter, int k, const int *x_index, const float *wts,
                       const int *asg) {
     size_t total = (size_t)n * k;
     if (wg_reserve((size_t)n * d, (size_t)n * d) != 0) return -1;
     memcpy(h_x, x_host, (size_t)n * d * sizeof(float));
     if (cudaMemcpyAsync(g_x, h_x, (size_t)n * d * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess)
         return -1;
-    if (ink_grow((void **)&d_ink_idx, &c_ink_idx, total * sizeof(int)) ||
-        ink_grow((void **)&d_ink_asg, &c_ink_asg, total * sizeof(int)) ||
-        ink_grow((void **)&d_ink_wts, &c_ink_wts, total * sizeof(float)) ||
-        ink_grow((void **)&d_ink_rgu, &c_ink_gu, total * 2 * inter * sizeof(float)) ||
-        ink_grow((void **)&d_ink_ract, &c_ink_act, total * inter * sizeof(float)) ||
-        ink_grow((void **)&d_ink_ry, &c_ink_y, total * d * sizeof(float)))
+    if (loop_grow((void **)&d_loop_idx, &c_loop_idx, total * sizeof(int)) ||
+        loop_grow((void **)&d_loop_asg, &c_loop_asg, total * sizeof(int)) ||
+        loop_grow((void **)&d_loop_wts, &c_loop_wts, total * sizeof(float)) ||
+        loop_grow((void **)&d_loop_rgu, &c_loop_gu, total * 2 * inter * sizeof(float)) ||
+        loop_grow((void **)&d_loop_ract, &c_loop_act, total * inter * sizeof(float)) ||
+        loop_grow((void **)&d_loop_ry, &c_loop_y, total * d * sizeof(float)))
         return -1;
-    if (cudaMemcpyAsync(d_ink_idx, x_index, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
-        cudaMemcpyAsync(d_ink_asg, asg, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
-        cudaMemcpyAsync(d_ink_wts, wts, total * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess)
+    if (cudaMemcpyAsync(d_loop_idx, x_index, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_loop_asg, asg, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_loop_wts, wts, total * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess)
         return -1;
     if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -1;
-    g_ink_total = (int)total;
+    g_loop_total = (int)total;
     return 0;
 }
 
 // Run `g` expert groups, all resident. Synchronises before returning, so the
 // caller may then refill any slot these groups read.
-int wg_ink_rows_groups(int fmt, const WgInkGroup *groups, int g, int d, int inter, float gc, float uc) {
+int wg_loop_rows_groups(int fmt, const WgLoopGroup *groups, int g, int d, int inter, float gc, float uc) {
     if (g <= 0) return 0;
-    if (d_ink_groupcap < g) {
-        if (d_ink_groups) cudaFree(d_ink_groups);
-        if (cudaMalloc((void **)&d_ink_groups, (size_t)g * sizeof(WgInkGroup)) != cudaSuccess) {
+    if (d_loop_groupcap < g) {
+        if (d_loop_groups) cudaFree(d_loop_groups);
+        if (cudaMalloc((void **)&d_loop_groups, (size_t)g * sizeof(WgLoopGroup)) != cudaSuccess) {
             cudaGetLastError();
-            d_ink_groups = NULL;
-            d_ink_groupcap = 0;
+            d_loop_groups = NULL;
+            d_loop_groupcap = 0;
             return -1;
         }
-        d_ink_groupcap = g;
+        d_loop_groupcap = g;
     }
-    if (cudaMemcpyAsync(d_ink_groups, groups, (size_t)g * sizeof(WgInkGroup), cudaMemcpyHostToDevice, g_stream) !=
+    if (cudaMemcpyAsync(d_loop_groups, groups, (size_t)g * sizeof(WgLoopGroup), cudaMemcpyHostToDevice, g_stream) !=
         cudaSuccess)
         return -1;
     int rows13 = 2 * inter;
-    const int tc = g_ink_tc;
+    const int tc = g_loop_tc;
     if (tc) {
-        dim3 t1((rows13 + INK_TC_BM - 1) / INK_TC_BM, g);
-        ink_tc_kernel<<<t1, 128, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
+        dim3 t1((rows13 + LT_TC_BM - 1) / LT_TC_BM, g);
+        loop_tc_kernel<<<t1, 128, 0, g_stream>>>(fmt, d_loop_groups, 0, rows13, d, g_x, d_loop_idx, d_loop_rgu);
     } else {
         dim3 g1((rows13 + 7) / 8, g);
-        ink_gemm_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_ink_groups, 0, rows13, d, g_x, d_ink_idx, d_ink_rgu);
+        loop_gemm_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_groups, 0, rows13, d, g_x, d_loop_idx, d_loop_rgu);
     }
-    int total = g_ink_total;
-    ink_act_rows_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_ink_rgu, d_ink_wts, gc,
-                                                                           uc, d_ink_ract);
+    int total = g_loop_total;
+    loop_act_rows_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_loop_rgu, d_loop_wts, gc,
+                                                                           uc, d_loop_ract);
     if (tc) {
-        dim3 t2((d + INK_TC_BM - 1) / INK_TC_BM, g);
-        ink_tc_kernel<<<t2, 128, 0, g_stream>>>(fmt, d_ink_groups, 1, d, inter, d_ink_ract, NULL, d_ink_ry);
+        dim3 t2((d + LT_TC_BM - 1) / LT_TC_BM, g);
+        loop_tc_kernel<<<t2, 128, 0, g_stream>>>(fmt, d_loop_groups, 1, d, inter, d_loop_ract, NULL, d_loop_ry);
     } else {
         dim3 g2((d + 7) / 8, g);
-        ink_gemm_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_ink_groups, 1, d, inter, d_ink_ract, NULL, d_ink_ry);
+        loop_gemm_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_groups, 1, d, inter, d_loop_ract, NULL, d_loop_ry);
     }
     if (cudaGetLastError() != cudaSuccess) return -1;
     return (int)cudaStreamSynchronize(g_stream);
 }
 
-int wg_ink_rows_end(int n, int k, int d, float *out_host) {
-    ink_combine_kernel<<<(n * d + 255) / 256, 256, 0, g_stream>>>(n, k, d, d_ink_asg, d_ink_ry, g_out);
+int wg_loop_rows_end(int n, int k, int d, float *out_host) {
+    loop_combine_kernel<<<(n * d + 255) / 256, 256, 0, g_stream>>>(n, k, d, d_loop_asg, d_loop_ry, g_out);
     if (cudaGetLastError() != cudaSuccess) return -1;
     return wg_finish((size_t)n * d, out_host);
 }
@@ -5833,22 +5864,45 @@ int wg_ink_rows_end(int n, int k, int d, float *out_host) {
 // the per-head sink as an extra logit whose value is zero. head_dim is 128:
 // each lane holds four dimensions.
 
-#define INK_AW 8          // warps per block
+#define LT_AW 8          // warps per block
 
 // Every lane gets the sum (`wg_warp_reduce` leaves it in lane 0 only).
-__device__ __forceinline__ float ink_warp_allsum(float v) {
+__device__ __forceinline__ float loop_warp_allsum(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
     return v;
 }
-#define INK_PROF 1024     // max relative extent kept in shared memory
+#define LT_PROF 1024     // max relative extent kept in shared memory
 
-__global__ void ink_attn_kernel(const float *q, const float *r, const float *sink, const __half *kc, const __half *vc,
+// --- Inkling 2 KV at 4 bits ----------------------------------------------------
+// Each 32-dim block of a KV row is 16 packed bytes plus an f16 scale, with
+// `value = (q - 8) * d` and `d = max|v| / 7`: 18 bytes a block, 576 bytes a row
+// for eight KV heads of 128 (2048 as f16). The kernels stage a packed tile into
+// the same shared-memory halves they always used, so only the loads changed.
+// The host path is untouched; only the device ring is packed.
+#define LT_Q4B 18
+
+__device__ __forceinline__ float loop_q4_scale(const unsigned char *blk) {
+    return __half2float(*reinterpret_cast<const __half *>(blk + 16));
+}
+
+// Four consecutive values starting at byte `j` of the block (`blk` is the
+// block's base: the scale lives at +16 whatever `j` is).
+__device__ __forceinline__ void loop_q4_quad(const unsigned char *blk, int j, float *o) {
+    unsigned char b0 = blk[j], b1 = blk[j + 1];
+    float d = loop_q4_scale(blk);
+    o[0] = ((b0 & 15) - 8) * d;
+    o[1] = ((b0 >> 4) - 8) * d;
+    o[2] = ((b1 & 15) - 8) * d;
+    o[3] = ((b1 >> 4) - 8) * d;
+}
+
+__global__ void loop_attn_kernel(const float *q, const float *r, const float *sink, const __half *kc, const __half *vc,
                                 const float *table, int n, int h, int kvh, int dr, int ext, int window, int cap,
-                                int pos0, int first_kept, float scale, float *ctx) {
-    __shared__ float prof[INK_AW][INK_PROF];
+                                int pos0, int first_kept, float scale, float *ctx, int q4) {
+    __shared__ float prof[LT_AW][LT_PROF];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int job = blockIdx.x * INK_AW + warp;
+    int job = blockIdx.x * LT_AW + warp;
     if (job >= n * h) return;
     int t = job / h, hh = job % h, kh = hh / (h / kvh);
     int pos = pos0 + t;
@@ -5860,7 +5914,7 @@ __global__ void ink_attn_kernel(const float *q, const float *r, const float *sin
     const float *rh = r + ((size_t)t * h + hh) * dr;
     int span = pos - lo + 1;
     int np = span < ext ? span : ext;
-    if (np > INK_PROF) np = INK_PROF;
+    if (np > LT_PROF) np = LT_PROF;
     for (int dd = lane; dd < np; dd += 32) {
         const float *tb = table + (size_t)dd * dr;
         float b = rh[0] * tb[0];
@@ -5873,22 +5927,34 @@ __global__ void ink_attn_kernel(const float *q, const float *r, const float *sin
     float l = 1.0f;  // the sink's own term, exp(sink - m) with m = sink
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     size_t kv = (size_t)kvh * hd;
+    const int q4row = kvh * 4 * LT_Q4B;
+    const int q4b = (kh * 4 + (lane >> 3)) * LT_Q4B;
+    const int q4j = (lane & 7) * 2;
     for (int p = lo; p <= pos; p++) {
-        size_t row = (size_t)(p % cap) * kv + (size_t)kh * hd + lane * 4;
-        const __half2 *k2 = reinterpret_cast<const __half2 *>(kc + row);
-        float2 ka = __half22float2(k2[0]), kb = __half22float2(k2[1]);
-        float s = q0 * ka.x + q1 * ka.y + q2 * kb.x + q3 * kb.y;
-        s = ink_warp_allsum(s) * scale;
+        float kf[4], vf[4];
+        if (q4) {
+            size_t row = (size_t)(p % cap) * q4row + q4b;
+            loop_q4_quad((const unsigned char *)kc + row, q4j, kf);
+            loop_q4_quad((const unsigned char *)vc + row, q4j, vf);
+        } else {
+            size_t row = (size_t)(p % cap) * kv + (size_t)kh * hd + lane * 4;
+            float2 ka = __half22float2(reinterpret_cast<const __half2 *>(kc + row)[0]);
+            float2 kb = __half22float2(reinterpret_cast<const __half2 *>(kc + row)[1]);
+            float2 va = __half22float2(reinterpret_cast<const __half2 *>(vc + row)[0]);
+            float2 vb = __half22float2(reinterpret_cast<const __half2 *>(vc + row)[1]);
+            kf[0] = ka.x; kf[1] = ka.y; kf[2] = kb.x; kf[3] = kb.y;
+            vf[0] = va.x; vf[1] = va.y; vf[2] = vb.x; vf[3] = vb.y;
+        }
+        float s = q0 * kf[0] + q1 * kf[1] + q2 * kf[2] + q3 * kf[3];
+        s = loop_warp_allsum(s) * scale;
         int dist = pos - p;
         if (dist < np) s += prof[warp][dist];
         float mn = fmaxf(m, s);
         float c = __expf(m - mn), w = __expf(s - mn);
-        const __half2 *v2 = reinterpret_cast<const __half2 *>(vc + row);
-        float2 va = __half22float2(v2[0]), vb = __half22float2(v2[1]);
-        a0 = a0 * c + w * va.x;
-        a1 = a1 * c + w * va.y;
-        a2 = a2 * c + w * vb.x;
-        a3 = a3 * c + w * vb.y;
+        a0 = a0 * c + w * vf[0];
+        a1 = a1 * c + w * vf[1];
+        a2 = a2 * c + w * vf[2];
+        a3 = a3 * c + w * vf[3];
         l = l * c + w;
         m = mn;
     }
@@ -5910,27 +5976,29 @@ __global__ void ink_attn_kernel(const float *q, const float *r, const float *sin
 // online softmax needs one warp max and one warp sum per tile instead of a
 // reduction per key, and every pair reuses the same K/V tile. The relative bias
 // is read from the table per (pair, key); the sink starts each pair's softmax
-// as a zero-valued logit, as in `ink_attn_kernel`.
+// as a zero-valued logit, as in `loop_attn_kernel`.
 
-#define INK_T_QR 16       // query rows per block
-#define INK_T_KT 32       // keys per tile
-#define INK_T_KLD 130     // halves per K/V smem row: 65 words, so lane j's row is its own bank
-#define INK_T_MAXP 48     // pairs per block (16 rows x group <= 3)
+#define LT_T_QR 16       // query rows per block
+#define LT_T_KT 32       // keys per tile
+#define LT_T_KLD 130     // halves per K/V smem row: 65 words, so lane j's row is its own bank
+#define LT_T_MAXP 48     // pairs per block (16 rows x group <= 3)
 
-__global__ void ink_attn_tiled_kernel(const float *q, const float *r, const float *sink, const __half *kc,
+__global__ void loop_attn_tiled_kernel(const float *q, const float *r, const float *sink, const __half *kc,
                                       const __half *vc, const float *table, int n, int h, int kvh, int dr, int ext,
-                                      int window, int cap, int pos0, int first_kept, float scale, float *ctx) {
-    __shared__ __half sK[INK_T_KT][INK_T_KLD];
-    __shared__ __half sV[INK_T_KT][INK_T_KLD];
-    __shared__ float sQ[INK_T_MAXP][128];
-    __shared__ float sR[INK_T_MAXP][16];
+                                      int window, int cap, int pos0, int first_kept, float scale, float *ctx,
+                                      int q4) {
+    __shared__ __half sK[LT_T_KT][LT_T_KLD];
+    __shared__ __half sV[LT_T_KT][LT_T_KLD];
+    __shared__ float sQ[LT_T_MAXP][128];
+    __shared__ float sR[LT_T_MAXP][16];
     const int grp = h / kvh;
     const int kh = blockIdx.y;
-    const int t0 = blockIdx.x * INK_T_QR;
-    const int rows = n - t0 < INK_T_QR ? n - t0 : INK_T_QR;
+    const int t0 = blockIdx.x * LT_T_QR;
+    const int rows = n - t0 < LT_T_QR ? n - t0 : LT_T_QR;
     const int np = rows * grp;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t kv = (size_t)kvh * 128;
+    const int q4row = kvh * 4 * LT_Q4B;
     // Stage the pairs' queries and relative vectors. Pair p = (row p / grp, head kh*grp + p % grp).
     for (int i = tid; i < np * 128; i += blockDim.x) {
         int p = i >> 7, dd = i & 127;
@@ -5957,16 +6025,25 @@ __global__ void ink_attn_tiled_kernel(const float *q, const float *r, const floa
         a[j][0] = a[j][1] = a[j][2] = a[j][3] = 0.0f;
     }
     __syncthreads();
-    for (int k0 = klo; k0 <= pos_last; k0 += INK_T_KT) {
+    for (int k0 = klo; k0 <= pos_last; k0 += LT_T_KT) {
         // Load the tile (keys k0 .. k0+31) as half2 pairs.
-        for (int i = tid; i < INK_T_KT * 64; i += blockDim.x) {
+        for (int i = tid; i < LT_T_KT * 64; i += blockDim.x) {
             int kk = i >> 6, c2 = i & 63;
             int p = k0 + kk;
             __half2 kz = __float2half2_rn(0.0f), vz = kz;
             if (p <= pos_last) {
-                size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + 2 * c2;
-                kz = *reinterpret_cast<const __half2 *>(kc + row);
-                vz = *reinterpret_cast<const __half2 *>(vc + row);
+                if (q4) {
+                    size_t row = (size_t)(p % cap) * q4row + (size_t)(kh * 4 + (c2 >> 4)) * LT_Q4B;
+                    const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
+                    unsigned char kx = kb[c2 & 15], vx = vb[c2 & 15];
+                    float kd = loop_q4_scale(kb), vd = loop_q4_scale(vb);
+                    kz = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
+                    vz = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
+                } else {
+                    size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + 2 * c2;
+                    kz = *reinterpret_cast<const __half2 *>(kc + row);
+                    vz = *reinterpret_cast<const __half2 *>(vc + row);
+                }
             }
             *reinterpret_cast<__half2 *>(&sK[kk][2 * c2]) = kz;
             *reinterpret_cast<__half2 *>(&sV[kk][2 * c2]) = vz;
@@ -6009,7 +6086,7 @@ __global__ void ink_attn_tiled_kernel(const float *q, const float *r, const floa
             for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
             l[j] = l[j] * c + wsum;
             float a0 = a[j][0] * c, a1 = a[j][1] * c, a2 = a[j][2] * c, a3 = a[j][3] * c;
-            for (int kk = 0; kk < INK_T_KT; kk++) {
+            for (int kk = 0; kk < LT_T_KT; kk++) {
                 float wk = __shfl_sync(0xffffffffu, w, kk);
                 if (wk == 0.0f) continue;
                 float2 va = __half22float2(*reinterpret_cast<const __half2 *>(&sV[kk][lane * 4]));
@@ -6047,23 +6124,24 @@ __global__ void ink_attn_tiled_kernel(const float *q, const float *r, const floa
 // partials afterwards. Split 0 owns the sink's logit (a zero-valued term), the
 // others start empty, so the merge is the usual max/renormalise.
 
-#define INK_T_PART 130  // m, l, 128 accumulator values per (pair, split)
+#define LT_T_PART 130  // m, l, 128 accumulator values per (pair, split)
 
-__global__ void ink_attn_split_kernel(const float *q, const float *r, const float *sink, const __half *kc,
+__global__ void loop_attn_split_kernel(const float *q, const float *r, const float *sink, const __half *kc,
                                       const __half *vc, const float *table, int n, int h, int kvh, int dr, int ext,
                                       int window, int cap, int pos0, int first_kept, int ksplit, float scale,
-                                      float *part) {
-    __shared__ __half sK[INK_T_KT][INK_T_KLD];
-    __shared__ __half sV[INK_T_KT][INK_T_KLD];
-    __shared__ float sQ[INK_T_MAXP][128];
-    __shared__ float sR[INK_T_MAXP][16];
+                                      float *part, int q4) {
+    __shared__ __half sK[LT_T_KT][LT_T_KLD];
+    __shared__ __half sV[LT_T_KT][LT_T_KLD];
+    __shared__ float sQ[LT_T_MAXP][128];
+    __shared__ float sR[LT_T_MAXP][16];
     const int grp = h / kvh;
     const int kh = blockIdx.y, sp = blockIdx.z;
-    const int t0 = blockIdx.x * INK_T_QR;
-    const int rows = n - t0 < INK_T_QR ? n - t0 : INK_T_QR;
+    const int t0 = blockIdx.x * LT_T_QR;
+    const int rows = n - t0 < LT_T_QR ? n - t0 : LT_T_QR;
     const int np = rows * grp;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t kv = (size_t)kvh * 128;
+    const int q4row = kvh * 4 * LT_Q4B;
     for (int i = tid; i < np * 128; i += blockDim.x) {
         int p = i >> 7, dd = i & 127;
         int t = t0 + p / grp, hh = kh * grp + p % grp;
@@ -6097,17 +6175,26 @@ __global__ void ink_attn_split_kernel(const float *q, const float *r, const floa
         a[j][0] = a[j][1] = a[j][2] = a[j][3] = 0.0f;
     }
     __syncthreads();
-    for (int k0 = ks; k0 <= ke; k0 += INK_T_KT) {
+    for (int k0 = ks; k0 <= ke; k0 += LT_T_KT) {
         // `key <= ke` matters: a split ends mid-tile, and without it the
         // boundary tile's keys past `ke` would be counted by two splits.
-        for (int i = tid; i < INK_T_KT * 64; i += blockDim.x) {
+        for (int i = tid; i < LT_T_KT * 64; i += blockDim.x) {
             int kk = i >> 6, c2 = i & 63;
             int p = k0 + kk;
             __half2 kz = __float2half2_rn(0.0f), vz = kz;
             if (p <= ke) {
-                size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + 2 * c2;
-                kz = *reinterpret_cast<const __half2 *>(kc + row);
-                vz = *reinterpret_cast<const __half2 *>(vc + row);
+                if (q4) {
+                    size_t row = (size_t)(p % cap) * q4row + (size_t)(kh * 4 + (c2 >> 4)) * LT_Q4B;
+                    const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
+                    unsigned char kx = kb[c2 & 15], vx = vb[c2 & 15];
+                    float kd = loop_q4_scale(kb), vd = loop_q4_scale(vb);
+                    kz = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
+                    vz = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
+                } else {
+                    size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + 2 * c2;
+                    kz = *reinterpret_cast<const __half2 *>(kc + row);
+                    vz = *reinterpret_cast<const __half2 *>(vc + row);
+                }
             }
             *reinterpret_cast<__half2 *>(&sK[kk][2 * c2]) = kz;
             *reinterpret_cast<__half2 *>(&sV[kk][2 * c2]) = vz;
@@ -6150,7 +6237,7 @@ __global__ void ink_attn_split_kernel(const float *q, const float *r, const floa
             for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
             l[j] = l[j] * c + wsum;
             float a0 = a[j][0] * c, a1 = a[j][1] * c, a2 = a[j][2] * c, a3 = a[j][3] * c;
-            for (int kk = 0; kk < INK_T_KT; kk++) {
+            for (int kk = 0; kk < LT_T_KT; kk++) {
                 float wk = __shfl_sync(0xffffffffu, w, kk);
                 if (wk == 0.0f) continue;
                 float2 va = __half22float2(*reinterpret_cast<const __half2 *>(&sV[kk][lane * 4]));
@@ -6170,7 +6257,7 @@ __global__ void ink_attn_split_kernel(const float *q, const float *r, const floa
         int p = warp + 8 * j;
         if (p >= np) break;
         size_t pair = (size_t)(t0 + p / grp) * h + (kh * grp + p % grp);
-        float *o = part + (pair * ksplit + sp) * INK_T_PART;
+        float *o = part + (pair * ksplit + sp) * LT_T_PART;
         if (lane == 0) {
             o[0] = m[j];
             o[1] = l[j];
@@ -6183,16 +6270,16 @@ __global__ void ink_attn_split_kernel(const float *q, const float *r, const floa
 }
 
 // Merge the per-split online softmax states and write the head's rows.
-__global__ void ink_attn_combine_kernel(const float *part, int n, int h, int kvh, int ksplit, float *ctx) {
+__global__ void loop_attn_combine_kernel(const float *part, int n, int h, int kvh, int ksplit, float *ctx) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * h * 128) return;
     int p = i >> 7, d = i & 127;
-    const float *g = part + ((size_t)p * ksplit) * INK_T_PART;
+    const float *g = part + ((size_t)p * ksplit) * LT_T_PART;
     float m = -INFINITY;
-    for (int s = 0; s < ksplit; s++) m = fmaxf(m, g[s * INK_T_PART]);
+    for (int s = 0; s < ksplit; s++) m = fmaxf(m, g[s * LT_T_PART]);
     float l = 0.0f, acc = 0.0f;
     for (int s = 0; s < ksplit; s++) {
-        const float *o = g + (size_t)s * INK_T_PART;
+        const float *o = g + (size_t)s * LT_T_PART;
         if (o[0] == -INFINITY) continue;
         float w = __expf(o[0] - m);
         l += o[1] * w;
@@ -6201,43 +6288,43 @@ __global__ void ink_attn_combine_kernel(const float *part, int n, int h, int kvh
     ctx[(size_t)p * 128 + d] = l > 0.0f ? acc / l : 0.0f;
 }
 
-static int g_ink_attn_tiled = 2;
+static int g_loop_attn_tiled = 2;
 
 extern "C" {
 // 2: key-tiled on window layers (default); 1: everywhere; 0: one warp per (row, head).
-void wg_ink_set_attn_tiled(int on) { g_ink_attn_tiled = on; }
+void wg_loop_set_attn_tiled(int on) { g_loop_attn_tiled = on; }
 }
 
-static float *d_ink_q = NULL, *d_ink_r = NULL, *d_ink_s = NULL, *d_ink_ctx = NULL, *d_ink_part = NULL;
-static size_t c_ink_q = 0, c_ink_r = 0, c_ink_s = 0, c_ink_ctx = 0, c_ink_part = 0;
+static float *d_loop_q = NULL, *d_loop_r = NULL, *d_loop_s = NULL, *d_loop_ctx = NULL, *d_loop_part = NULL;
+static size_t c_loop_q = 0, c_loop_r = 0, c_loop_s = 0, c_loop_ctx = 0, c_loop_part = 0;
 
 extern "C" {
 
 // ctx[n x h x 128] for rows at positions pos0..pos0+n, whose keys are already
 // in `kc`/`vc`. `window` 0 means full attention. Requires head_dim 128 and
 // a relative extent of at most 1024.
-int wg_ink_attn(const float *q, const float *r, const float *sink, const void *kc, const void *vc, const float *table,
+int wg_loop_attn(const float *q, const float *r, const float *sink, const void *kc, const void *vc, const float *table,
                 int n, int h, int kvh, int hd, int dr, int ext, int window, int cap, int pos0, int first_kept, float scale,
-                float *ctx_host) {
+                float *ctx_host, int q4) {
     // Distinct codes so a refusal says where: -2 geometry, -3 device scratch,
     // -4 pinned staging, -5 copies, -6 launch, -7 sync.
-    if (hd != 128 || ext > INK_PROF || n <= 0 || h % kvh != 0) return -2;
+    if (hd != 128 || ext > LT_PROF || n <= 0 || h % kvh != 0) return -2;
     if (wg_streams() != 0) return -6;
     size_t nq = (size_t)n * h * hd, nr = (size_t)n * h * dr, ns = (size_t)n * h;
-    if (ink_grow((void **)&d_ink_q, &c_ink_q, nq * 4) || ink_grow((void **)&d_ink_r, &c_ink_r, nr * 4) ||
-        ink_grow((void **)&d_ink_s, &c_ink_s, ns * 4) || ink_grow((void **)&d_ink_ctx, &c_ink_ctx, nq * 4))
+    if (loop_grow((void **)&d_loop_q, &c_loop_q, nq * 4) || loop_grow((void **)&d_loop_r, &c_loop_r, nr * 4) ||
+        loop_grow((void **)&d_loop_s, &c_loop_s, ns * 4) || loop_grow((void **)&d_loop_ctx, &c_loop_ctx, nq * 4))
         return -3;
     if (wg_ensure_host(nq) != 0) return -4;
     memcpy(h_x, q, nq * 4);
-    if (cudaMemcpyAsync(d_ink_q, h_x, nq * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
-    if (cudaMemcpyAsync(d_ink_r, r, nr * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
-    if (cudaMemcpyAsync(d_ink_s, sink, ns * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
+    if (cudaMemcpyAsync(d_loop_q, h_x, nq * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
+    if (cudaMemcpyAsync(d_loop_r, r, nr * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
+    if (cudaMemcpyAsync(d_loop_s, sink, ns * 4, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -5;
     // 2 (default): tiled on window layers, and on full layers for a decode-sized
     // row count. During prefill the tiled kernel was slower on full layers at 8k
     // (106 s vs 60 s); at decode it is faster (30.3 vs 35.0 ms a token at 1k,
     // measured 2026-11-25), so the choice follows `n`.
     // 1: everywhere; 0: never.
-    if (g_ink_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_ink_attn_tiled == 1 || window > 0 || n <= 8)) {
+    if (g_loop_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_loop_attn_tiled == 1 || window > 0 || n <= 8)) {
         // Decode on a full layer: split the visible span across blocks so the
         // card is not limited to one block per KV head (see the split kernel).
         int klo = window > 0 ? pos0 + 1 - window : 0;
@@ -6246,42 +6333,42 @@ int wg_ink_attn(const float *q, const float *r, const float *sink, const void *k
         int span = pos0 + n - klo;
         int ksplit = (window > 0 || n > 8) ? 1 : (span + 2047) / 2048;
         if (ksplit > 16) ksplit = 16;
-        // `WEAVER_INK_ATTN_KSPLIT` pins the split count (1 disables it); it exists
+        // `WEAVER_LOOP_ATTN_KSPLIT` pins the split count (1 disables it); it exists
         // so the split path can be A/B'd and compared with the tiled one.
-        if (const char *ks = getenv("WEAVER_INK_ATTN_KSPLIT")) ksplit = atoi(ks);
+        if (const char *ks = getenv("WEAVER_LOOP_ATTN_KSPLIT")) ksplit = atoi(ks);
         if (ksplit < 1) ksplit = 1;
         if (ksplit > 16) ksplit = 16;
-        if (ksplit > 1 && ink_grow((void **)&d_ink_part, &c_ink_part, (size_t)n * h * ksplit * INK_T_PART * 4) == 0) {
-            dim3 gs((n + INK_T_QR - 1) / INK_T_QR, kvh, ksplit);
-            ink_attn_split_kernel<<<gs, 256, 0, g_stream>>>(d_ink_q, d_ink_r, d_ink_s, (const __half *)kc,
+        if (ksplit > 1 && loop_grow((void **)&d_loop_part, &c_loop_part, (size_t)n * h * ksplit * LT_T_PART * 4) == 0) {
+            dim3 gs((n + LT_T_QR - 1) / LT_T_QR, kvh, ksplit);
+            loop_attn_split_kernel<<<gs, 256, 0, g_stream>>>(d_loop_q, d_loop_r, d_loop_s, (const __half *)kc,
                                                             (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
-                                                            pos0, first_kept, ksplit, scale, d_ink_part);
+                                                            pos0, first_kept, ksplit, scale, d_loop_part, q4);
             int pairs = n * h * 128;
-            ink_attn_combine_kernel<<<(pairs + 255) / 256, 256, 0, g_stream>>>(d_ink_part, n, h, kvh, ksplit, d_ink_ctx);
+            loop_attn_combine_kernel<<<(pairs + 255) / 256, 256, 0, g_stream>>>(d_loop_part, n, h, kvh, ksplit, d_loop_ctx);
         } else {
-            dim3 grid((n + INK_T_QR - 1) / INK_T_QR, kvh);
-            ink_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(d_ink_q, d_ink_r, d_ink_s, (const __half *)kc,
+            dim3 grid((n + LT_T_QR - 1) / LT_T_QR, kvh);
+            loop_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(d_loop_q, d_loop_r, d_loop_s, (const __half *)kc,
                                                              (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
-                                                             pos0, first_kept, scale, d_ink_ctx);
+                                                             pos0, first_kept, scale, d_loop_ctx, q4);
         }
     } else {
         int jobs = n * h;
-        ink_attn_kernel<<<(jobs + INK_AW - 1) / INK_AW, INK_AW * 32, 0, g_stream>>>(
-            d_ink_q, d_ink_r, d_ink_s, (const __half *)kc, (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
-            pos0, first_kept, scale, d_ink_ctx);
+        loop_attn_kernel<<<(jobs + LT_AW - 1) / LT_AW, LT_AW * 32, 0, g_stream>>>(
+            d_loop_q, d_loop_r, d_loop_s, (const __half *)kc, (const __half *)vc, table, n, h, kvh, dr, ext, window, cap,
+            pos0, first_kept, scale, d_loop_ctx, q4);
     }
     if (cudaGetLastError() != cudaSuccess) return -6;
-    if (cudaMemcpyAsync(h_out, d_ink_ctx, nq * 4, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -5;
+    if (cudaMemcpyAsync(h_out, d_loop_ctx, nq * 4, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -5;
     if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -7;
     memcpy(ctx_host, h_out, nq * 4);
     return 0;
 }
 
-// Write `rows` f16 rows of `kv` halves into a device ring at slot `slot0`
-// (no wrap inside one call; the caller splits).
-int wg_ink_kv_put(void *dst, const uint16_t *src, size_t halves) {
+// Write `bytes` bytes into a device ring at `slot0` (no wrap inside one call;
+// the caller splits).
+int wg_loop_kv_put(void *dst, const uint8_t *src, size_t bytes) {
     if (wg_streams() != 0) return -1;
-    if (cudaMemcpyAsync(dst, src, halves * 2, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
     return (int)cudaStreamSynchronize(g_stream);
 }
 

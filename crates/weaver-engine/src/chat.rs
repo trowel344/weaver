@@ -23,6 +23,8 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 mod serve;
@@ -33,7 +35,7 @@ use crate::cfg::AttnKind;
 use crate::expert::{ExpertSource, NoExperts, PagingStats, Q4Paged};
 use crate::gen::{resume_prefix, sample, GenConfig, Rng};
 use crate::gpu;
-use crate::inkling::{InkConfig, InkModel, InkState};
+use crate::loopedtrans::{LoopConfig, LoopModel, LoopState};
 use crate::model::Model;
 use crate::tokenizer::Tokenizer;
 use weaver_pager::q4;
@@ -319,7 +321,6 @@ struct Session {
     experts: Box<dyn ExpertSource>,
     tk: Tokenizer,
     name: String,
-    on_gpu: bool,
     system: String,
     /// The model has a reasoning template and the user left it enabled. The
     /// terminal renders reasoning separately from the final answer.
@@ -341,13 +342,17 @@ struct Session {
     top_p: f32,
     max_new: usize,
     seed: u64,
+    /// Set by the interactive view when the reply should stop: the decode
+    /// loops check it between tokens, so Esc and Ctrl-C cut a reply short
+    /// instead of waiting for it to finish.
+    cancel: Arc<AtomicBool>,
 }
 
 /// A depth-mixed checkpoint's decoder plus the exact ids its state covers.
 /// The state only ever grows: each turn feeds what the history added since.
 struct InkChat {
-    model: InkModel,
-    state: InkState,
+    model: LoopModel,
+    state: LoopState,
     fed: Vec<u32>,
 }
 
@@ -363,6 +368,8 @@ struct TurnReport {
     /// `Some(limit)` when the reply was cut off at the output limit rather
     /// than ended by the model; the reasoning block counts against it.
     limit: Option<usize>,
+    /// The user stopped the reply with Esc or Ctrl-C.
+    stopped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,10 +482,11 @@ impl TurnReport {
     /// glance while writing, not the full log line.
     fn brief(&self) -> String {
         format!(
-            "{:.1} tok/s · {} tok · ttft {:.1}s",
+            "{:.1} tok/s · {} tok · ttft {:.1}s{}",
             self.tok_per_s,
             self.n,
-            self.ttft_ms / 1000.0
+            self.ttft_ms / 1000.0,
+            if self.stopped { " · stopped" } else { "" }
         )
     }
 
@@ -505,6 +513,9 @@ impl TurnReport {
                 " · stopped at the output limit ({limit} tokens, reasoning included): raise it with --max or in Settings"
             ));
         }
+        if self.stopped {
+            line.push_str(" · stopped by the user");
+        }
         line
     }
 }
@@ -515,6 +526,17 @@ impl Session {
         // setup screen can change the context after `run` set the variable, so
         // it is set here, from the value this load will actually use.
         std::env::set_var("WEAVER_CTX", opts.ctx.to_string());
+        // A long packed model is the agent case: at 100k a 4k chunk reads the
+        // whole expert set 24 times, while 32k needs 3-4 sweeps. The expert
+        // budget reserves this chunk's residual stream (`budget`), so the
+        // device prefill still fits the card. Set before any model load: the
+        // chunk is read once per process.
+        if opts.experts.is_some()
+            && opts.ctx >= 65_536
+            && std::env::var_os("WEAVER_PREFILL_CHUNK").is_none()
+        {
+            std::env::set_var("WEAVER_PREFILL_CHUNK", "32768");
+        }
         macro_rules! note {
             ($($arg:tt)*) => {
                 if !opts.quiet {
@@ -530,7 +552,7 @@ impl Session {
 
         if opts.dense.is_none() {
             if let Some(dir) = opts.model.clone().or_else(detect_model) {
-                if let Ok(Some(_)) = InkConfig::from_dir(&dir) {
+                if let Ok(Some(_)) = LoopConfig::from_dir(&dir) {
                     return Self::load_ink(opts, &dir, use_gpu);
                 }
             }
@@ -582,6 +604,14 @@ impl Session {
                     let r = model.reserve_kv_mirrors();
                     if r > 0 {
                         note!("  kv mirror reserved: {:.0} MiB", r as f64 / (1u64 << 20) as f64);
+                    }
+                    // The device q4 map is keyed by the host projection's
+                    // address, not its bytes. Once it is registered, the host
+                    // pages are dead weight; dropping them here is what lets
+                    // WEAVER_RAM_GIB=auto size a real second expert tier.
+                    if env_flag("WEAVER_RELEASE_HOST") {
+                        let freed = model.release_host_pages();
+                        note!("  host dense pages released: {:.0} MiB", freed as f64 / (1u64 << 20) as f64);
                     }
                 }
                 let (layout, blobs) = q4::layout_of_file(container)
@@ -691,6 +721,19 @@ impl Session {
                 if env_flag("WEAVER_DENSE_Q4") {
                     let _ = model.shed_dense_to_q4();
                 }
+                if use_gpu {
+                    if model.prepare_device_decode() {
+                        note!("  device decode: engine ready");
+                    }
+                    let r = model.reserve_kv_mirrors();
+                    if r > 0 {
+                        note!("  kv mirror reserved: {:.0} MiB", r as f64 / (1u64 << 20) as f64);
+                    }
+                    if env_flag("WEAVER_RELEASE_HOST") {
+                        let freed = model.release_host_pages();
+                        note!("  host dense pages released: {:.0} MiB", freed as f64 / (1u64 << 20) as f64);
+                    }
+                }
                 let experts = match loaded.experts {
                     Some(r) => Box::new(r) as Box<dyn ExpertSource>,
                     None => Box::new(NoExperts) as Box<dyn ExpertSource>,
@@ -761,7 +804,6 @@ impl Session {
             experts,
             tk,
             name: name.clone(),
-            on_gpu,
             system: opts.system.clone(),
             thinking,
             eos,
@@ -774,6 +816,7 @@ impl Session {
             top_p: opts.top_p,
             max_new: opts.max_new,
             seed: opts.seed,
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -786,7 +829,7 @@ impl Session {
         if !opts.quiet {
             eprintln!("loading {}…", dir.display());
         }
-        let model = InkModel::load_with(dir, use_gpu, opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
+        let model = LoopModel::load_with(dir, use_gpu, opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
         let tk = Tokenizer::open(opts.tokenizer.as_deref().unwrap_or(dir)).map_err(|e| format!("tokenizer: {e}"))?;
         for want in ["<|message_user|>", "<|content_text|>", "<|end_message|>"] {
             if tk.special_id(want).is_none() {
@@ -820,7 +863,6 @@ impl Session {
             experts: Box::new(NoExperts),
             tk,
             name,
-            on_gpu,
             system: opts.system.clone(),
             thinking: !opts.no_think,
             eos: None,
@@ -833,6 +875,7 @@ impl Session {
             top_p: opts.top_p,
             max_new: opts.max_new,
             seed: opts.seed,
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -945,6 +988,7 @@ impl Session {
             return Err("prompt is implausibly large".into());
         }
 
+        self.cancel.store(false, Ordering::Relaxed);
         let resume = self.cache.take();
         let model = self.model.as_mut().expect("general model");
         let resumed = resume_prefix(model, &ids, resume);
@@ -964,8 +1008,13 @@ impl Session {
         let mut bytes: Vec<u8> = Vec::new();
         let mut shown = 0usize;
         let mut splitter = ThinkSplitter::new(self.thinking);
+        let mut stopped = false;
 
         for step in 0..max_new {
+            if self.cancel.swap(false, Ordering::Relaxed) {
+                stopped = true;
+                break;
+            }
             let tok = sample(&logits, &cfg, &mut rng);
             gen_ids.push(tok);
             if self.tk.eos.contains(&tok) {
@@ -1072,9 +1121,11 @@ impl Session {
             prompt_tokens,
             stats,
             total_s,
-            limit: (gen_ids.len() == max_new
+            limit: (!stopped
+                && gen_ids.len() == max_new
                 && !gen_ids.last().is_some_and(|t| self.tk.eos.contains(t)))
                 .then_some(max_new),
+            stopped,
         }))
     }
 }
@@ -1112,6 +1163,7 @@ impl Session {
             ));
         }
         let max_new = self.max_new.min(room);
+        self.cancel.store(false, Ordering::Relaxed);
         let ink = self.ink.as_mut().expect("ink session");
         if !ids.starts_with(&ink.fed) {
             ink.state = ink.model.new_state(self.max_ctx);
@@ -1143,7 +1195,12 @@ impl Session {
         let mut gen_ids: Vec<u32> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
         let mut shown = 0usize;
+        let mut stopped = false;
         for step in 0..max_new {
+            if self.cancel.swap(false, Ordering::Relaxed) {
+                stopped = true;
+                break;
+            }
             let tok = sample(&scores, &cfg, &mut rng);
             gen_ids.push(tok);
             if Some(tok) == end_sampling || self.tk.eos.contains(&tok) {
@@ -1186,10 +1243,12 @@ impl Session {
             prompt_tokens: ids.len(),
             stats: PagingStats::default(),
             total_s,
-            limit: (gen_ids.len() == max_new
+            limit: (!stopped
+                && gen_ids.len() == max_new
                 && gen_ids.last() != end_sampling.as_ref()
                 && !gen_ids.last().is_some_and(|t| self.tk.eos.contains(t)))
                 .then_some(max_new),
+            stopped,
         }))
     }
 }

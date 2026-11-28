@@ -36,7 +36,7 @@ pub mod expert;
 pub mod gen;
 pub mod gptq;
 pub mod gptq_solve;
-pub mod inkling;
+pub mod loopedtrans;
 pub mod kvtier;
 pub mod devdec;
 pub mod lookahead;
