@@ -1208,4 +1208,4 @@ fix. The devdec parity tests pin request order (`WEAVER_DETERMINISTIC=1` in thei
 `kvtier.rs` has the atomic write, `.held` recovery and full-length check.
 
 **Release paperwork:** `LICENSE` is Apache-2.0, and the three manifests carry
-`license = "Apache-2.0"`. Version stays 0.1.0; no tag was cut and nothing was pushed.
+`license = "Apache-2.0"`. Version 0.2.0; no tag was cut and nothing was pushed.
