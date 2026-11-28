@@ -26,6 +26,9 @@ of where things came from.
 | `target/qwen30b/experts.q4` | 15 G | 30B experts, 4-bit container | same | **keep — irreplaceable** |
 | `target/qwen30b/tokenizer.json`, `tokenizer_config.json` | 11 M | the 30B's tokenizer, which the packed dir lacked (chat could not load it) | `Qwen/Qwen3-30B-A3B` (fetched 2026-11-22; shared by every Qwen3-30B-A3B variant) | keep — re-fetchable |
 | `target/inkling2mini/` | 19.5 G | Inkling-2-Mini (26.4B, 3.4B active; depth-mixed, looped; NVFP4/MXFP8 experts as released), run directly — no packing step | `thinkingmachines/Inkling-2-Mini` (Apache 2.0 + AUP; fetched 2026-11-22, size = `x-linked-size` 19526019168) | keep — re-fetchable |
+| `target/qwen35-4b/` | 8.8 G | Qwen3.5-4B (4.2B dense hybrid, GDN + full attention), run directly — no packing step | `Qwen/Qwen3.5-4B` (fetched 2026-11-27) | keep — re-fetchable, the small end of `bench/MODELS.md` |
+| `target/qwen35-35b/` | 25 G | Qwen3.5-35B-A3B-GPTQ-Int4 packed: `dense/` 9.2 G f32 + `experts.q4` 16 G (10,240 blobs of 1.59 MiB) | `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` (raw 24 G repacked 2026-11-27, then deleted) | keep — this is the 35B row in `bench/MODELS.md` |
+| `target/qwen35-122b/` | ~79 G | Qwen3.5-122B-A10B packed: `dense/` ~21 G f32 (5.3 B params) + `experts.q4` ~58 G (48 layers x 256 experts, top-8) | `Qwen/Qwen3.5-122B-A10B` (bf16 source 250 G, fetched 2026-11-27) | keep — the 100B-class row |
 | `target/hf/tiny-inkling2/` | 0.2 G | tiny-random/inkling-2 fixture + `ref_inkling.f32` / `tok_ref.json` dumps | `tiny-random/inkling-2` | keep — test fixture |
 | `target/hf/tiny-inkling2-loop/` | 0.2 G | looped variant built by `bench/make_inkling_loop_fixture.py` + `ref_inkling.f32` | derived | keep — test fixture |
 | `target/qwen30b/dense/dense_payload.wvq4` | 460 M | the 30B's own GPTQ rounding, recovered | recovered from `dense/` | **keep** — this is the 30B's quality |

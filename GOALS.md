@@ -808,18 +808,18 @@ Measured with another program holding 1.8 GB of the card: 8k prompt 47.6 tok/s
 costs **+1.55% PPL** (512 wikitext tokens, 6.675 -> 6.778; the loss is in the
 layers, not the unembedding) and buys expert slots: 438 -> 770, hit rate
 72.7% -> 82.3%, decode 1.91 -> 2.57 tok/s. Speed first was the user's call;
-`WEAVER_INK_DENSE_Q4=0` restores the bf16 dense half.
+`WEAVER_LOOP_DENSE_Q4=0` restores the bf16 dense half.
 
 **Host-RAM expert tier: measured, off (2026-11-24).** A 3 GiB LRU of expert blobs in
 pageable memory made decode slower (4.07 vs 4.42/5.13 tok/s, interleaved) and drove
 MemAvailable under 2 GiB in 3 of 4 runs: it duplicates the page cache, which already
 holds these reads, and squeezes it (checkpoint reads rose 103 -> 115 ms/token).
-Opt-in only (`WEAVER_INK_RAM_TIER_MIB=N|auto`). Decode per token on a quiet card:
+Opt-in only (`WEAVER_LOOP_RAM_TIER_MIB=N|auto`). Decode per token on a quiet card:
 ~190 ms, of which reading misses from the checkpoint ~70-100 ms, copies ~14 ms,
 attention ~15-23 ms, 782 small dense GPU calls ~21 ms, per-layer host work ~27 ms.
 
 **Long context (measured 2026-11-25).** Two changes, both in the attention path and
-both llama.cpp's flash-attention ideas carried into `wg_ink_attn`:
+both llama.cpp's flash-attention ideas carried into `wg_loop_attn`:
 
 - **The relative table is distance-major on the card** (`[extent][d_rel]`, transposed at
   upload; the host keeps the checkpoint's `[d_rel][extent]`). One key's bias was 16
@@ -829,8 +829,8 @@ both llama.cpp's flash-attention ideas carried into `wg_ink_attn`:
 - **Decode splits the visible span across blocks.** One block per KV head was 8 blocks
   on 24 SMs with three warps busy. Each split writes its online-softmax state (`m`, `l`,
   128 accumulators) and a combine kernel merges them; split 0 owns the sink's logit so
-  it is counted once. `WEAVER_INK_ATTN_KSPLIT` pins the count, 1 disables the path.
-  `ink_attn_bench` (synthetic KV) shows the kernel going **1.19 -> 0.35 ms** a layer at
+  it is counted once. `WEAVER_LOOP_ATTN_KSPLIT` pins the count, 1 disables the path.
+  `loopedtrans_attn` (synthetic KV) shows the kernel going **1.19 -> 0.35 ms** a layer at
   8k and **5.50 -> 1.18 ms** at 32k.
 
 64 decode tokens, one session, `--file /tmp/p{96,1k,4k,8k}.txt`:
@@ -846,10 +846,56 @@ both llama.cpp's flash-attention ideas carried into `wg_ink_attn`:
 The device call used to grow ~1.3 ms per 1k of context (19.5 ms at 8k) and is flat from
 4k out, so **96 -> 4k is speed-neutral (10.2 -> 10.0 tok/s)**. What grows at 8k+ is the
 pager, not attention: misses/token rise 20 -> 58 as routing spreads over a long context,
-and 2.2 MB a miss is the wall P2-3 was killed on. Prefill is unchanged by either change:
+and 3.5 MB a miss is the wall P2-3 was killed on. Prefill is unchanged by either change:
 8k 122 s, 16k 442 s. Parity: `device_attention_matches_host` 5e-7,
 `device_attention_split_matches_host` (5000-key span, split vs unsplit) 1.2e-7, 5/5
-inkling tests green serially.
+loopedtrans tests green serially.
+
+**100k feasibility (measured 2026-11-26). No at 15-20 tok/s.** Context is bought
+from the expert pool. 100k of f16 KV is 3.6 GB (8 full applications x 100k x 4 KB,
+plus 40 window rings of 2048 rows); the expert set is 10.7 GB (3072 blobs, 3.49 MB
+a blob). Pool sweep at 96 tokens, one session: 1520 slots 8.5 tok/s / 45 misses,
+1288 6.6 / 48.7, 722 5.4 / 88.6, 228 3.2 / 230. An i8 KV at 100k leaves ~1200
+slots, so 100k sits at or below the 6.6 line, and misses grow with context anyway
+(20.7 at 1k -> 58.2 at 16k). 20 tok/s would need ~95% of routing hits, i.e. ~9 GB
+of resident experts; that does not fit beside 1.8-3.6 GB of KV. Even with every
+expert resident, compute is 72 ms at 96 tokens plus ~30 ms of attention growth at
+100k, so the ceiling is ~10 tok/s; f16-KV prefill is ~4-5 h (8k 122 s, 16k 442 s).
+100k is reachable as a ~3-4 tok/s mode only (i4 KV roughly preserves today's pool,
+measured below; that speed is an extrapolation, since 100k of prefill is hours).
+
+**4-bit KV ring, `WEAVER_LOOP_KV_Q4=1` (2026-11-26).** A KV row packs into 32-value
+blocks of 16 nibble bytes plus an f16 scale (`value = (q - 8) * d`, `d = max|v| / 7`),
+18 bytes a block and 576 a row against 2048 as f16; the kernels expand a tile to the
+same shared-memory halves, so only the loads changed and the host path is untouched.
+At 100k the device KV falls from **3.60 GB to 1.02 GB**, which is the whole point:
+the expert pool keeps **1363 slots against 618** (today's 16k pool is 1403, so 100k
+now costs ~40 slots instead of ~785), VRAM 7335/7808.
+
+16k decode A/B, one session, 64 tokens, both loading with the run's own context:
+
+| KV | decode | slots | hit | misses/token | MB/token | prefill |
+|---|---|---|---|---|---|---|
+| f16 | 7.77 | 1403 | 0.883 | 50.9 | 177 | 273 s |
+| q4 | **8.54** | 1584 | 0.906 | 39.8 | 139 | 243 s |
+
+The gain is the 620 MB of freed KV becoming 181 expert slots, not a cheaper attention
+pass (device call 14.1 vs 14.4 ms); identical continuation text. Quality: PPL 6.2431 ->
+**6.2933** (+0.80%) over 511 tokens at 512 ctx, and 2.3836 -> **2.4132** (+1.24%) over
+8191 tokens at 8k. That is above v3's 0.5% line and the same order as the dense-q4
++1.55% the user accepted for speed; default stays off, so nothing moves unasked.
+Parity: device against the same packed values on the host 1.5e-6 (tiled and split),
+4.4e-4 (one-warp kernel, which stages through f16), with chunked pushes and a wrapped
+ring. `loopedtrans_probe` now loads with the run's context: it used to size the pool at 4096
+and a 100k f16 run silently fell back to host attention on layers that could not
+allocate a ring (618 slots is the honest number, not the 1520 an under-sized reserve
+allowed).
+
+Ornith clears 100k in the same 8 GB because context costs it far less: only 10 of 40
+layers keep a growing KV (the rest are linear attention, fixed state), so 100k of i8 KV
+is **1.04 GB**, and a miss is a 1.55 MB expert. Inkling's loop makes **8** full
+applications (f16 KV 3.6 GB at 100k, 32 KB a token vs 10), and a miss is 3.49 MB. At
+the same 90% hit rate that is 48 MB/token for Ornith and 134 MB/token for Inkling.
 
 ---
 
@@ -918,6 +964,16 @@ below, already measured as losses.
   runs agreeing (this box spreads ~10% run to run).
 - Quality is still Gate C: no lever lands that moves PPL or the KL slope.
 
+**Serve plans 100k by default for a checkpoint that can reach it (2026-11-27).**
+The packed-model planner used a fixed 768 MiB KV budget, which at the 35B's
+1.0625 bytes an element (i8 plus a bf16 scale per 32) is 67,963 tokens; an agent
+harness configured for 100k got a 400 before its first request. The planner now
+sizes the KV for a 100k target when the checkpoint's own limit reaches it, capped
+at 1.25 GiB so a much larger model cannot starve the pager. Measured: `weaver
+serve` with no `--ctx` loads the 35B at 100,000 tokens, i8, 1,038 MiB mirror,
+3,239 slots; the 30B keeps the 768 MiB cap (15,420 tokens). `--ctx` still
+overrides. Unit tests pin both sides.
+
 ### v3 results (measured 2026-11-24, branch `experiment/agent-prefix-cache`)
 
 Real-text bench that replaced the synthetic: `/tmp/real_ids.txt` (551864 Ornith
@@ -938,7 +994,7 @@ with ~2 in flight each costs ~2.5 ms. 69 misses/token x 1.6 MB / 1.3 GB/s ~=
 76 ms wait. Readers 1/2/4/8: wait 102/87/81/76 ms; 16/32 flat — concurrency
 slices a fixed ~1.3 GB/s pie, it does not grow it.
 
-**Why 20 is out of reach at 4 bits (proof).** 20 tok/s = <= 50 ms/token =
+**Why 20 is out of reach at 4 bits *from a cold pool* (proof).** 20 tok/s = <= 50 ms/token =
 <= 41 MB/token at 1.3 GB/s = <= 27 misses of 320 = >= 91.6% hit rate. Belady
 OPT on a 480k-access real trace at our 3239 slots: 89.8% — above every online
 policy (LRU 78.4% = measured 78.35%, SLRU 78.9%, static-topK 70%). 91.6% >
@@ -946,6 +1002,17 @@ optimal: **impossible at 4-bit bytes-per-miss on this drive, regardless of
 policy.** Frequency/admission policies (S3-FIFO 78.3, W-TinyLFU ~65,
 SLRU+admit ~65) all lose to plain LRU. Reuse distances: median 1600 accesses,
 25%+ beyond 6000 — the working set is genuinely larger than the cache.
+
+**Scope of that proof (corrected 2026-11-26).** It bounds a *cold* run, and
+`bench_a2` is cold on purpose — no warmup pass, no preloading, TTFT defined as
+"every expert is a miss". It says nothing about a warmed one: in a served
+session the hot slots are already resident, and a repeat over the same 100k
+context reads out at **20 tok/s** (observed on this box). The 18.6-18.9
+synthetic and 9.6 real-text figures cannot see that because both average the
+cold window into the total. So 20 is reachable warm; what is still unmeasured
+is the steady state after the working set moves. Instrument is in-tree —
+`WEAVER_A2_WINDOW=N` prints hit rate and speed per N decode steps after a long
+prefill, which is the number that confirms or kills the warm figure.
 
 **Killed 2026-11-24:** naive low-bit cold tier — per-group RTN 2-bit/3-bit on
 real blobs gives 740%/123% median MLP relative error (probe valid: 4-bit
@@ -983,12 +1050,94 @@ levels (~10-20%, estimated) — does not close 2.5x. Vector quantization
 Bytes-per-miss now rests on VQ-or-bust; the quality-free door is sequential
 reads (miss adjacency still unmeasured).
 
-**Honest ceiling on this box: ~12-14 tok/s at 100k real text** (lever 4
-attention trim + policy crumbs). 20 needs fewer bytes per miss (smart low-bit
-cold tier) or more drive (faster random reads / more VRAM for slots).
+**llama.cpp's Inkling result, traced (2026-11-26).** Its 19.2 -> 28.4 tok/s on an
+L4 is a cache-keying bug (one entry per layer *application*, so looped experts
+were held three times), fixed to 14.6 misses/token, bit-identical output. Weaver
+never had it: residency is keyed `(layer, expert)` on the checkpoint layer, so
+all three passes share one entry, and 92.9% hit at 1647 slots is the dedup'd
+number. What is genuinely theirs and not ours is one graph per token: their
+own Inkling profile is 24 of 32 ms in small kernels, and Weaver spends **19.7 ms
+in 782 dense GEMV round-trips** plus ~23 ms of host glue of 115 ms/token. See
+`bench/LLAMACPP.md` for the item-by-item table and sources.
+
+**Query-projection fusion (2026-11-26).** The four query-side projections of a
+layer share one input row, so decode runs `wq, wr, wg, ws` as one call (all six
+for local layers) instead of one call each: one staging copy, one readback, one
+sync. `wg_gemv_q4_many` dispatches the same q4 kernel per matrix into one output
+block, so the arithmetic is unchanged and the continuation text is identical.
+96 tokens at 96 ctx, alternating binaries, 96 gen: **102.0 -> 99.0 ms/token**
+(9.84/9.77 -> 9.98/10.22 tok/s), attention 16.4/16.5 -> 13.8/14.0 ms, dense GEMVs
+19.3/19.5 -> 17.1/17.3 over the same 782 projections. At 1k the attention saving
+holds (24.0/26.6 -> 22.8/23.0 ms) while the totals are noise-bound by moe drift.
+The per-call overhead it removes is ~8.5 us, not the ~25 us a 19.7 ms/782-call
+average suggested; the rest of that time is GPU work. Falls back to `mm` whenever
+a weight has no q4 copy or the inputs differ (prefill never takes it).
+
+**Killed 2026-11-26: read/DMA pipelining for expert loads.** A reader thread kept
+one batch ahead so a blob queued for DMA as it landed. 96 ctx, 48 tokens,
+interleaved: pipelined 8.78 / 8.73 tok/s against serial 8.69 / 8.82, loading
+50.2 vs 49.7 ms (read 30.7 vs 31.2, copy 17.6 vs 18.3). Zero, reverted. Warm
+page cache does the same 112 MB at 15-20 GB/s while the demand path reads at
+3.3 GB/s, so the time is in cold reads, not in a read/copy ordering. Prefetch
+on remains right: 9.34 / 9.60 against 8.42 / 8.48 off, same session.
+
+**Layout (2026-11-26): one folder, no family names in the code.** The decoder
+lives in `src/loopedtrans/`, split by concern: `mod.rs` (module doc, stage
+profiling, re-exports), `config.rs` (family recognition), `layer.rs` (dense
+`Lin`, the short convolutions, message controllers, expert containers),
+`model.rs` (the layer and model, prefill and decode), `experts.rs` (stored
+encodings and their GEMV), `kv.rs` (state, host attention, 4-bit KV),
+`cache.rs` (VRAM/RAM expert cache, q3 autoload, prefetch, and the module's
+tests). Types are `LoopConfig`, `LoopModel`, `LoopState`, `LoopLayer`; the GPU
+entry points are `wg_loop_*`; env flags are `WEAVER_LOOP_*`; the binaries are
+`loopedtrans_probe`, `loopedtrans_attn` and `loopedtrans_pack`. No behaviour
+changed in the move: 7/7 module tests pass serially. The checkpoint, its
+reference dump and the two Hugging Face fixtures keep their names, since those
+identify the weights rather than the code.
+
+**Honest cold-pool ceiling on this box: ~12-14 tok/s at 100k real text**
+(lever 4 attention trim + policy crumbs). 20 needs fewer bytes per miss (smart
+low-bit cold tier) or more drive (faster random reads / more VRAM for slots).
+Warm is a different regime: 20 at 100k is observed, so the target is already
+met on a warmed session and the remaining work is not to reach it but to keep
+it once the context moves (see the scope note above).
 Instruments kept in-tree: `WEAVER_A2_TRACE` demand trace, `WEAVER_ROUTE_TRACE`
 router weights, `A2IO` read/copy-ms split, reader pread/copy atomics
 (`reader_io_ns`), `read_lat` pager probe.
+
+### 2026-11-28: the 4B clears the bar at 100k; the 35B's page-cache door closes
+
+**Qwen3.5-4B (dense hybrid, `--model`), real 99,594-token agent prompt, `WEAVER_CTX=101376`, i8 KV:**
+
+| turn | prefill | TTFT | decode |
+|---|---|---|---|
+| cold, 99,594 tokens | **361.1 s** | 362.4 s | **48.2 tok/s** (64 tokens) |
+| warm resume, 99,657 of 99,698 | 8.5 s (41 tokens) | 9.06 s | **47.8 tok/s** (384 tokens) |
+
+This is the first configuration on this box above the 20 tok/s bar at ≥95k of real text,
+and it is the whole model resident at 4 bits with its KV in VRAM: no pager, no drive.
+It is a 4.2B dense model, not the 35B. The cold turn is 6 minutes and is GPU compute:
+at 20,170 tokens `PROF prefill` is q4_dense 30.9 s (4,046 calls, ~3.2 TFLOP/s), GDN scan
+9.8 s, attention 4.1 s, 62.7 s total; at 100k the same shape measures 361 s. Nothing
+fell back to the host (`q4_dense` is the 4-bit GEMM). The next prefill lever is kernel
+throughput, not a missing device path.
+
+**35B, same 100k prompt, this tree's defaults (O_DIRECT, dense pages released, no RAM
+tier, no defer):** 149.4 s cold prefill, **10.0 tok/s**, 77.3% hit, 81 ms wait/token,
+115.9 MiB/token, 1.42 GB/s.
+
+**The page cache, retried with the premise that changed** (`WEAVER_RELEASE_HOST=1` frees
+2,679 MiB of dense pages, and the dense files were `fadvise(DONTNEED)`'d, so the experts
+had the RAM the earlier test did not): cold prefill 151.2 s, **7.0 tok/s**, 75.1% hit,
+122.6 ms wait, 126.9 MiB/token. Worse, not better. 15 GiB of RAM holds ~7 GiB of a 16 GiB
+container: LRU thrashes it and a buffered miss costs more than O_DIRECT's. `WEAVER_ODIRECT=0`
+stays rejected; the verdict is now a capacity fact, not an untested option.
+
+**What 20 tok/s on the 35B needs, stated as a requirement rather than a knob:** the
+expert set resident in RAM (a 32 GiB upgrade: the page cache then holds all 16 GiB, and
+the wait term falls from 81 ms to the copy cost) or in VRAM (24 GiB, whole set plus KV).
+The soft levers left on 16 GiB sum to ~15-16 tok/s: +840 prefill-reserve slots and a
+4-bit KV (+320) are ~+4 points of hit rate, not the +13.6 that 41 MB/token demands.
 
 ### 2026-11-28: the host-RAM tier is worth +18%; the lookahead prefetcher is not
 

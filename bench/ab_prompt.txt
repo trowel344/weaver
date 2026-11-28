@@ -1,0 +1,9 @@
+The history of the steam engine begins long before James Watt. Early experiments with
+atmospheric pressure showed that a piston could be moved by condensing steam inside a
+cylinder, and for most of the eighteenth century these machines were used to pump water
+out of mines. Their efficiency was terrible: the cylinder had to be heated and cooled on
+every stroke, so a great deal of coal went into the air rather than into work. Watt's
+insight was to keep the cylinder hot and move the condensation into a separate vessel.
+The result was a machine that burned perhaps a quarter of the fuel, and the demand for
+cheap power that followed reshaped factories, cities, and the coal trade itself. What
+follows is a short account of how that change happened, and of the people who made it.

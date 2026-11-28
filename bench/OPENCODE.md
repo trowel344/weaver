@@ -32,6 +32,11 @@ opencode
 `top_p`, `seed`, `max_tokens`. No auth is checked; opencode sends
 `apiKey: weaver` because the field is required, not verified.
 
+The server plans 100k for a packed checkpoint whose own limit allows it (the
+35B: i8 KV, 3,239 expert slots). A model below that keeps the old
+expert-cache-favouring cap. `--ctx` overrides either way; what `/v1/models`
+advertises is what a harness should budget against.
+
 ## Benchmarking the opencode surface
 
 ```bash

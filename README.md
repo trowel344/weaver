@@ -74,6 +74,22 @@ O(context²) on the host. `bench/CONTEXT32K.md` has the whole story.
 
 ---
 
+## What runs here
+
+Measured on the box, one fresh process per run, real prompts, prefill included:
+
+| model | total / active | on disk | decode |
+|---|---|---|---|
+| Qwen2.5-0.5B, dense | 0.5 B | 1.0 G | 97 tok/s |
+| Qwen3.5-4B, dense hybrid | 4.2 B | 8.8 G | 42–46 tok/s |
+| Qwen3.5-35B-A3B, MoE + GDN | 35 B / 3 B | 25 G | 21 tok/s, 88 % disk-free |
+| Qwen3.5-122B-A10B, MoE | 122 B / 10 B | 79 G packed | see `bench/MODELS.md` |
+
+`bench/MODELS.md` has the whole ladder, the exact commands, and what each row
+proves.
+
+---
+
 ## What is in here
 
 | Path | What it is |
@@ -81,7 +97,7 @@ O(context²) on the host. `bench/CONTEXT32K.md` has the whole story.
 | `crates/weaver-pager` | Storage tier. The `O_DIRECT` blob container, the int4 expert format, the reader/consumer ring. |
 | `crates/weaver-model` | Model core. Config parsing, safetensors, the router, and the dispatch oracle the kernels are checked against. |
 | `crates/weaver-engine` | The engine. Attention (GQA/MLA/GatedDeltaNet), the MoE block, the GPU FFI, the tiered KV cache, and the binaries. |
-| `bench/` | The CUDA kernels (`weaver_gpu.cu`), the gate script, and the Python reference oracles that produce the HF comparison data. |
+| `bench/` | The CUDA kernels (`weaver_gpu.cu`), the gate script, the Python reference oracles that produce the HF comparison data, `MODELS.md` (what runs here, and how to pack one), and the head-to-heads (`HEAD2HEAD.md`, `HEAD2HEAD_35B.md`). |
 | `DESIGN.md` | *How* it works and why — the mechanics, the measurements, the failed theories. |
 | `GOALS.md` | *Whether it is done* — the gates, the bars, the status of each. |
 

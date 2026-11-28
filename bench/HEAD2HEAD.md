@@ -116,3 +116,14 @@ engine that uses the page cache and one that does not. `bench/evict_cache.py` us
   same llama.cpp binary measured 12.14 and 13.07 tok/s in the same session), so
   the ratio is the claim and the individual numbers are not.
 - **Not a batch comparison.** Both are batch 1.
+
+---
+
+## See also
+
+[`HEAD2HEAD_35B.md`](HEAD2HEAD_35B.md) — a second head-to-head on one checkpoint,
+both engines 4-bit, alternating rounds. The speed margin there is 1.44x rather than
+1.54x, and llama.cpp wins the byte count once the conversation gets long. This file
+measures a 128-expert model where the hot set fits in VRAM; that one measures a
+256-expert model that nearly fits in RAM, and the two do not generalise to each
+other.
