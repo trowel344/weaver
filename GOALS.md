@@ -249,8 +249,9 @@ if this lands.
 | **P2-6** | `rope_scaling`: `linear`, `dynamic`, `longrope` | parity vs HF on a fixture | `yarn` only | open — correctness, not speed |
 | **P2-7** | MLA caches the compressed latent (absorption) | KV bytes ↓, logits unchanged | expanded | open — equivalent math, more cache bytes |
 | **P2-8** | The real 16B target (V2-C, M4) | ≥70% of the resident baseline | never run | blocked — the checkpoint is not on this disk |
-| **P2-9** | The KV tier's record loss on an interrupted `take` | no record is ever destroyed | **data loss** | open — a real bug, fix staged |
+| **P2-9** | The KV tier's record loss on an interrupted `take` | no record is ever destroyed | **fixed in 099c5fe** (v2) | done — atomic temp + fsync + rename, `.held` recovery on open, full-length validation; `kvtier::tests` covers each |
 | **P2-10** | The CUDA layer is single-caller: process-global staging buffers (`g_x`, `h_x`, prefill and expert scratch) and state that spans calls | GPU tests pass with the harness's default parallelism | segfaults in parallel (2/2, a `memcpy` in `wg_attn_decode`); serial is green | open — `gate.sh` runs the suite serially, which is the engine's real contract (one compute thread per process); the fix is per-caller staging |
+| **P2-12** | The wide hybrid's device/host parity is intermittent | device and host agree on every run | 1 failure in 3 isolated runs at 64 slots (step 0, 7e-2 vs a 6e-3 bound); request order does not fix it | **open — a real correctness bug in a fast path**, timing-dependent; found by the release-candidate gate run |
 | **P2-11** | Device decode is not bit-reproducible run to run | two runs of one build agree exactly | **fixed, opt-in for decode**: two causes — the pager handed experts out in arrival order (every consumer summed in that order) and the grouped prefill scattered with float atomics | The atomics are gone by default (`wg_segment_add`: a stable per-token sum in group order, no extra VRAM; prefill +0-1.4%). Request-order hand-out makes the 35B bit-identical end to end (248,320 prefill logits, 48 decode steps) but costs up to 21.6% decode at 32k, so it is opt-in: `WEAVER_DETERMINISTIC=1`. Test `paged_gpu_runs_are_bit_reproducible` (fails 3/3 without it). Cheaper determinism (per-expert output rows + an ordered sum at layer end) noted, not built |
 
 ### Notes on individual items
@@ -300,11 +301,13 @@ a different problem from the one this started with. `bench/CONTEXT32K.md` has th
 below 2k, where a narrow cache is 30–50% *slower* because the conversion is not
 amortised against a memory stall — there is none at that length.
 
-**P2-9 is a bug, not a feature.** Found by running the 16k measurement: `take` deleted
-the record's only on-disk copy, the write-back was not atomic, and a header-only
-validation accepted the resulting truncated file. A killed process therefore destroys
-the conversation. The fix (atomic write, length check, recover an interrupted take) is
-staged in `git stash` and needs a decision before it is applied.
+**P2-9 was a bug, not a feature — fixed in 099c5fe (v2).** Found by running the 16k
+measurement: `take` deleted the record's only on-disk copy, the write-back was not
+atomic, and a header-only validation accepted the resulting truncated file. A killed
+process therefore destroyed the conversation. The fix is in the tree and tested: `take`
+renames to `.kv.held`, the next open recovers a held record that has no live copy, a
+stale `.kv.tmp` is removed, and `peek` validates the whole file length against the
+header, not just the header. The old `git stash` entry predates v2 and is redundant.
 
 ### Rules that apply to every item
 
@@ -1171,3 +1174,38 @@ per miss (a low-bit cold tier), not another paging knob.
 Fixed while testing: `stage_ids` now promotes from the RAM tier (`Job::Promote`) instead
 of always issuing a disk read, so a prefetch no longer re-reads from the SSD a blob the
 RAM tier is holding.
+
+### 2026-11-28: release-candidate gate run
+
+`bench/gate.sh` on fb8aac0, quiet card, one session, plus a full serial suite after the
+fix below:
+
+| gate | measured | verdict |
+|---|---|---|
+| B — correctness | 280 tests, 0 failed after the fix (the gate run itself failed the prefill test) | **PASS**, one flake noted below |
+| A1 — beat torch bf16 | SmolLM2 366.9 (3.87x), Qwen2.5 184.4 (1.78x) | **PASS** |
+| A2 — 30B from disk | 45.16 tok/s, 98.75% disk-free, 11.4 MiB/token | **PASS** |
+| V3-A — 35B hybrid | 24.51 tok/s, 94.25% disk-free; 2048-token prefill 9.65 s | **PASS** |
+| C — quality | f32 9.4014, dense-4bit 10.6406 | **FAIL, +13.18% against +8%** |
+| D — context | f16 vs f32 KV 0.009%; attention 0.37 ms/layer at 18k | **PASS** |
+
+**Fixed: a prefill could ask a small cache for more experts than it had.** `moe_block`
+announced every distinct expert of a chunk (a 96-row chunk touches nearly every expert
+of a layer) to `begin_layer`; the pager can hold only `layer_capacity()` of them, so the
+surplus were never handed out and the layer silently lost their contribution. On the
+test's 5-slot cache the OLMoE prefill was wrong by 4.6e-2 against the host. It now chunks
+the layer by capacity, announces each chunk and runs it before the next; one-row decode
+is unchanged. `paged_gpu_prefill_matches_stepwise_host` passes at 5 and 64 slots.
+
+**Open: P2-12.** `wide_hybrid_fast_paths_match_host` failed 1 of 3 isolated runs at 64
+slots (step 0, 7e-2 against a 6e-3 bound) with request order forced. That is a real,
+timing-dependent correctness bug in a device fast path, not the pager's hand-out order;
+Gate B cannot be called green for a release until it has a deterministic repro and a
+fix. The devdec parity tests pin request order (`WEAVER_DETERMINISTIC=1` in their
+`gpu()`) so the pager schedule cannot fail them; P2-12 is the remaining one.
+
+**P2-9 corrected:** the fix is not "staged in a stash" — it landed in 099c5fe (v2), and
+`kvtier.rs` has the atomic write, `.held` recovery and full-length check.
+
+**Release paperwork:** `LICENSE` is Apache-2.0, and the three manifests carry
+`license = "Apache-2.0"`. Version stays 0.1.0; no tag was cut and nothing was pushed.

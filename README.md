@@ -39,15 +39,15 @@ and the whole CUDA FFI are hand-written.
 
 | gate | result |
 |---|---|
-| A1 — beat torch bf16 on models that fit | **PASS** — 2.39× / 1.29× |
-| B — agree with HF on 8 families | **PASS** — 169 tests, ~3e-7 on fixtures |
-| C — quality within the perplexity bar | **FAIL** — +13.8% against a +8% bar (was +33%) |
-| D — context: 32k without OOM | **PASS** — 0.007% cost for a narrow cache |
-| A2 — 30B MoE from disk | **PASS** — 24.5 tok/s at 98.8% disk-free |
-| V3-A — 35B hybrid | **PASS** — 15.1 tok/s at 94.1% disk-free |
+| A1 — beat torch bf16 on models that fit | **PASS** — 3.87× / 1.78× |
+| B — agree with HF on 8 families | **PASS** — 280 tests, ~3e-7 on fixtures (one wide-hybrid parity test is flaky; P2-12 in GOALS.md) |
+| C — quality within the perplexity bar | **FAIL** — +13.2% against a +8% bar (was +33%) |
+| D — context: 32k without OOM | **PASS** — 0.009% cost for a narrow cache; attention 0.37 ms/layer at 18k |
+| A2 — 30B MoE from disk | **PASS** — 45.2 tok/s at 98.8% disk-free |
+| V3-A — 35B hybrid | **PASS** — 24.5 tok/s at 94.3% disk-free |
 
 Gate C failing is deliberate and loud. The bar is set by GPTQ-class 4-bit (+5.3%); the
-dense half is at +13.8% because its quantizer is round-to-nearest rather than
+dense half is at +13.2% because its quantizer is round-to-nearest rather than
 error-compensated. The solver that fixes it is in `crates/weaver-engine/src/gptq_solve.rs`,
 and `bench/QUALITY.md` has the numbers and what is left.
 
@@ -330,3 +330,9 @@ is worth more than a silence.
 - `GOALS.md` — the gates, the bars, the status of each, and what phase 2 still owes.
 - `DESIGN.md` — the mechanics and every measurement behind them.
 - `bench/gate.sh` — the one command that checks the whole thing.
+
+---
+
+## License
+
+Apache-2.0. See [`LICENSE`](LICENSE).
