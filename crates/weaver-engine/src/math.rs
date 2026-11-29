@@ -442,6 +442,20 @@ impl Q4Weight {
         Some((dq, ds))
     }
 
+    /// Bytes this payload holds on the card, once [`Self::device`] has run.
+    ///
+    /// The payload's device copy is owned here rather than by the global mirror
+    /// map, so the mirror's byte counter cannot see it; callers that report
+    /// VRAM use this to include it.
+    pub fn device_bytes(&self) -> usize {
+        let up = self.dev.lock().map(|g| g.is_some()).unwrap_or(false);
+        if up {
+            self.q.len() + self.s.len() * 4
+        } else {
+            0
+        }
+    }
+
     /// Drop the host nibbles and scales once the device copy exists. The
     /// device lookup checks its cached pointers before the host payload, so a
     /// released host copy still serves every GPU matvec.

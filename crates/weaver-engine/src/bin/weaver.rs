@@ -6,6 +6,9 @@
 //! weaver serve [--model DIR] [--port 8080]   # OpenAI-compatible endpoint
 //! weaver inspect <checkpoint-dir>
 //! weaver generate <checkpoint-dir> [--ids 1,2,3] [--max 16] [--temp 0.8] [--paged SLOTS]
+//!   `WEAVER_GPU=1` and `WEAVER_DENSE_Q4=1` give it the same 4-bit dense path as
+//!   `weaver chat`/`serve`; `--dense-payload FILE` names a solved payload and
+//!   implies 4-bit.
 //! ```
 //!
 //! With no subcommand `weaver` starts the terminal chat loop
@@ -57,7 +60,7 @@ fn print_usage() {
          weaver --prompt TEXT [OPTIONS]      one answer, then exit\n  \
          weaver serve [OPTIONS]              OpenAI-compatible HTTP endpoint\n  \
          weaver inspect <dir>\n  \
-         weaver generate <dir> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n\n\
+         weaver generate <dir> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n                    [--dense-payload FILE]   (WEAVER_GPU=1 WEAVER_DENSE_Q4=1 for 4-bit dense)\n\n\
          chat options: weaver chat --help\n  \
          serve options: --host ADDR --port N"
     );
@@ -134,8 +137,50 @@ fn inspect(dir: &Path) -> io::Result<()> {
 }
 
 fn generate_cmd(dir: &Path, args: &[String]) -> io::Result<()> {
+    // The same 4-bit dense path `chat` and `serve` take. It is opt-in here
+    // because `generate` is a debug view: `WEAVER_GPU=1` puts the weights on the
+    // card, `WEAVER_DENSE_Q4=1` sheds the dense half, and `--dense-payload
+    // FILE` names a solved payload (which implies 4 bits). Without a payload the
+    // cached recipe next to the checkpoint is used, exactly as chat does.
+    let payload = flag(args, "--dense-payload").map(PathBuf::from);
+    if payload.is_some() {
+        std::env::set_var("WEAVER_DENSE_Q4", "1");
+    }
+    let q4 = std::env::var("WEAVER_DENSE_Q4").map(|v| v == "1").unwrap_or(false);
+    let gpu = std::env::var("WEAVER_GPU").map(|v| v != "0").unwrap_or(false);
     let l = Model::load(dir)?;
     let Loaded { mut model, experts, .. } = l;
+    if gpu && weaver_engine::gpu::init() {
+        let n = model.upload_to_gpu();
+        eprintln!("gpu: {n} tensors mirrored");
+    }
+    if q4 {
+        if let Some((path, n)) = model.load_solved_dense_payload(dir, payload.as_deref())? {
+            eprintln!("dense: {n} payloads from {}", path.display());
+        }
+        let (n, before) = model.shed_dense_to_q4();
+        eprintln!(
+            "dense half at 4 bits: {n} tensors, {:.0} -> {:.0} MiB vram",
+            before as f64 / (1u64 << 20) as f64,
+            weaver_engine::gpu::resident_bytes() as f64 / (1u64 << 20) as f64
+        );
+        let payload = model.dense_payload_device_bytes();
+        if payload > 0 {
+            eprintln!(
+                "dense payload on card: {:.0} MiB",
+                payload as f64 / (1u64 << 20) as f64
+            );
+        }
+    }
+    if gpu && weaver_engine::gpu::init() {
+        if model.prepare_device_decode() {
+            eprintln!("  device decode: engine ready");
+        }
+        let r = model.reserve_kv_mirrors();
+        if r > 0 {
+            eprintln!("  kv mirror reserved: {:.0} MiB", r as f64 / (1u64 << 20) as f64);
+        }
+    }
     let prompt: Vec<u32> = flag(args, "--ids")
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_else(|| vec![1, 2, 3, 4]);

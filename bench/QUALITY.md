@@ -105,6 +105,12 @@ the GPTQ solve — writes `<model>/dense_q4-64x512g32…wvq4`, and reuses it aft
 `WEAVER_DENSE_GROUP`, `WEAVER_CALIB_SAMPLES` and `WEAVER_HEAD_BITS` reproduce the
 sweep above, and all three are part of the cache key.
 
+The payload is also what the CLI serves: with `WEAVER_DENSE_Q4=1`, `weaver chat`
+and `weaver serve` load the same cached file when it exists (or `WEAVER_DENSE_PAYLOAD`
+/ `--dense-payload FILE`), and `weaver generate` takes the same switches. Otherwise
+they quantize the dense half at runtime with round-to-nearest — the +33% path — so
+the file is what makes the served path the measured one.
+
 ### The checkpoint's own rounding
 
 For a checkpoint that is *already* GPTQ, there is a better answer than solving:

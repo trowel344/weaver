@@ -122,8 +122,11 @@ missing file. That is worth knowing: the degradation itself is quiet, and the
 gate's printed number is the only place it shows.
 
 The solved payload itself is cached next to the model as
-`dense_q4-<samples>x<seqlen>g<group><act>d<damp><search>.wvq4`, and the cache
-key carries every setting that changes the result. A first run spends about
+`dense_q4-<samples>x<seqlen>g<group><act>d<damp><search><seq><head>.wvq4`, and the
+CLI reads it too (`WEAVER_DENSE_Q4=1` for `weaver chat`/`serve`, or
+`--dense-payload FILE`), so serving a plain checkpoint uses the solved rounding
+rather than a runtime round-to-nearest. The cache key carries every setting that
+changes the result. A first run spends about
 13 minutes (3 min of calibration, 10 min of solve); later runs read the
 cached payload.
 

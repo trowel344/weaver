@@ -7,7 +7,7 @@
 //! position, cache layout and mask bugs.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::attn::{Attn, KvBuf, KvCache};
@@ -177,6 +177,71 @@ fn trim(buf: &mut KvBuf, n: usize) {
 /// windows, 10.6406 for the 0.2.0 g128/32-window recipe; the bar is 10.1535.
 /// See `bench/QUALITY.md`.
 pub const DENSE_GROUP: usize = 32;
+
+/// How many calibration windows the dense solve uses.
+///
+/// `WEAVER_CALIB_SAMPLES` overrides. One function for the solve, the payload's
+/// cache key and the CLI, so a payload is always filed under the name its
+/// reader looks for — the two used to default differently (16 in the solve, 32
+/// in the key), which made a default run solve from 16 windows and file the
+/// payload under a name that said 32.
+pub fn dense_calib_samples() -> usize {
+    std::env::var("WEAVER_CALIB_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64)
+}
+
+/// Where the dense half's solved payload is cached for `model_dir`.
+///
+/// The recipe is in the name — samples, window, group, act order, damping,
+/// scale search, one-shot/sequential, head width — because a different solve is
+/// a different payload and the cache must not be reused across one. `bench_ppl`
+/// writes this file; `weaver chat`, `serve` and `generate` read it, all through
+/// this function so the writer and the readers cannot drift apart.
+pub fn dense_payload_cache_path(model_dir: &Path) -> PathBuf {
+    let samples = dense_calib_samples();
+    let seqlen: usize = std::env::var("WEAVER_CALIB_SEQLEN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let group: usize = std::env::var("WEAVER_DENSE_GROUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DENSE_GROUP);
+    let act = if std::env::var("WEAVER_ACT_ORDER").map(|v| v == "0").unwrap_or(false) {
+        "noact"
+    } else {
+        "act"
+    };
+    let damp = std::env::var("WEAVER_DAMP")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(crate::gptq_solve::DAMP);
+    let seq = if crate::calib_seq::sequential_requested() {
+        "seq"
+    } else {
+        "oneshot"
+    };
+    let head = match std::env::var("WEAVER_HEAD_BITS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(0) => "h0",
+        _ => "h4",
+    };
+    let search = if std::env::var("WEAVER_SCALE_SEARCH")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+    {
+        "s"
+    } else {
+        "n"
+    };
+    model_dir.join(format!(
+        "dense_q4-{samples}x{seqlen}g{group}{act}d{damp:.4}{search}{seq}{head}.wvq4"
+    ))
+}
 
 impl Model {
     pub fn load(dir: impl AsRef<Path>) -> io::Result<Loaded> {
@@ -758,20 +823,28 @@ impl Model {
     /// rounding, and there is nothing to solve: re-solving it would throw away
     /// the rounding the checkpoint's author paid for.
     pub fn dense_is_quantized(&self) -> bool {
-        if !self.lm_head.is_empty() {
+        // A *payload* head, not any untied head: an untied checkpoint's
+        // `lm_head` is a normal f32 tensor, and treating it as a payload made
+        // every untied model look already-solved (so `bench_ppl` refused to
+        // solve it and the CLI never looked for a cached payload).
+        let q4 = |w: &W| matches!(w, W::Q4(_));
+        if q4(&self.embed) || q4(&self.lm_head) {
             return true;
         }
-        self.layers.iter().any(|l| match &l.attn {
-            Attn::Gqa(g) => {
-                matches!(g.q, W::Q4(_))
-                    || matches!(g.k, W::Q4(_))
-                    || matches!(g.v, W::Q4(_))
-                    || matches!(g.o, W::Q4(_))
-            }
-            Attn::Gdn(d) => {
-                matches!(d.in_qkv, W::Q4(_)) || matches!(d.out_proj, W::Q4(_))
-            }
-            Attn::Mla(_) => false,
+        self.layers.iter().any(|l| {
+            let attn = match &l.attn {
+                Attn::Gqa(g) => q4(&g.q) || q4(&g.k) || q4(&g.v) || q4(&g.o),
+                Attn::Gdn(d) => q4(&d.in_qkv) || q4(&d.in_z) || q4(&d.out_proj),
+                Attn::Mla(m) => q4(&m.q_a) || q4(&m.q_b) || q4(&m.kv_a) || q4(&m.kv_b) || q4(&m.o),
+            };
+            let mlp = match &l.mlp {
+                Mlp::Dense(d) => q4(&d.gate) || q4(&d.up) || q4(&d.down),
+                Mlp::Moe(p) => p
+                    .shared
+                    .as_ref()
+                    .is_some_and(|s| q4(&s.gate) || q4(&s.up) || q4(&s.down)),
+            };
+            attn || mlp
         })
     }
 
@@ -892,6 +965,60 @@ impl Model {
         Ok(n)
     }
 
+    /// Device bytes held by 4-bit dense payloads.
+    ///
+    /// These allocations are owned by their [`Q4Weight`], not by the global
+    /// mirror map, so `gpu::resident_bytes()` does not count them. A caller
+    /// reporting VRAM adds this to that number.
+    pub fn dense_payload_device_bytes(&self) -> usize {
+        let mut n = 0;
+        for (_, w, _, _) in self.dense_projections() {
+            if let W::Q4(q) = w {
+                n += q.device_bytes();
+            }
+        }
+        if let W::Q4(q) = self.head() {
+            n += q.device_bytes();
+        }
+        n
+    }
+
+    /// Load the dense half's solved payload for a plain checkpoint, if there is
+    /// one.
+    ///
+    /// `explicit` (or `WEAVER_DENSE_PAYLOAD`) names a payload directly — the
+    /// only way to use a recipe other than the current default. Otherwise the
+    /// default recipe's cache file, the one `bench_ppl` writes, is used. A
+    /// checkpoint that already carries its own payload is left alone: its
+    /// author's rounding is better than anything solved here.
+    pub fn load_solved_dense_payload(
+        &mut self,
+        model_dir: &Path,
+        explicit: Option<&Path>,
+    ) -> io::Result<Option<(PathBuf, usize)>> {
+        if self.dense_is_quantized() {
+            return Ok(None);
+        }
+        let env_path = std::env::var_os("WEAVER_DENSE_PAYLOAD")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        let (path, named) = match (explicit, env_path) {
+            (Some(p), _) => (p.to_path_buf(), true),
+            (None, Some(p)) => (p, true),
+            (None, None) => (dense_payload_cache_path(model_dir), false),
+        };
+        if !path.is_file() {
+            if named {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no dense payload at {}", path.display()),
+                ));
+            }
+            return Ok(None);
+        }
+        let n = self.load_dense_payloads(&path)?;
+        Ok(Some((path, n)))
+    }
 
     /// The weights of the logits projection.
     ///

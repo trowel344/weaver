@@ -226,7 +226,7 @@ fn main() {
         if model.dense_is_quantized() {
             eprintln!("calibration: the dense half already carries a 4-bit payload");
         } else {
-            let cache = payload_cache_path(&args.model);
+            let cache = weaver_engine::model::dense_payload_cache_path(&args.model);
             if cache.exists() {
                 let t0 = Instant::now();
                 match model.load_dense_payloads(&cache) {
@@ -270,6 +270,13 @@ fn main() {
             before as f64 / (1024.0 * 1024.0),
             weaver_engine::gpu::resident_bytes() as f64 / (1024.0 * 1024.0)
         );
+        let payload = model.dense_payload_device_bytes();
+        if payload > 0 {
+            eprintln!(
+                "gpu: dense payload on card: {:.0} MiB",
+                payload as f64 / (1024.0 * 1024.0)
+            );
+        }
         if !gpu {
             eprintln!("gpu: WEAVER_DENSE_Q4 needs WEAVER_GPU=1; nothing was shed");
         }
@@ -357,80 +364,8 @@ fn main() {
     }
 }
 
-/// How many calibration windows the dense solve uses (`WEAVER_CALIB_SAMPLES`,
-/// default 64). One function for both the solve and the cache key: the two
-/// used to default differently (16 and 32), so a default run solved from 16
-/// windows and filed the payload under a name that said 32.
-///
-/// 64 windows of 512 tokens is 32k calibration tokens: twice what the release
-/// candidate used, and still an eighth of the reference GPTQ solve (128 x
-/// 2048). With group 32 this is the pair that puts the 4-bit leg inside the
-/// bar with the head still quantized (`bench/QUALITY.md`).
-fn calib_samples() -> usize {
-    std::env::var("WEAVER_CALIB_SAMPLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64)
-}
-
-/// Where the solved payload is cached.
-///
-/// The calibration parameters are in the name: a different corpus size is a
-/// different solve, and the cache must not be reused across it.
-fn payload_cache_path(model_dir: &Path) -> PathBuf {
-    let samples = calib_samples();
-    let seqlen: usize = std::env::var("WEAVER_CALIB_SEQLEN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(512);
-    let group: usize = std::env::var("WEAVER_DENSE_GROUP")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(weaver_engine::model::DENSE_GROUP);
-    let act = if std::env::var("WEAVER_ACT_ORDER").map(|v| v == "0").unwrap_or(false) {
-        "noact"
-    } else {
-        "act"
-    };
-    // The cache key has to carry everything that changes the *result*, or a
-    // sweep over the recipe would silently reuse the wrong payload and report
-    // the same number for every setting. The damping and the scale search are
-    // both part of the solve, so both are in the key.
-    let damp = std::env::var("WEAVER_DAMP")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(weaver_engine::gptq_solve::DAMP);
-    // The calibration mode is part of the key too: a sequential solve and a
-    // one-shot solve produce different payloads from the same statistics, and
-    // reusing one for the other would make a comparison meaningless.
-    let seq = if weaver_engine::calib_seq::sequential_requested() {
-        "seq"
-    } else {
-        "oneshot"
-    };
-    // And so is the head's width: the head is 27% of a small model's
-    // parameters, and whether it is quantized changes the payload. Leaving it
-    // out of the key meant a run with the head at f32 could hand its payload
-    // to a run that wanted the head quantized.
-    let head = match std::env::var("WEAVER_HEAD_BITS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        Some(0) => "h0",
-        _ => "h4",
-    };
-    let search = if std::env::var("WEAVER_SCALE_SEARCH")
-        .map(|v| v != "0")
-        .unwrap_or(true)
-    {
-        "s"
-    } else {
-        "n"
-    };
-    model_dir.join(format!(
-        "dense_q4-{samples}x{seqlen}g{group}{act}d{damp:.4}{search}{seq}{head}.wvq4"
-    ))
-}
+// The solve's sample count and the payload's cache path live in the engine:
+// `Model::load_solved_dense_payload` looks for the same file this writes.
 
 /// Collect the calibration statistics and solve the dense half against them.
 ///
@@ -472,7 +407,7 @@ fn calibrate_dense(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(512);
-    let samples = calib_samples();
+    let samples = weaver_engine::model::dense_calib_samples();
     // Random windows, the way GPTQ calibrates: the first window of a corpus
     // is one article, and a Hessian estimated from one article describes that
     // article.

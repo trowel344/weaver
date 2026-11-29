@@ -16,6 +16,13 @@ what actually passes.
   4.25) and grows the payload from 263 MB to 309 MB on the fixture; the extra
   windows double the first-run solve. Measured on Qwen2.5-0.5B/wikitext-2;
   `bench/QUALITY.md` has the sweep.
+- **The CLI uses the solved dense payload.** `weaver chat`/`serve` with
+  `WEAVER_DENSE_Q4=1` now load the payload `bench_ppl` cached next to a plain
+  checkpoint (or `--dense-payload FILE` / `WEAVER_DENSE_PAYLOAD`) instead of
+  quantizing the dense half at runtime with round-to-nearest. `weaver generate`
+  takes the same switches (`WEAVER_GPU=1 WEAVER_DENSE_Q4=1`, or
+  `--dense-payload FILE`); its decode on the 0.5B fixture went from 74.25 to
+  4.97 ms/token. The payload's lazily-uploaded device bytes are now reported too.
 
 ### Fixed
 
@@ -33,6 +40,10 @@ what actually passes.
   empty, which is exactly the shed state; the q4 entries stayed keyed by host
   addresses the next model can be given. `gpu::q4_resident()` is part of the
   check now.
+- **`dense_is_quantized` treated any untied head as a payload.** `lm_head`
+  non-empty meant "already 4-bit", so an untied f32 checkpoint looked pre-solved:
+  `bench_ppl` refused to calibrate it and the CLI never looked for a cached
+  payload. It now checks for `W::Q4` projections (head, attention, MLP) instead.
 - **`WEAVER_DETERMINISTIC=1` still depended on the drive in two places.** A
   grouped prefill adds a group's experts to the accumulator as one partial sum,
   so the group boundaries, and with them the bits, followed arrival timing; in

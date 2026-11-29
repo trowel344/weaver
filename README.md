@@ -50,7 +50,10 @@ The bar is set by GPTQ-class 4-bit (+5.3%). Weaver's dense half is solved with t
 error-compensated quantizer in `crates/weaver-engine/src/gptq_solve.rs`, at group 32
 with 64 calibration windows: +6.7% on Qwen2.5-0.5B, with the token table quantized too
 (the GPTQ anchor leaves it in f32, so this comparison is not flattering to us).
-`bench/QUALITY.md` has the sweep behind the recipe.
+`bench/QUALITY.md` has the sweep behind the recipe. The CLI reads the same cached
+payload (`WEAVER_DENSE_Q4=1` for `weaver chat`/`serve`, `--dense-payload FILE` for
+`weaver generate`), so a served f32 checkpoint is not silently falling back to
+round-to-nearest.
 
 For a checkpoint that is *already* GPTQ the question does not arise: the rounding its
 author chose is recovered rather than replaced, which took the 30B from 14.4 to

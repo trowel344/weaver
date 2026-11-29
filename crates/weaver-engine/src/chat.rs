@@ -56,6 +56,8 @@ struct Opts {
     model: Option<PathBuf>,
     dense: Option<PathBuf>,
     experts: Option<PathBuf>,
+    /// A solved 4-bit payload for the dense half of a plain checkpoint.
+    dense_payload: Option<PathBuf>,
     tokenizer: Option<PathBuf>,
     system: String,
     prompt: Option<String>,
@@ -96,9 +98,14 @@ MODEL
   --model DIR        dense HuggingFace checkpoint
   --dense DIR        dense half of a packed checkpoint
   --experts FILE     expert container written by pack_q4
+  --dense-payload FILE  solved 4-bit dense payload for --model (default: the
+                     cached recipe next to the checkpoint)
   --tokenizer DIR    tokenizer.json directory (defaults to the checkpoint)
   --slots N          expert cache slots (packed checkpoints)
   --no-gpu           force the CPU path
+  WEAVER_DENSE_Q4=1  put the dense half at 4 bits (on by default for packed
+                     checkpoints); reads the cached payload when one exists
+  WEAVER_DENSE_PAYLOAD=FILE  same as --dense-payload
 
 CHAT
   --system TEXT      system prompt
@@ -184,6 +191,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         model: None,
         dense: None,
         experts: None,
+        dense_payload: None,
         tokenizer: None,
         system: String::new(),
         prompt: None,
@@ -220,6 +228,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--experts" => {
                 o.experts = Some(PathBuf::from(value(args, i, "--experts")?));
+                i += 1;
+            }
+            "--dense-payload" => {
+                o.dense_payload = Some(PathBuf::from(value(args, i, "--dense-payload")?));
                 i += 1;
             }
             "--tokenizer" => {
@@ -587,12 +599,29 @@ impl Session {
                     note!("  uploaded {n} tensors to the GPU");
                 }
                 if env_flag("WEAVER_DENSE_Q4") {
+                    // A packed dense dir usually carries its own payload and
+                    // this is None; for an unpacked one it is the solved file
+                    // `bench_ppl` cached, so the CLI stops falling back to
+                    // runtime round-to-nearest.
+                    if let Some((path, k)) = model
+                        .load_solved_dense_payload(dense, opts.dense_payload.as_deref())
+                        .map_err(|e| format!("dense payload: {e}"))?
+                    {
+                        note!("  dense payload: {k} projections from {}", path.display());
+                    }
                     let (n, before) = model.shed_dense_to_q4();
                     note!(
                         "  dense half at 4 bits: {n} tensors, {:.0} -> {:.0} MiB vram",
                         before as f64 / (1u64 << 20) as f64,
                         gpu::resident_bytes() as f64 / (1u64 << 20) as f64
                     );
+                    let payload = model.dense_payload_device_bytes();
+                    if payload > 0 {
+                        note!(
+                            "  dense payload on card: {:.0} MiB",
+                            payload as f64 / (1u64 << 20) as f64
+                        );
+                    }
                 }
                 if use_gpu {
                     // The device decode's buffers, then the planned context's KV
@@ -719,7 +748,27 @@ impl Session {
                     note!("  uploaded {n} tensors to the GPU");
                 }
                 if env_flag("WEAVER_DENSE_Q4") {
-                    let _ = model.shed_dense_to_q4();
+                    // Use the solved payload when one is cached, instead of
+                    // quantizing these weights at runtime with round-to-nearest.
+                    if let Some((path, k)) = model
+                        .load_solved_dense_payload(&dir, opts.dense_payload.as_deref())
+                        .map_err(|e| format!("dense payload: {e}"))?
+                    {
+                        note!("  dense payload: {k} projections from {}", path.display());
+                    }
+                    let (n, before) = model.shed_dense_to_q4();
+                    note!(
+                        "  dense half at 4 bits: {n} tensors, {:.0} -> {:.0} MiB vram",
+                        before as f64 / (1u64 << 20) as f64,
+                        gpu::resident_bytes() as f64 / (1u64 << 20) as f64
+                    );
+                    let payload = model.dense_payload_device_bytes();
+                    if payload > 0 {
+                        note!(
+                            "  dense payload on card: {:.0} MiB",
+                            payload as f64 / (1u64 << 20) as f64
+                        );
+                    }
                 }
                 if use_gpu {
                     if model.prepare_device_decode() {
