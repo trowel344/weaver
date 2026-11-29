@@ -46,6 +46,11 @@ what actually passes.
   non-empty meant "already 4-bit", so an untied f32 checkpoint looked pre-solved:
   `bench_ppl` refused to calibrate it and the CLI never looked for a cached
   payload. It now checks for `W::Q4` projections (head, attention, MLP) instead.
+- **Typing during a reply froze the TUI.** The streaming cancel check re-queued
+  every key it was not using (letters, arrows, Enter) and then polled that same
+  queue again, so the first keypress during generation spun forever: painting
+  stopped, Ctrl-C was never read, and the process needed SIGKILL. It now drains
+  only newly arrived keys and leaves typed-ahead text for the composer.
 - **`WEAVER_DETERMINISTIC=1` still depended on the drive in two places.** A
   grouped prefill adds a group's experts to the accumulator as one partial sum,
   so the group boundaries, and with them the bits, followed arrival timing; in

@@ -223,18 +223,28 @@ impl Input {
         self.pushback.push(key);
     }
 
-    /// Take a key that is already waiting, without sleeping for one. Raw mode
-    /// is `min 0 time 0`, so the read returns as soon as the queue is empty.
-    fn poll(&mut self) -> Option<Key> {
-        if !self.pushback.is_empty() {
-            return Some(self.pushback.remove(0));
-        }
+    /// Take a key that has just arrived, without sleeping and without touching
+    /// keys already queued for the composer.
+    ///
+    /// This is what the streaming cancel check uses. Handing it a queued key
+    /// would put that check back where it started: the sink re-queues every
+    /// key except Esc and Ctrl-C, so one letter typed during a reply used to
+    /// spin forever and wedge the TUI until it was killed. Queued keys are
+    /// typed-ahead text, not input for this check.
+    fn poll_new(&mut self) -> Option<Key> {
+        let mut stdin = io::stdin();
+        self.poll_new_from(&mut stdin)
+    }
+
+    /// [`Self::poll_new`] against an arbitrary reader, so tests never read the
+    /// real terminal.
+    fn poll_new_from(&mut self, stdin: &mut impl io::Read) -> Option<Key> {
         loop {
             if let Some(key) = self.next_key() {
                 return Some(key);
             }
             let mut tmp = [0u8; 1];
-            match self.stdin.read(&mut tmp) {
+            match stdin.read(&mut tmp) {
                 Ok(0) => return None,
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -3626,7 +3636,7 @@ impl Chat {
                 // Esc and Ctrl-C stop the reply at the next token. Any other
                 // key read here is put back, so typing ahead still lands in
                 // the composer once the turn ends.
-                while let Some(key) = input.poll() {
+                while let Some(key) = input.poll_new() {
                     match key {
                         Key::Esc | Key::CtrlC => cancel.store(true, Ordering::Relaxed),
                         key => input.unread(key),
@@ -4375,6 +4385,28 @@ mod tests {
         assert_eq!(width("🇺🇸"), 2);
         assert_eq!(width("1️⃣"), 2);
         assert_eq!(width("e\u{301}"), 1);
+    }
+
+    #[test]
+    fn streaming_cancel_check_leaves_typed_ahead_keys_alone() {
+        let mut input = Input::new();
+        input.unread(Key::Char('a'));
+        input.unread(Key::Enter);
+        let mut empty: &[u8] = b"";
+        // No new bytes: the check must not hand back the queued keys. Doing so
+        // made the sink's unread loop spin forever.
+        assert_eq!(input.poll_new_from(&mut empty), None);
+        assert_eq!(input.poll_new_from(&mut empty), None);
+        assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Char('a')));
+        assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Enter));
+    }
+
+    #[test]
+    fn streaming_cancel_check_reads_bytes_from_the_terminal() {
+        let mut input = Input::new();
+        let mut bytes: &[u8] = b"z";
+        assert_eq!(input.poll_new_from(&mut bytes), Some(Key::Char('z')));
+        assert_eq!(input.poll_new_from(&mut bytes), None);
     }
 
     #[test]
