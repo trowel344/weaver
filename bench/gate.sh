@@ -204,16 +204,17 @@ fi
 #
 # The bar is set from a GPTQ-class reference (bench/QUALITY.md): GPTQ 4-bit on
 # Qwen2.5-0.5B costs +5.3% PPL over f32, so the bar sits at +8% -- above the best
-# 4-bit implementation and far below what round-to-nearest costs (+26%).
+# 4-bit implementation and far below what round-to-nearest costs (+33%).
 #
 # Two numbers are checked:
 #   * the engine's f32 PPL must match HuggingFace's f32 PPL, or the speed gates are
 #     measuring a model that is quietly wrong;
 #   * the 4-bit PPL must be within the bar.
 #
-# The 4-bit leg needs the GPU (the dense half is quantized onto the card) and takes
-# about a minute; the f32 leg runs on the CPU and takes longer. A missing fixture
-# prints NOT RUN and never counts as a pass.
+# The 4-bit leg needs the GPU (the dense half is quantized onto the card). Its first
+# run also solves the dense half against the calibration corpus — 64 windows, then
+# the GPTQ solve — and reuses the cached payload after that. The f32 leg runs on the
+# CPU and takes longer. A missing fixture prints NOT RUN and never counts as a pass.
 echo "=== Gate C: quality (perplexity vs f32) ==="
 Q_FIXTURE=${WEAVER_Q_FIXTURE:-target/hf/Qwen2.5-0.5B}
 Q_PPL_MAX_DELTA=${WEAVER_Q_PPL_MAX_DELTA:-0.08}

@@ -166,6 +166,18 @@ fn trim(buf: &mut KvBuf, n: usize) {
     buf.truncate(n);
 }
 
+/// Default group size for the dense half's own solve.
+///
+/// Deliberately not `q4::DEFAULT_GROUP` (128): that one is the *expert*
+/// container's width, where the scales are part of the bytes streamed per
+/// token and a 4-bit blob must stay cheap. The dense half is solved once and
+/// lives in RAM/VRAM, so it can afford a finer scale: g32 costs one extra f32
+/// per 32 weights (4.5 bits a weight against g128's 4.25). Measured on
+/// Qwen2.5-0.5B: 10.0323 PPL at g32 with 64 windows, 10.3891 at g64 with 32
+/// windows, 10.6406 for the 0.2.0 g128/32-window recipe; the bar is 10.1535.
+/// See `bench/QUALITY.md`.
+pub const DENSE_GROUP: usize = 32;
+
 impl Model {
     pub fn load(dir: impl AsRef<Path>) -> io::Result<Loaded> {
         Self::load_with(dir, true)
@@ -926,7 +938,7 @@ impl Model {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|g| *g > 0 && g.is_power_of_two())
-            .unwrap_or(weaver_pager::q4::DEFAULT_GROUP)
+            .unwrap_or(crate::model::DENSE_GROUP)
     }
 
     /// Solve ONE layer's projections against the calibration statistics.
@@ -2140,7 +2152,11 @@ fn apply_payloads(sh: &Shards, cfg: &ArchConfig, i: usize, layer: &mut Layer) {
 /// registration and was multiplied by it).
 impl Drop for Model {
     fn drop(&mut self) {
-        if crate::gpu::resident() == 0 {
+        // A model whose dense half was shed has no mirror entries left: its
+        // tensors live in the q4 map. Checking only `resident()` skipped the
+        // walk for exactly those models, leaving q4 entries (and their device
+        // allocations) keyed by host addresses the next model can be given.
+        if crate::gpu::resident() == 0 && crate::gpu::q4_resident() == 0 {
             return;
         }
         fn w(t: &W, f: &mut impl FnMut(usize, usize)) {

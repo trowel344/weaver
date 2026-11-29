@@ -358,14 +358,19 @@ fn main() {
 }
 
 /// How many calibration windows the dense solve uses (`WEAVER_CALIB_SAMPLES`,
-/// default 32). One function for both the solve and the cache key: the two
+/// default 64). One function for both the solve and the cache key: the two
 /// used to default differently (16 and 32), so a default run solved from 16
 /// windows and filed the payload under a name that said 32.
+///
+/// 64 windows of 512 tokens is 32k calibration tokens: twice what the release
+/// candidate used, and still an eighth of the reference GPTQ solve (128 x
+/// 2048). With group 32 this is the pair that puts the 4-bit leg inside the
+/// bar with the head still quantized (`bench/QUALITY.md`).
 fn calib_samples() -> usize {
     std::env::var("WEAVER_CALIB_SAMPLES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(32)
+        .unwrap_or(64)
 }
 
 /// Where the solved payload is cached.
@@ -381,7 +386,7 @@ fn payload_cache_path(model_dir: &Path) -> PathBuf {
     let group: usize = std::env::var("WEAVER_DENSE_GROUP")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(128);
+        .unwrap_or(weaver_engine::model::DENSE_GROUP);
     let act = if std::env::var("WEAVER_ACT_ORDER").map(|v| v == "0").unwrap_or(false) {
         "noact"
     } else {

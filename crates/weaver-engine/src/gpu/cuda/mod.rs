@@ -40,7 +40,7 @@ pub use prefill::{
     moe_abandon, moe_begin_dev, moe_end_dev, rs_add_host, test_refusal_pending, test_refuse_grouped, rs_begin, rs_download, rs_end, rs_norm,
     rs_normed_host, rs_ptrs, sgemm_xdev, RsIo,
 };
-pub use mirror::{alias, forget, resident, resident_bytes, to_bf16, upload, upload_bf16, upload_bf16_raw};
+pub use mirror::{alias, forget, q4_resident, resident, resident_bytes, to_bf16, upload, upload_bf16, upload_bf16_raw};
 pub use prof::{
     prof_names, prof_totals, PROF_BATCH, PROF_BATCH_X, PROF_BF16, PROF_CATS, PROF_COPY, PROF_F32,
     PROF_Q4_DENSE, PROF_Q4_EXPERT,

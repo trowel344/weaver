@@ -187,6 +187,15 @@ pub fn resident_bytes() -> usize {
     b + f + q
 }
 
+/// Dense tensors currently registered at 4 bits in VRAM.
+///
+/// Separate from [`resident`], which counts the two mirror maps only: a model
+/// whose dense half has been shed has mirrors freed and lives in the q4 map, so
+/// `resident()` alone is not a safe check for "this model holds no device state".
+pub fn q4_resident() -> usize {
+    super::kernels::q4_map().lock().expect("q4 lock").len()
+}
+
 /// Release every device allocation the mirror holds.
 ///
 /// Deduplicated by address: an aliased `lm_head` shares the embedding's

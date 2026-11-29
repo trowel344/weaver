@@ -40,16 +40,17 @@ and the whole CUDA FFI are hand-written.
 | gate | result |
 |---|---|
 | A1 — beat torch bf16 on models that fit | **PASS** — 3.87× / 1.78× |
-| B — agree with HF on 8 families | **PASS** — 280 tests, ~3e-7 on fixtures (one wide-hybrid parity test is flaky; P2-12 in GOALS.md) |
-| C — quality within the perplexity bar | **FAIL** — +13.2% against a +8% bar (was +33%) |
+| B — agree with HF on 8 families | **PASS** — 280 tests, ~3e-7 on fixtures |
+| C — quality within the perplexity bar | **PASS** — 10.0323 vs 9.4014 f32, **+6.7%** against +8% (was +33%) |
 | D — context: 32k without OOM | **PASS** — 0.009% cost for a narrow cache; attention 0.37 ms/layer at 18k |
-| A2 — 30B MoE from disk | **PASS** — 45.2 tok/s at 98.8% disk-free |
-| V3-A — 35B hybrid | **PASS** — 24.5 tok/s at 94.3% disk-free |
+| A2 — 30B MoE from disk | **PASS** — 47.1 tok/s at 98.8% disk-free |
+| V3-A — 35B hybrid | **PASS** — 27.2 tok/s at 94.3% disk-free |
 
-Gate C failing is deliberate and loud. The bar is set by GPTQ-class 4-bit (+5.3%); the
-dense half is at +13.2% because its quantizer is round-to-nearest rather than
-error-compensated. The solver that fixes it is in `crates/weaver-engine/src/gptq_solve.rs`,
-and `bench/QUALITY.md` has the numbers and what is left.
+The bar is set by GPTQ-class 4-bit (+5.3%). Weaver's dense half is solved with the
+error-compensated quantizer in `crates/weaver-engine/src/gptq_solve.rs`, at group 32
+with 64 calibration windows: +6.7% on Qwen2.5-0.5B, with the token table quantized too
+(the GPTQ anchor leaves it in f32, so this comparison is not flattering to us).
+`bench/QUALITY.md` has the sweep behind the recipe.
 
 For a checkpoint that is *already* GPTQ the question does not arise: the rounding its
 author chose is recovered rather than replaced, which took the 30B from 14.4 to

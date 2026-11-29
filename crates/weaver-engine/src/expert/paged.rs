@@ -156,6 +156,11 @@ struct Pool {
     jobs: Vec<std::sync::mpsc::Sender<Job>>,
     done: Receiver<(u32, bool)>,
     next: usize,
+    /// Joined in `Drop` before the slot allocation is freed: a reader can still
+    /// have a queued job (a prefetch, or a demand read whose layer was abandoned)
+    /// and its `copy_in` would then land in memory the allocator has already
+    /// handed to somebody else.
+    joins: Vec<thread::JoinHandle<()>>,
 }
 
 /// Reader-thread I/O split: nanoseconds in `pread` vs host->device copy,
@@ -333,12 +338,13 @@ impl Q4Paged {
                 .unwrap_or(8);
             let readers = cap.min(want_readers.max(1)).max(1);
             let mut jobs = Vec::with_capacity(readers);
+            let mut joins = Vec::with_capacity(readers);
             for _ in 0..readers {
                 let (tx, rx) = channel::<Job>();
                 jobs.push(tx);
                 let c = Arc::clone(&container);
                 let out = done_tx.clone();
-                thread::spawn(move || {
+                joins.push(thread::spawn(move || {
                     let mut buf = AlignedBuf::new(blob);
                     // SAFETY: declared after `buf`, so it is dropped first and
                     // the pages are unlocked before the buffer is freed, on
@@ -380,7 +386,7 @@ impl Q4Paged {
                             return;
                         }
                     }
-                });
+                }));
             }
             (
                 Tier::Device {
@@ -389,6 +395,7 @@ impl Q4Paged {
                         jobs,
                         done,
                         next: 0,
+                        joins,
                     },
                 },
                 Vec::new(),
@@ -1542,16 +1549,14 @@ impl ExpertSource for Q4Paged {
             }
         }
         if self.request_order {
-            // Only the landed *prefix*, so the experts still come out in the
-            // order they were asked for (see `next_ready`).
-            let k = pending
-                .iter()
-                .take_while(|&&e| {
-                    let idx = self.blob_index(layer, e as usize);
-                    self.pending.get(&idx).map(|p| p.ready).unwrap_or(true)
-                })
-                .count();
-            return pending.drain(..k).collect();
+            // No batching in request order. How many blobs have landed by now is
+            // a property of the schedule, and the grouped prefill adds a group's
+            // experts to the accumulator as one partial sum: a group of 3 then 1
+            // associates differently from 1 then 3, so the *bits* would still
+            // depend on the drive. One expert per group makes the sum order the
+            // request order exactly, which is what `WEAVER_DETERMINISTIC=1`
+            // promises (`next_ready` waits for the head of the list).
+            return Vec::new();
         }
         let mut out = Vec::new();
         pending.retain(|&e| {
@@ -1616,7 +1621,16 @@ impl ExpertSource for Q4Paged {
 
 impl Drop for Q4Paged {
     fn drop(&mut self) {
-        if let Tier::Device { base, .. } = &self.tier {
+        if let Tier::Device { base, pool } = &mut self.tier {
+            // Stop the readers first. Dropping the senders lets each thread
+            // finish the jobs already queued (a `copy_in` in flight is real GPU
+            // work) and exit; joining makes that completion observable. Only
+            // then can the base pointer be released without a stale copy
+            // landing in whatever the allocator hands out next.
+            pool.jobs.clear();
+            for h in pool.joins.drain(..) {
+                let _ = h.join();
+            }
             gpu::free_ptr(*base);
         }
     }

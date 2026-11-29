@@ -626,10 +626,25 @@ void wg_free(void *p) {
 // memcpy at RAM speed and lets the DMA run at line rate. The ring is what lets
 // a batch of blobs queue without a sync per blob: `wg_copy_in_async` x N then
 // one `wg_copy_wait`.
+//
+// The ring is **per thread**. Readers run one per drive queue and each used to
+// draw from one shared ring with a plain cursor: two of them could pick the same
+// slot, memcpy their blobs over each other, and one DMA then landed with the
+// other expert's bytes. No error, no crash — just a slot whose weights were not
+// the expert it was booked as, which showed up as a routing/logit difference
+// only some runs. Per-thread staging also sizes the pinned set to the readers
+// that actually copy (one buffer each on the synchronous path).
 #define WG_STAGE_RING 8
-static void *g_stage[WG_STAGE_RING];
-static size_t g_stagecap[WG_STAGE_RING];
-static int g_stage_next = 0;
+static thread_local void *g_stage[WG_STAGE_RING];
+static thread_local size_t g_stagecap[WG_STAGE_RING];
+static thread_local int g_stage_next = 0;
+// Copies this thread has queued on `g_copy` and not yet waited for. The ring
+// must not reuse a slot while its DMA can still be reading it.
+static thread_local int g_stage_live = 0;
+// The synchronous path always completes before returning, so it needs one
+// reusable buffer rather than the ring.
+static thread_local void *g_sync = NULL;
+static thread_local size_t g_synccap = 0;
 
 static int wg_stage_slot(int i, size_t bytes) {
     if (g_stagecap[i] >= bytes) return 0;
@@ -646,26 +661,58 @@ static int wg_stage_slot(int i, size_t bytes) {
 
 int wg_copy_in_async(void *dst, const void *host, size_t bytes) {
     if (wg_streams() != 0) return -1;
+    if (g_stage_live == WG_STAGE_RING) {
+        // This thread is at the ring's depth: retire its batch before reusing a
+        // slot. A stream sync also covers every other thread's copies, which is
+        // conservative and cannot invalidate their buffers (they own those).
+        if (cudaStreamSynchronize(g_copy) != cudaSuccess) return -1;
+        g_stage_live = 0;
+        g_stage_next = 0;
+    }
     int i = g_stage_next;
     g_stage_next = (g_stage_next + 1) % WG_STAGE_RING;
     if (wg_stage_slot(i, bytes) == 0) {
         memcpy(g_stage[i], host, bytes);
-        return (int)cudaMemcpyAsync(dst, g_stage[i], bytes, cudaMemcpyHostToDevice, g_copy);
+        int rc = (int)cudaMemcpyAsync(dst, g_stage[i], bytes, cudaMemcpyHostToDevice, g_copy);
+        if (rc == 0) g_stage_live++;
+        return rc;
     }
     // No pinned room: the driver stages it, at the slower rate.
-    return (int)cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, g_copy);
+    int rc = (int)cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, g_copy);
+    if (rc == 0) g_stage_live++;
+    return rc;
 }
 
 int wg_copy_wait(void) {
     if (wg_streams() != 0) return -1;
-    return (int)cudaStreamSynchronize(g_copy);
+    int rc = (int)cudaStreamSynchronize(g_copy);
+    g_stage_live = 0;
+    g_stage_next = 0;
+    return rc;
 }
 
 // Reader threads land expert blobs on their own stream and wait for it: the
 // caller signals "expert ready" only after the copy is complete.
 int wg_copy_in(void *dst, const void *host, size_t bytes) {
-    if (wg_copy_in_async(dst, host, bytes) != 0) return -1;
-    return wg_copy_wait();
+    if (wg_streams() != 0) return -1;
+    if (g_synccap < bytes) {
+        if (g_sync) cudaFreeHost(g_sync);
+        g_sync = NULL;
+        g_synccap = 0;
+        if (cudaHostAlloc(&g_sync, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            // No pinned room: one blocking copy, same bytes, slower rate.
+            g_sync = NULL;
+            return (int)cudaMemcpy(dst, host, bytes, cudaMemcpyHostToDevice);
+        }
+        g_synccap = bytes;
+    }
+    memcpy(g_sync, host, bytes);
+    if (cudaMemcpyAsync(dst, g_sync, bytes, cudaMemcpyHostToDevice, g_copy) != cudaSuccess) return -1;
+    // The sync also retires anything this thread had left queued on the ring.
+    int rc = (int)cudaStreamSynchronize(g_copy);
+    g_stage_live = 0;
+    g_stage_next = 0;
+    return rc;
 }
 
 // The other direction: a demoted KV blob lives in VRAM and has to come back to

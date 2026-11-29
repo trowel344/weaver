@@ -1038,8 +1038,10 @@ pub fn moe_block(
     // so compute overlaps the reads still in flight. Float sums depend on their
     // order, so this changes the last bits from run to run; with the pager in
     // request order (`WEAVER_DETERMINISTIC=1`) the order, and the bits, are
-    // fixed. Grouping does not matter either way: each token's experts are
-    // added one at a time in hand-out order however the groups fall.
+    // fixed. A group's experts are summed into the accumulator as one partial
+    // sum, so the group *boundaries* are part of the arithmetic too: in request
+    // order `ready_now` therefore hands back nothing and every group is one
+    // expert, regardless of what has landed by the time the loop runs.
     // A prefill-sized batch: everything that has landed goes to the card as one
     // grouped launch, then whatever landed meanwhile, until the layer is done.
     // The layer's rows go to the card once; groups gather from them there.
@@ -1062,6 +1064,14 @@ pub fn moe_block(
                 debug_assert!(ran);
                 crate::pftrace::add(8, te);
             }
+            // The grouped launches above are queued, not waited for, while the
+            // next chunk's `begin_layer` chooses slots to reuse. A slot this
+            // chunk still reads must not be refilled from the host underneath
+            // it: those copies run on the copy stream, which has no ordering
+            // against the compute stream. Wait for this chunk before the next
+            // one may claim its slots (the same guard the device decode's
+            // chunked path keeps).
+            crate::gpu::sync();
         }
     } else {
         while !batched && grouped {

@@ -319,9 +319,9 @@ stating because they shape what a change is allowed to claim.
   and it is clock, page-cache and thermal state, not code. No speed claim rests on two
   separate runs agreeing.
 - **Gate B is a floor.** It may never be relaxed to let a speed change land.
-- **Gate C is a floor too, and it currently fails.** The 4-bit dense path costs +33%
-  perplexity against a +8% bar. A failure here is loud rather than quiet, because the
-  alternative — shipping a 4-bit path whose quality nobody measured — is worse.
+- **Gate C is a floor too.** It started at +33% perplexity against a +8% bar and now
+  passes at +6.7%. A failure here is loud rather than quiet, because the alternative —
+  shipping a 4-bit path whose quality nobody measured — is worse.
 - **A missing reference dump is a failure, not a skip.** A green suite must never
   mean "nothing was tested".
 - **A negative result with a number attached is kept, not deleted.** The prefetch

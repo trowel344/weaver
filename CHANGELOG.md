@@ -5,6 +5,42 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
+## [Unreleased]
+
+### Changed
+
+- **Gate C passes.** The dense half's GPTQ solve now runs at group 32 from 64
+  calibration windows: **10.0323** PPL against 9.4014 f32 (**+6.7%**, bar +8%),
+  with the token table quantized too. The 0.2.0 recipe scored 10.6406 (+13.18%).
+  Group 32 spends one f32 scale per 32 weights (4.5 bits a weight against g128's
+  4.25) and grows the payload from 263 MB to 309 MB on the fixture; the extra
+  windows double the first-run solve. Measured on Qwen2.5-0.5B/wikitext-2;
+  `bench/QUALITY.md` has the sweep.
+
+### Fixed
+
+- **The intermittent device/host parity failure (P2-12) was a staging race, not
+  float accumulation.** Every reader thread staged its host→device copy through
+  one process-global pinned ring with a plain cursor: two readers could pick the
+  same slot, overwrite each other, and one DMA then landed with the other
+  expert's bytes — a cache slot holding weights that belonged to a different
+  expert, on some timings only. The ring is per thread now (the synchronous path
+  has its own buffer), and `Q4Paged::drop` joins the readers before freeing the
+  slot arena, so a copy queued for an abandoned layer cannot land in memory the
+  allocator has handed out again.
+- **A model whose dense half had been shed to 4 bits could leave its q4 payloads
+  registered.** `Model::drop` skipped its walk when the bf16/f32 mirrors were
+  empty, which is exactly the shed state; the q4 entries stayed keyed by host
+  addresses the next model can be given. `gpu::q4_resident()` is part of the
+  check now.
+- **`WEAVER_DETERMINISTIC=1` still depended on the drive in two places.** A
+  grouped prefill adds a group's experts to the accumulator as one partial sum,
+  so the group boundaries, and with them the bits, followed arrival timing; in
+  request order the pager now hands back one expert per group. A chunked prefill
+  could also reuse slots whose grouped kernels were still queued — the copy
+  stream has no ordering against the compute stream — and now waits for the
+  chunk before the next one claims slots.
+
 ## [0.2.0] — 2026-11-28
 
 The first published release. `0.1.0` was the internal v1 baseline (a paged
@@ -65,7 +101,8 @@ release paperwork. The single release check is `bench/gate.sh`.
 - **Gate C fails.** Dense 4-bit weights score 10.6406 perplexity against 9.4014
   for f32, **+13.18%** against a +8% bar. The dense quantizer is
   round-to-nearest; `gptq_solve.rs` holds the error-compensated solver (P2-1).
-  Checkpoints that are already GPTQ bypass the issue.
+  Checkpoints that are already GPTQ bypass the issue. (At this release the solver
+  existed but the recipe did not pass; the fix is under Unreleased.)
 - **P2-12: an intermittent device/host parity failure.** The wide hybrid fails
   roughly 1 run in 3 at 64 slots (step 0, 7e-2 against a 6e-3 bound) even with
   request order forced. This is a real timing-dependent bug in a device fast

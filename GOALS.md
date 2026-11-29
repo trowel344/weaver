@@ -182,30 +182,35 @@ The +8% is set from a GPTQ-class reference: GPTQ 4-bit (group 128, act-order, Ma
 kernel) costs **+5.3%** on Qwen2.5-0.5B, so the bar sits above what the best 4-bit
 implementation achieves and far below what round-to-nearest costs.
 
-Status: **still FAIL, but much closer.** Measured 2026-11-12, one corpus, one model:
+Status: **PASS.** Measured 2026-11-29, one corpus, one model:
 
 | implementation | PPL | vs f32 |
 |---|---|---|
 | HuggingFace f32 | 9.4014 | — |
 | **Weaver f32** | **9.4014** | 0.0% |
-| GPTQ 4-bit (g128) — the bar | 9.8998 | +5.3% |
-| Weaver dense half at 4 bits, GPTQ solver, head at f32 | 10.5732 | +12.5% |
-| Weaver dense half at 4 bits, GPTQ solver | 10.6995 | +13.8% |
+| GPTQ 4-bit (g128) — the anchor | 9.8998 | +5.3% |
+| **Weaver dense half at 4 bits, g32 + 64 windows — the shipped recipe** | **10.0323** | **+6.7%** |
+| Weaver dense half at 4 bits, g32 + 32 windows, head at f32 | 10.0411 | +6.8% |
+| Weaver dense half at 4 bits, g64 + 32 windows | 10.3891 | +10.5% |
+| Weaver dense half at 4 bits, g128 + 32 windows (the 0.2.0 recipe) | 10.6406 | +13.2% |
 | Weaver dense half at 4 bits, round-to-nearest (the old path) | 12.5043 | +33.0% |
 
 Two things this settles. **The engine is exact** — Weaver's f32 PPL equals HuggingFace's
 to four decimals, so the speed gates are measuring the right thing and there is no
 hidden quality drift under them. **The dense 4-bit path has moved from +33% to
-+13.8%**, and the cause is now measured rather than guessed: an MSE-optimal scale
-instead of absmax/7 only buys 4.5 of the 39 points, so **the scale is not where the
-quality is lost — the rounding is**. GPTQ picks each rounding to minimize the layer's
-*output* error, using a Hessian from calibration data; that is a solver, not a tweak,
-and `crates/weaver-engine/src/gptq_solve.rs` is it now.
++6.7%**: an MSE-optimal scale instead of absmax/7 only bought 4.5 of the 39 points,
+so the rounding was the first problem, and GPTQ's Hessian-based error compensation
+(`crates/weaver-engine/src/gptq_solve.rs`) closed most of it. The last 6 points came
+from the scale granularity (a group of 32 weights instead of 128) and from 64
+calibration windows instead of 32. The head is quantized in the shipped recipe; the
+GPTQ anchor leaves it in f32.
 
-**What remains is 0.46 perplexity points**, and a recipe sweep says it is not the
-calibration size (128 windows measured *worse* than 32), the damping (0.05 measured
-worse than 0.01), the window length (2048 measured worse than 512), or the scale
-choice. `bench/QUALITY.md` lists the three candidates that are left.
+**The margin is 0.12 perplexity points** (10.0323 against 10.1535), and the recipe is
+not free: group 32 spends one f32 scale per 32 weights (4.5 bits a weight against
+g128's 4.25) and grows the payload from 263 MB to 309 MB, and 64 windows double the
+first-run solve. The next levers, if the margin ever needs to grow, are in
+`bench/QUALITY.md`: a broader calibration corpus, and the sequential solve (built,
+not measured — its per-layer calibration forward is CPU-bound on this box).
 
 **But for a GPTQ checkpoint the question does not arise.** The 30B carries its own
 GPTQ payload, and `pack_q4 --recover` reads it back out of the dequantized values
@@ -218,8 +223,8 @@ on this page:
 | **the checkpoint's own GPTQ payload** | **25.8 tok/s** | **98.8%** | **10.6** |
 
 So the quality fix and the speed win are the same change: not throwing away a
-rounding that was already paid for. **P2-1 is now "close the last 0.46 on a
-checkpoint with no payload of its own"**, which is a much smaller thing than it was.
+rounding that was already paid for. **P2-1 is closed for a checkpoint with no
+payload of its own**: the solve now lands at +6.7%, with the head quantized.
 
 Not measured, and named so it is not mistaken for covered: the int4 *expert* path
 (no MoE fixture was scored), any model other than Qwen2.5-0.5B, generation quality
@@ -239,7 +244,7 @@ if this lands.
 
 | # | item | bar | measured | status |
 |---|---|---|---|---|
-| **P2-1** | Dense half quantized with **error compensation**, not round-to-nearest | ≤ +8% PPL vs f32 (Gate C) | +13.8% | **open — was +33%**; a solver exists, 0.46 to go |
+| **P2-1** | Dense half quantized with **error compensation**, not round-to-nearest | ≤ +8% PPL vs f32 (Gate C) | **+6.7%** | **done** — solver + group 32 + 64 calibration windows; was +33% at round-to-nearest |
 | **P2-1b** | A GPTQ checkpoint's **own** payload, recovered | quality = the checkpoint author's | done | 30B: 14.4 → **25.8 tok/s**, 93.5% → **98.8%** disk-free |
 | **P2-2** | Score the int4 **expert** path against the same corpus | ≤ +8% PPL, on a MoE fixture | not measured | open — needs a small MoE fixture |
 | **P2-3** | 2-bit cold expert tier | MB/token 91 → ≤55, wait ≤30 ms, PPL within Gate C | 91 MB/token | open — format work with a quality question attached |
@@ -251,17 +256,19 @@ if this lands.
 | **P2-8** | The real 16B target (V2-C, M4) | ≥70% of the resident baseline | never run | blocked — the checkpoint is not on this disk |
 | **P2-9** | The KV tier's record loss on an interrupted `take` | no record is ever destroyed | **fixed in 099c5fe** (v2) | done — atomic temp + fsync + rename, `.held` recovery on open, full-length validation; `kvtier::tests` covers each |
 | **P2-10** | The CUDA layer is single-caller: process-global staging buffers (`g_x`, `h_x`, prefill and expert scratch) and state that spans calls | GPU tests pass with the harness's default parallelism | segfaults in parallel (2/2, a `memcpy` in `wg_attn_decode`); serial is green | open — `gate.sh` runs the suite serially, which is the engine's real contract (one compute thread per process); the fix is per-caller staging |
-| **P2-12** | The wide hybrid's device/host parity is intermittent | device and host agree on every run | 1 failure in 3 isolated runs at 64 slots (step 0, 7e-2 vs a 6e-3 bound); request order does not fix it | **open — a real correctness bug in a fast path**, timing-dependent; found by the release-candidate gate run |
+| **P2-12** | The wide hybrid's device/host parity is intermittent | device and host agree on every run | **fixed** — one global pinned H2D ring with a plain cursor let two reader threads stage into the same slot, so a DMA could land with another expert's bytes; `Q4Paged::drop` also freed the slot arena without joining its readers | per-thread staging ring and a joined reader pool: devdec 3/3 suite runs, the parity test 10/10 isolated runs, full serial suite green |
 | **P2-11** | Device decode is not bit-reproducible run to run | two runs of one build agree exactly | **fixed, opt-in for decode**: two causes — the pager handed experts out in arrival order (every consumer summed in that order) and the grouped prefill scattered with float atomics | The atomics are gone by default (`wg_segment_add`: a stable per-token sum in group order, no extra VRAM; prefill +0-1.4%). Request-order hand-out makes the 35B bit-identical end to end (248,320 prefill logits, 48 decode steps) but costs up to 21.6% decode at 32k, so it is opt-in: `WEAVER_DETERMINISTIC=1`. Test `paged_gpu_runs_are_bit_reproducible` (fails 3/3 without it). Cheaper determinism (per-expert output rows + an ordered sum at layer end) noted, not built |
 
 ### Notes on individual items
 
 **P2-1 is the one that matters.** The 4-bit dense path is what buys the VRAM that buys
 the expert cache that buys the hit rate — it is upstream of most of the speed work.
-It is now at +13.8% against a +8% bar, and the fix is a solver rather than a
+It is now at +6.7% against a +8% bar, and the fix was a solver rather than a
 research project: `crates/weaver-engine/src/gptq_solve.rs` implements GPTQ's
 Hessian-based error compensation with no external crates, and
-`crates/weaver-engine/src/calib.rs` produces the calibration.
+`crates/weaver-engine/src/calib.rs` produces the calibration. Two recipe defaults
+changed with it: the dense half solves at group 32 (a scale per 32 weights) and
+from 64 calibration windows.
 
 **P2-1b is the same change seen from the other side, and it is the bigger number.**
 For a checkpoint that already *is* GPTQ, there is no reason to solve anything: the
@@ -505,11 +512,11 @@ Runs every gate that can run on this box, prints per-model ratios, exits non-zer
 fails. A2 and V3-A need checkpoints that are too big to be repo artifacts, so each prints NOT
 RUN instead of counting as a pass.
 
-**Gate C (quality) fails today and the script now says so.** The 4-bit dense path costs
-+33% perplexity against a +8% bar, because the dense quantizer is round-to-nearest and
-the bar is set by GPTQ-class 4-bit at +5.3%. That is P2-1, and it is the one open item
-that blocks shipping a 4-bit dense path at all. The failure is loud on purpose: the
-number is printed, the bar is printed, and the verdict is FAIL.
+**Gate C (quality) passes as of 2026-11-29.** The 4-bit dense path scores 10.0323
+against 9.4014 f32, +6.7% against a +8% bar set by GPTQ-class 4-bit at +5.3%. It was
++33% when the gate was written, because the dense quantizer was round-to-nearest; the
+GPTQ solver plus group 32 and 64 calibration windows are what closed it. The verdict
+is printed with the number and the bar, PASS or FAIL, on every run.
 
 The check was **green** on 2026-11-10 (before Gate C existed): A1 2.2-2.7x / 1.1-1.4x,
 B 121 tests, A2 9.2-12.9 tok/s at 90.1-93.5% disk-free, V3-A 11.3-13.1 tok/s at
@@ -1197,15 +1204,44 @@ test's 5-slot cache the OLMoE prefill was wrong by 4.6e-2 against the host. It n
 the layer by capacity, announces each chunk and runs it before the next; one-row decode
 is unchanged. `paged_gpu_prefill_matches_stepwise_host` passes at 5 and 64 slots.
 
-**Open: P2-12.** `wide_hybrid_fast_paths_match_host` failed 1 of 3 isolated runs at 64
-slots (step 0, 7e-2 against a 6e-3 bound) with request order forced. That is a real,
-timing-dependent correctness bug in a device fast path, not the pager's hand-out order;
-Gate B cannot be called green for a release until it has a deterministic repro and a
-fix. The devdec parity tests pin request order (`WEAVER_DETERMINISTIC=1` in their
-`gpu()`) so the pager schedule cannot fail them; P2-12 is the remaining one.
+**Fixed: P2-12.** `wide_hybrid_fast_paths_match_host` failed about 1 run in 3 at 64
+slots (step 0, 7e-2 against a 6e-3 bound) with request order forced. It was a host
+staging race, not accumulation order: the pinned host→device ring was one global array
+with a plain cursor shared by every reader thread, so two readers could choose the
+same slot, overwrite each other, and one DMA landed with the other expert's bytes — a
+slot holding weights that belonged to a different expert, on some timings only. The
+ring is per thread now, the synchronous copy path has its own buffer, and
+`Q4Paged::drop` joins its readers before freeing the slot arena so a queued copy cannot
+land in memory the allocator has reused. Evidence: `devdec` 3/3 suite runs (10 tests),
+and `paged_device_experts_match_including_under_router_prefetch` 10/10 isolated runs;
+before the fix that test failed 3 of every 8-10. The full serial suite is green.
 
 **P2-9 corrected:** the fix is not "staged in a stash" — it landed in 099c5fe (v2), and
 `kvtier.rs` has the atomic write, `.held` recovery and full-length check.
 
 **Release paperwork:** `LICENSE` is Apache-2.0, and the three manifests carry
 `license = "Apache-2.0"`. Version 0.2.0; no tag was cut and nothing was pushed.
+
+### 2026-11-29: P2-12 fixed, Gate C passes
+
+`bench/gate.sh`, quiet card, one session, after the staging-race fix and the new
+dense-solve defaults:
+
+| gate | measured | verdict |
+|---|---|---|
+| B — correctness | 280 tests, 0 failed, 0 missing dumps | **PASS** |
+| A1 — beat torch bf16 | SmolLM2 391.1 (4.12x), Qwen2.5 183.5 (1.77x) | **PASS** |
+| A2 — 30B from disk | 47.09 tok/s, 98.75% disk-free, 11.5 MiB/token | **PASS** |
+| V3-A — 35B hybrid | 27.22 tok/s, 94.28% disk-free; 2048-token prefill 9.42 s | **PASS** |
+| C — quality | f32 9.4014, dense-4bit **10.0323 (+6.71%)** against +8% | **PASS** |
+| D — context | f16 vs f32 KV 0.009%; attention 0.37 ms/layer at 18k | **PASS** |
+
+Gate C is the change: the dense half now solves at group 32 from 64 calibration
+windows (10.0323 against 10.6406 for the 0.2.0 recipe), with the token table
+quantized. Gate B's flake was the staging race described above, not a numerical
+tolerance: the suite is green repeatedly, not once. `bench/QUALITY.md` carries the
+sweep and `CHANGELOG.md` the delta.
+
+20 tok/s at 100k on the 35B is still not met, and nothing here moves it: the last
+measured number is 12.2 tok/s, and the working set (16 GiB against a ~8.4 GiB
+cache) is the binding constraint, not a code path this change touches.

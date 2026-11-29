@@ -39,20 +39,24 @@ Model: **Qwen2.5-0.5B** (494 M parameters, 24 layers, vocab 151 936, tied embedd
 | HuggingFace f32 | **9.4014** | — | the reference; the floor for quality |
 | **Weaver f32** | **9.4014** | 0.0% | the engine, same corpus. **Identical to four decimals.** |
 | GPTQ 4-bit (g128, act-order) | **9.8998** | +5.3% | `gptqmodel` 7.10.0, Marlin kernel. **This is the bar.** |
-| Weaver dense half at 4 bits, GPTQ solver, head at f32 | **10.5732** | +12.5% | error-compensated quantization; the token table left at full width |
-| Weaver dense half at 4 bits, GPTQ solver | **10.6995** | +13.8% | error-compensated quantization, token table quantized too |
+| **Weaver dense half at 4 bits, g32 + 64 windows** | **10.0323** | **+6.7%** | **the shipped recipe**: error-compensated, token table quantized too |
+| Weaver dense half at 4 bits, g32 + 32 windows, head at f32 | **10.0411** | +6.8% | same solver, token table left at full width |
+| Weaver dense half at 4 bits, g64 + 32 windows | **10.3891** | +10.5% | one scale per 64 weights |
+| Weaver dense half at 4 bits, g128 + 32 windows, head at f32 | **10.5732** | +12.5% | error-compensated quantization; the token table left at full width |
+| Weaver dense half at 4 bits, g128 + 32 windows, GPTQ solver | **10.6995** | +13.8% | the 0.2.0 recipe, token table quantized too |
 | Weaver dense half at 4 bits, round-to-nearest | **12.5043** | +33.0% | the old path: absmax/7 and round to nearest |
 | `quanto` int4, per-channel | **11.7927** | +25.4% | a weaker anchor: per-channel, not group-wise |
 
 ### The three ways to quantize the dense half
 
-The row that matters is the third-from-top. Three quantizers, same corpus, same model:
+The rows that matter are the GPTQ-solver ones. Three quantizers, same corpus, same model:
 
 | quantizer | PPL | vs f32 | weight rmse |
 |---|---|---|---|
 | round-to-nearest (absmax/7) | 12.5043 | +33.0% | 0.002836 |
 | round-to-nearest + MSE-optimal scale | 13.5988 | +44.7% | 0.002836 |
-| **GPTQ solver** | **10.6995** | **+13.8%** | — |
+| **GPTQ solver, g32 + 64 windows** | **10.0323** | **+6.7%** | — |
+| GPTQ solver, g128 + 32 windows | 10.6995 | +13.8% | — |
 
 The middle row is a measurement worth keeping: choosing the group's scale by
 minimizing its own reconstruction error cuts the *weight* error by 14% and the
@@ -61,7 +65,9 @@ quality is lost — the rounding is.** GPTQ's advantage is that it picks each ro
 to minimize the layer's *output* error, using second-order information from
 calibration data. That is a solver, not a tweak, and it is what `gptq_solve.rs` is.
 
-Within the solver's recipe, measured one setting at a time:
+Within the solver's recipe, measured one setting at a time (the damping and window
+rows are the 32-window g128 payload of the day, 10.6995; this build re-solved at 32
+windows scores 10.6406, because a fresh payload moves 1-2% with the windows it draws):
 
 | variant | PPL | |
 |---|---|---|
@@ -69,9 +75,14 @@ Within the solver's recipe, measured one setting at a time:
 | damping 0.05 (the reference's) | 10.7453 | worse |
 | no MSE scale search | 11.2547 | worse — the search is worth 0.55 |
 | window 2048 (the reference's) | 10.9036 | worse than 512 |
+| g64, 32 windows | 10.3891 | one scale per 64 weights |
+| g32, 32 windows, head at f32 | 10.0411 | finer still; head left wide |
+| **g32, 64 windows, head quantized** | **10.0323** | **the shipped recipe** |
 
-So the recipe is at a local optimum. The remaining 0.46 to the anchor is not the
-calibration size, the damping, the window length, or the scale choice.
+So damping, window length and the scale search are at a local optimum. The knobs
+that moved it are the **group size** (a scale per 32 weights instead of 128) and the
+number of **calibration windows** (64 instead of 32); the head stays quantized in the
+shipped recipe, which the anchor comparison below does not.
 
 ### Reproducing
 
@@ -88,6 +99,11 @@ WEAVER_GPU=1 WEAVER_DENSE_Q4=1 ./target/release/bench_ppl target/hf/Qwen2.5-0.5B
 # the GPTQ anchor (needs `gptqmodel`, which is not a repo dependency)
 python3 bench/ref_ppl_gptq.py --model target/hf/Qwen2.5-0.5B --nsamples 128
 ```
+
+The 4-bit line solves the dense half on its first run — 64 calibration windows, then
+the GPTQ solve — writes `<model>/dense_q4-64x512g32…wvq4`, and reuses it afterwards.
+`WEAVER_DENSE_GROUP`, `WEAVER_CALIB_SAMPLES` and `WEAVER_HEAD_BITS` reproduce the
+sweep above, and all three are part of the cache key.
 
 ### The checkpoint's own rounding
 
@@ -119,11 +135,11 @@ the corpus two ways — one token at a time through `forward(&[t])`, and the who
 through `forward_trace` — and both give 9.4014, which is the KV-cache position
 bookkeeping agreeing with itself on a real corpus rather than on a fixture prompt.
 
-**Weaver's dense 4-bit is not in the GPTQ band, but it is much closer than it was.**
-The solver takes it from +33.0% to +13.8% (+12.5% with the token table left at full
-width), against a bar of +8% and an anchor of +5.3%. The gap that is left is 0.46
-perplexity points, and the recipe sweep above says it is not the calibration size,
-the damping, the window length, or the scale choice.
+**Weaver's dense 4-bit is in the GPTQ band.** The solver took it from +33.0% to
++13.8% (+12.5% with the token table left at full width); finer scales and twice the
+calibration windows took the rest. The shipped recipe — group 32, 64 windows, token
+table quantized — scores **10.0323, +6.7%** against a +8% bar and +5.3% for the GPTQ
+anchor.
 
 The cause is known and it is not the format:
 
@@ -150,11 +166,11 @@ quantized, 10.5732 with it at full width). That is the head being quantized twic
 over — once as the embedding lookup and once as the output projection — and it is 27%
 of this model's parameters.
 
-**The honest caveat on the comparison.** GPTQ left the token table in f32, so the
-9.8998 anchor covers a smaller fraction of the model than Weaver's 12.5043 does. The
-head-on comparison is the second Weaver row (11.8472, head at f32) against GPTQ
-(9.8998, head at f32): still 1.95 points apart, all of it attributable to RTN versus
-error compensation.
+**The honest caveat on the comparison.** GPTQ left the token table in f32; Weaver's
+10.0323 quantizes it. Against GPTQ's 9.8998 that is still +1.3% while covering a
+larger fraction of the model (the head is 27% of this model's parameters). Leaving
+the head wide (`WEAVER_HEAD_BITS=0`) was worth 0.13 PPL at g128 (10.6995 → 10.5732)
+and scored 10.0411 at g32 with 32 windows.
 
 ---
 
@@ -193,12 +209,17 @@ Named explicitly, because a quality bar is only as good as its coverage.
 > GPTQ-class 4-bit costs +5.3%, so the bar sits above what the best 4-bit
 > implementation achieves and below what round-to-nearest costs (+33%).
 
-The dense half is at **+13.8%**, so **it still fails this bar**, by 0.46 perplexity
-points. The 30B is not subject to it — that checkpoint carries its own GPTQ payload
-and uses it, so its dense half is at the checkpoint author's quality rather than at
-ours.
+The dense half is at **+6.7%**, so **it passes this bar**, with 0.12 perplexity
+points of margin (10.0323 against 10.1535). The 30B is not subject to it — that
+checkpoint carries its own GPTQ payload and uses it, so its dense half is at the
+checkpoint author's quality rather than at ours.
 
-What is left to close the gap, in the order it is worth trying:
+The margin is thin and the recipe is not free: group 32 spends one f32 scale per 32
+weights (4.5 bits a weight against g128's 4.25) and the payload grows from 263 MB to
+309 MB, and 64 calibration windows double the first-run solve. Both were measured
+against the bar above, not assumed.
+
+What is left, in the order it is worth trying:
 
 1. **The calibration corpus.** Ours is wikitext-2 *train*, which is short and
    repetitive; the reference calibrates on the same split but with more of it, and a
@@ -208,7 +229,10 @@ What is left to close the gap, in the order it is worth trying:
    the layer's *input*, but what a rounding error costs is the error in the layer's
    *output*. For the projections that feed a residual stream those differ by the
    following weights; the reference handles this by quantizing layer by layer and
-   feeding the *quantized* output forward, which the calibration here does not.
+   feeding the *quantized* output forward. The sequential path exists
+   (`WEAVER_CALIB_SEQUENTIAL=1`) but was not measured: under `WEAVER_DENSE_Q4` the
+   projections are not mirrored, so its per-layer calibration forward runs on the
+   CPU and costs ~24 passes over the corpus on this box.
 3. **The tie.** The 0.5B fixture's head is tied to the embedding, and quantizing it
    once is still quantizing it twice over. `WEAVER_HEAD_BITS=0` is the measurement
    of that, not a fix.

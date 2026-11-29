@@ -24,7 +24,7 @@ the bar for what "good" means:
 | llama.cpp | GGUF, mmap, partial GPU offload | The closest cousin. It can run the 30B from disk, but through the page cache, which `DESIGN.md` §10.1 measures at **≤0.063 GB/s** for cold 4 KiB faults against the drive's 3.2 GB/s. Weaver's `O_DIRECT` container with a hot-set cache is the whole point of the difference. |
 | vLLM | continuous batching, paged attention, tensor parallel | A server. It needs the weights resident. It is not competing for "does not fit". |
 | ExLlamaV2 | very fast exllama kernels, VRAM-resident | Also assumes residency. Its kernels are a benchmark for what a 24-SM card can do when nothing is blocking on I/O. |
-| GPTQ / AWQ | the quantization methods | Not competitors but the *quality bar*, and Weaver's dense half currently misses it (Gate C). |
+| GPTQ / AWQ | the quantization methods | Not competitors but the *quality bar*, and Weaver's dense half is now inside it (+6.7% against +8%, Gate C). |
 
 **So the honest answer to "what does best-in-class mean here" is: beat llama.cpp on
 the same model, the same box, and the same disk.** That is a claim that can be
@@ -82,10 +82,12 @@ Two ways out, and the second is the interesting one:
   before layer L finishes, which is exactly what the transition oracle (V2-B) tried
   and failed at 2% precision.
 
-### 2. The dense half is not in the quality band (P2-1)
+### 2. The dense half and the quality band (P2-1)
 
-Measured, with a cause: +33% perplexity against a +8% bar, because the dense
-quantizer is round-to-nearest while the bar is set by GPTQ at +5.3%.
+It was measured, with a cause: +33% perplexity against a +8% bar, because the dense
+quantizer was round-to-nearest while the bar is set by GPTQ at +5.3%. The solver plus
+a finer group and more calibration windows now lands at +6.7%, inside the bar
+(`bench/QUALITY.md`).
 
 There is a shortcut here that the measurements just revealed, and it changes the cost
 of P2-1 substantially:
@@ -167,9 +169,10 @@ decision here that has not been made.
 
 ## The order I would take them in
 
-1. **Fix the dense half's quality (P2-1).** It is the only failing gate, and it
-   gates the fastest configuration. For the GPTQ checkpoint it is a repack, not a
-   research project.
+1. **Keep the dense half inside the band (P2-1).** The solve passes at +6.7% on the
+   fixture with 0.12 points of margin; a broader calibration corpus is the next
+   quality lever rather than a fix. For a GPTQ checkpoint the payload is recovered,
+   not re-solved.
 2. **Measure against llama.cpp.** Without it, "best in the biz" is an assertion.
 3. **M7, speculative decode as expert amortization.** The biggest untapped lever,
    and the one that is uniquely about this problem.

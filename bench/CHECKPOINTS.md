@@ -117,9 +117,9 @@ python3 crates/weaver-engine/src/bin/calib_corpus.py \
 ```
 
 **Without it the dense half silently stays at round-to-nearest**, and Gate C
-reports 12.5043 instead of ~10.85 — a 2-point difference with nothing but a
-missing file. That is worth knowing: the failure is quiet. The gate still
-fails, so it is not a silent pass, but the number is misleading.
+reports 12.5043 instead of 10.0323 — a 2.5-point difference with nothing but a
+missing file. That is worth knowing: the degradation itself is quiet, and the
+gate's printed number is the only place it shows.
 
 The solved payload itself is cached next to the model as
 `dense_q4-<samples>x<seqlen>g<group><act>d<damp><search>.wvq4`, and the cache

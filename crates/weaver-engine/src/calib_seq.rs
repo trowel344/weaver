@@ -136,7 +136,7 @@ pub fn dense_group() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|g| *g > 0 && g.is_power_of_two())
-        .unwrap_or(weaver_pager::q4::DEFAULT_GROUP)
+        .unwrap_or(crate::model::DENSE_GROUP)
 }
 
 /// Whether the sequential path is asked for.

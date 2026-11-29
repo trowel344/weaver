@@ -223,6 +223,10 @@ pub fn q4_gemv_batch_x(
 pub fn resident() -> usize {
     0
 }
+
+pub fn q4_resident() -> usize {
+    0
+}
 pub fn resident_bytes() -> usize {
     0
 }

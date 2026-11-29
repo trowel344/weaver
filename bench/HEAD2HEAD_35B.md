@@ -186,9 +186,10 @@ llama.cpp has 24 layers of expert matmuls on 16 CPU threads.
 ## What this does not say
 
 - **Not quality.** `IQ4_XS` (4.25 bpw) and Weaver's int4 are different
-  quantizations of the same bf16 source, and Weaver's dense half is
-  round-to-nearest, the path `GOALS.md` gate C still marks at +13.8%. The two
-  outputs diverge; neither is compared for correctness here.
+  quantizations of the same bf16 source. The two outputs diverge; neither is
+  compared for correctness here. (`GOALS.md` gate C measures the dense path on
+  its own fixture: +6.7% with the solver, and a GPTQ checkpoint's own payload is
+  preferred when it has one.)
 - **Not the same prompt text.** Weaver is a chat front end and wrapped the prompt
   in ChatML (181 tokens); `llama-completion -no-cnv` continued it raw (169
   tokens). That is a 7% prompt-length difference on the prefill side.
