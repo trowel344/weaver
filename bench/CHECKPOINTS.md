@@ -28,13 +28,25 @@ of where things came from.
 | `target/inkling2mini/` | 19.5 G | Inkling-2-Mini (26.4B, 3.4B active; depth-mixed, looped; NVFP4/MXFP8 experts as released), run directly — no packing step | `thinkingmachines/Inkling-2-Mini` (Apache 2.0 + AUP; fetched 2026-11-22, size = `x-linked-size` 19526019168) | keep — re-fetchable |
 | `target/qwen35-4b/` | 8.8 G | Qwen3.5-4B (4.2B dense hybrid, GDN + full attention), run directly — no packing step | `Qwen/Qwen3.5-4B` (fetched 2026-11-27) | keep — re-fetchable, the small end of `bench/MODELS.md` |
 | `target/qwen35-35b/` | 25 G | Qwen3.5-35B-A3B-GPTQ-Int4 packed: `dense/` 9.2 G f32 + `experts.q4` 16 G (10,240 blobs of 1.59 MiB) | `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` (raw 24 G repacked 2026-11-27, then deleted) | keep — this is the 35B row in `bench/MODELS.md` |
-| `target/qwen35-122b/` | ~79 G | Qwen3.5-122B-A10B packed: `dense/` ~21 G f32 (5.3 B params) + `experts.q4` ~58 G (48 layers x 256 experts, top-8) | `Qwen/Qwen3.5-122B-A10B` (bf16 source 250 G, fetched 2026-11-27) | keep — the 100B-class row |
+| `target/qwen35-122b/` | 81 G | Qwen3.5-122B-A10B-GPTQ-Int4 packed: `dense/` 23 G f32 (5.3 B params) + `experts.q4` 58 G (48 layers x 256 experts, top-8, 4.78 MiB blobs) + tokenizer | `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4` (source below, packed 2026-11-29) | keep — the 100B-class row |
+| `target/qwen35-122b-gptq/` | 90 G | the Q4 source: 39 shards plus config/index/tokenizer | `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4` (downloaded 2026-11-29) | delete when the disk is needed — re-fetchable; the packed copy is what runs |
 | `target/hf/tiny-inkling2/` | 0.2 G | tiny-random/inkling-2 fixture + `ref_inkling.f32` / `tok_ref.json` dumps | `tiny-random/inkling-2` | keep — test fixture |
 | `target/hf/tiny-inkling2-loop/` | 0.2 G | looped variant built by `bench/make_inkling_loop_fixture.py` + `ref_inkling.f32` | derived | keep — test fixture |
 | `target/qwen30b/dense/dense_payload.wvq4` | 460 M | the 30B's own GPTQ rounding, recovered | recovered from `dense/` | **keep** — this is the 30B's quality |
 | `target/hf/` | 1.3 G | test fixtures | see below | **keep** — the test suite needs them |
 | `target/hf/Qwen2.5-0.5B/` | 954 M | the quality fixture | `Qwen/Qwen2.5-0.5B` | **keep** |
 | `target/hf/SmolLM2-135M/` | 260 M | the second real fixture | `HuggingFaceTB/SmolLM2-135M` | **keep** |
+
+### The 122B source
+
+The earlier `target/qwen35-122b-raw/` bf16 download was incomplete — 19 of 39
+shards and no index — so it could never load. It was deleted on 2026-11-29. The
+100B-class row is now the Q4 checkpoint (`Qwen/Qwen3.5-122B-A10B-GPTQ-Int4`,
+79 G upstream), packed with `pack_q4 --recover`; only the routed experts are
+GPTQ in that checkpoint, so the dense half is plain bf16 and the packer writes
+no `dense_payload.wvq4`. The engine sheds that half layer by layer as it loads
+(`WEAVER_SHED_ON_LOAD`), which is why the 5.3 B-parameter dense half fits on a
+15 GB box.
 
 ### The 35B source
 

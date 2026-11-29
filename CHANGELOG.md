@@ -9,6 +9,16 @@ what actually passes.
 
 ### Changed
 
+- **A 100B-class dense half is shed as it loads.** `WEAVER_SHED_ON_LOAD=1` —
+  set by `weaver chat`/`serve` for a packed GPU run whose dense half has no
+  `dense_payload.wvq4` — registers each layer's projections at 4 bits and
+  releases its host pages before the next layer loads. The 122B-A10B's 5.3 B
+  dense half is 10.6 GB at bf16 against ~11 GB available on this 15 GB box;
+  loading it whole was OOM-killed (12.0 GB peak), while the layer-wise path
+  peaks at 5.97 GB. Measured: 122.1 B parameters, 844 expert slots, **1.8
+  tok/s** over 64 tokens at ctx 2048, 8.8 s TTFT, 37 % expert hit, 88.8 GB
+  read; the answer is coherent. A model that ships a payload keeps the old
+  path, so the 30B's recovered rounding is untouched.
 - **Installed checkpoints can be named, not just pathed.** `--model`, `--dense`,
   `weaver inspect` and `weaver generate` accept a directory name or a repo id
   that is already on disk (`Qwen/Qwen2.5-0.5B`, `qwen30b`), matched against

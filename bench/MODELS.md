@@ -12,7 +12,7 @@ prompts. Every number is wall-clock for the whole generation, prefill included.
 | Qwen3.5-35B-A3B (GPTQ Int4) | 34.7 B / 3 B | 25 G packed | **21.1 tok/s** | 3.2 s | 188 tokens, 88 % hit, 12.9 GB read from the drive |
 | Ornith-1.5-35B-A3B (hybrid) | 34.7 B / 3 B | 25 G packed | **15.1 tok/s** | — | gate V3-A, 94.1 % disk-free (`GOALS.md`) |
 | Inkling-2-Mini (looped) | 26.4 B / 3.4 B | 19.5 G as released | **8.5 tok/s** | — | at 16k context, i4 KV (`GOALS.md`) |
-| Qwen3.5-122B-A10B (MoE) | 122 B / 10 B | 250 G bf16 source | *pending* | — | downloading; packs to ~79 G |
+| Qwen3.5-122B-A10B (GPTQ Int4) | 122 B / 10 B | 81 G packed | **1.8 tok/s** | 8.8 s | 64 tokens, 37 % hit, 88.8 GB read, 844 slots, ctx 2048; 5.97 GB peak RSS |
 
 ## What each row is for
 
@@ -25,10 +25,13 @@ prompts. Every number is wall-clock for the whole generation, prefill included.
 - **Inkling-2-Mini** — the hard case: a depth-mixed, looped decoder whose 48
   layer applications each need their own KV.
 - **122B** — the same machinery at four times the resident expert set. Its dense
-  half is 5.3 B parameters: 21 GB at f32 on disk, 10.7 GB as bf16 in RAM, 2.7 GB
-  as int4 on the card. That last number is why `WEAVER_DENSE_Q4=1` no longer
-  mirrors the dense half at bf16 first (`upload_to_gpu` skips the projections
-  that the 4-bit registration is about to replace).
+  half is 5.3 B parameters: 23 GB at f32 on disk, 10.6 GB as bf16 in RAM, 2.8 GB
+  as int4 on the card. 10.6 GB does not fit beside a 15 GB box's other work, so
+  `WEAVER_SHED_ON_LOAD` registers each layer at 4 bits and releases its host
+  pages before the next layer loads; the peak is 5.97 GB, and the run above is
+  the whole model, not a subset of layers. The pre-shed bf16 mirror is skipped
+  for the same reason (`upload_to_gpu` leaves the projections the 4-bit
+  registration is about to replace).
 
 ## Adding a model
 

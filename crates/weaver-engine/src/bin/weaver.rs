@@ -91,6 +91,13 @@ fn inspect(dir: &Path) -> io::Result<()> {
         std::env::set_var("WEAVER_HOST_BF16", "1");
     }
     let packed = cp.experts.is_some();
+    // A packed dense half can be larger than this box's RAM (the 122B's is
+    // 10.6 GB at bf16). Inspect prints counts, not values, so shedding each
+    // layer to the card as it loads is free here and keeps the tool usable on
+    // exactly the checkpoints whose geometry is worth looking at.
+    if packed && std::env::var_os("WEAVER_SHED_ON_LOAD").is_none() {
+        std::env::set_var("WEAVER_SHED_ON_LOAD", "1");
+    }
     let l = if packed {
         Model::load_dense(&cp.dir)?
     } else {
@@ -131,12 +138,17 @@ fn inspect(dir: &Path) -> io::Result<()> {
     println!("params       {:.2} M", params_of(&l, packed) as f64 / 1e6);
     if let Some(container) = &cp.experts {
         let moe = (0..c.n_layers).filter(|&i| c.is_moe_layer(i)).count();
+        // The container stores 4-bit blobs, not the f32 expert bytes
+        // `packed_bytes` describes: printing that number read 37.75 MB for a
+        // blob the packer wrote at 4.78 MiB.
+        let blob = weaver_pager::q4::Layout::new(c.hidden, c.moe_intermediate, 128).blob_bytes();
         println!(
-            "experts      packed container {} ({} layers x {} experts, {:.2} MB per blob)",
+            "experts      packed container {} ({} layers x {} experts, {:.2} MiB per blob, {:.1} GB total)",
             container.display(),
             moe,
             c.n_experts,
-            expert::packed_bytes(c.hidden, c.moe_intermediate) as f64 / 1e6
+            blob as f64 / (1u64 << 20) as f64,
+            (blob as u64 * moe as u64 * c.n_experts as u64) as f64 / 1e9
         );
     } else if let Some(e) = &l.experts {
         let bytes = e.n_layers() as f64 * e.n_experts() as f64 * expert::packed_bytes(c.hidden, c.moe_intermediate) as f64;

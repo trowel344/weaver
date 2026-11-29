@@ -102,6 +102,79 @@ pub struct Model {
     /// The last [`Model::verify_rows`] ran on the device, so its rollback is
     /// the device's (no recurrent state crosses the bus).
     vdev: bool,
+    /// The layer projections were registered on the card as they loaded and
+    /// their host pages released (`WEAVER_SHED_ON_LOAD`), so the whole-model
+    /// shed must not read them again.
+    shed_on_load: bool,
+    /// How many layer projections that pass already registered.
+    shed_layers: usize,
+}
+
+/// Move one layer's dense projections to 4 bits on the card and drop their host
+/// pages, so a dense half larger than available RAM never exists in full.
+///
+/// `WEAVER_SHED_ON_LOAD=1` calls this from the loader. The 122B's dense half is
+/// 10.6 GB at bf16 and this box has 15 GB, so materializing all 48 layers and
+/// then shedding them was OOM-killed. Registration is the same
+/// `q4_register[_bf16]` the whole-model shed uses, so the device layout and the
+/// arithmetic are identical; only the timing changes.
+fn shed_layer_to_q4(layer: &Layer, cfg: &ArchConfig) -> usize {
+    let hidden = cfg.hidden;
+    let n = std::cell::Cell::new(0usize);
+    let mut put = |w: &W, rows: usize, cols: usize| {
+        if rows == 0 || cols == 0 || w.len() != rows * cols {
+            return;
+        }
+        let ok = match w {
+            W::F32(v) => crate::gpu::q4_register(v, rows, cols),
+            W::Bf16(v) => crate::gpu::q4_register_bf16(v, rows, cols),
+            W::Q4(q) => q.device().is_some(),
+        };
+        if ok {
+            // The GPU resolves this projection from the q4 map by address, so
+            // the virtual range must stay; only the pages go.
+            w.release_host_pages();
+            n.set(n.get() + 1);
+        }
+    };
+    match &layer.attn {
+        Attn::Gqa(g) => {
+            let (qd, kd) = (g.q.len() / hidden, g.k.len() / hidden);
+            put(&g.q, qd, hidden);
+            put(&g.k, kd, hidden);
+            put(&g.v, kd, hidden);
+            put(&g.o, hidden, g.o.len() / hidden);
+        }
+        Attn::Gdn(d) => {
+            let vd = d.out_proj.len() / hidden;
+            put(&d.in_qkv, d.in_qkv.len() / hidden, hidden);
+            put(&d.in_z, vd, hidden);
+            put(&d.out_proj, hidden, vd);
+        }
+        Attn::Mla(_) => {}
+    }
+    match &layer.mlp {
+        Mlp::Dense(d) => {
+            let inter = d.gate.len() / hidden;
+            put(&d.gate, inter, hidden);
+            put(&d.up, inter, hidden);
+            put(&d.down, hidden, inter);
+        }
+        Mlp::Moe(p) => {
+            if crate::gpu::q4_register(&p.gate, cfg.n_experts, hidden) {
+                // The router is a few MB; leaving its host copy is cheaper than
+                // giving every layer a second release path.
+                n.set(n.get() + 1);
+            }
+            if let Some(s) = &p.shared {
+                let inter = s.gate.len() / hidden;
+                put(&s.gate, inter, hidden);
+                put(&s.up, inter, hidden);
+                put(&s.down, hidden, inter);
+            }
+        }
+    }
+    n.get()
 }
 
 pub struct Loaded {
@@ -338,6 +411,17 @@ impl Model {
         }
 
         let any_moe = load_experts && (0..cfg.n_layers).any(|i| cfg.is_moe_layer(i));
+        // A dense half too big to materialize (the 122B's is 10.6 GB at bf16 on
+        // a 15 GB box) is registered on the card and released as each layer
+        // loads. The later whole-model shed skips what this already did.
+        // Only with a live card: without one no projection is registered, and
+        // claiming the layers were shed would make the later whole-model shed
+        // skip weights that never left bf16.
+        let shed_on_load = std::env::var("WEAVER_SHED_ON_LOAD")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+            && crate::gpu::init();
+        let mut shed_layers = 0;
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut expert_layers: Vec<Vec<f32>> = Vec::new();
         for i in 0..cfg.n_layers {
@@ -345,6 +429,9 @@ impl Model {
             // A checkpoint that ships the dense half at 4 bits keeps its own
             // rounding; use it rather than quantizing again.
             apply_payloads(&sh, &cfg, i, &mut layer);
+            if shed_on_load {
+                shed_layers += shed_layer_to_q4(&layer, &cfg);
+            }
             layers.push(layer);
             if any_moe {
                 if cfg.is_moe_layer(i) {
@@ -475,6 +562,8 @@ impl Model {
                 cache: KvCache::new_with_width(cfg.n_layers, 0, width),
                 dev: Default::default(),
                 vdev: false,
+                shed_on_load,
+                shed_layers,
                 cfg,
                 prefix: prefix.clone(),
                 embed,
@@ -666,7 +755,9 @@ impl Model {
     pub fn shed_dense_to_q4(&mut self) -> (usize, usize) {
         let before = crate::gpu::resident_bytes();
         let hidden = self.cfg.hidden;
-        let n = std::cell::Cell::new(0usize);
+        // Layers registered while loading are already done; count them so the
+        // caller's report is the whole dense half, not just the head.
+        let n = std::cell::Cell::new(self.shed_layers);
         // The tied token table is the logits head *and* the embedding, and it is
         // the largest tensor in a small model by a wide margin (136 M of 494 M
         // parameters here). Quantizing it is what makes the dense half cheap,
@@ -725,6 +816,7 @@ impl Model {
                 put(&self.embed, self.cfg.vocab, hidden);
             }
         }
+        if !self.shed_on_load {
         for l in &self.layers {
             match &l.attn {
                 Attn::Gdn(d) => {
@@ -767,6 +859,7 @@ impl Model {
                     }
                 }
             }
+        }
         }
         (n.get(), before)
     }
@@ -1705,6 +1798,8 @@ impl Model {
             lm_head: W::F32(Vec::new()),
             tied: false,
             cfg,
+            shed_on_load: false,
+            shed_layers: 0,
         }
     }
 

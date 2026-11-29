@@ -281,6 +281,7 @@ Most of these exist because a measurement forced one.
 | `WEAVER_MODEL=<dir>` | A checkpoint to list and use when no `--model` is given. |
 | `WEAVER_PROF=1` | Print the per-stage split of a token (where the milliseconds actually go). |
 | `WEAVER_DENSE_Q4=1` | Store the dense half at 4 bits instead of bf16. Frees ~2 GiB of VRAM, which buys ~900 expert slots: hit rate 81% -> 90%, decode 6.4 -> 10.0 tok/s. Opt-in because it reshuffles a quarter of the top-100 logits. |
+| `WEAVER_SHED_ON_LOAD=1` | Register a packed model's dense projections at 4 bits layer by layer while loading, and release their host pages. Default for a packed GPU run with no dense payload; this is what lets the 122B's 5.3 B-parameter dense half fit in 15 GB. |
 | `WEAVER_HOST_BF16=1` | Narrow host weights to bf16 (lossless for a bf16 checkpoint). |
 | `WEAVER_ATTN_GPU=0` | Force the host attention scan, so the two paths stay comparable inside one binary. |
 | `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |

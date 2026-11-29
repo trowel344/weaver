@@ -617,6 +617,13 @@ impl Session {
                 default_on("WEAVER_HOST_BF16");
                 if use_gpu {
                     default_on("WEAVER_DENSE_Q4");
+                    // A dense half with no solved payload cannot be 4-bit until
+                    // it is registered, and the 100B-class row's 5.3 B params
+                    // do not fit in this box's RAM at bf16 (10.6 GB). Register
+                    // and release each layer as it loads instead.
+                    if !dense.join("dense_payload.wvq4").exists() {
+                        default_on("WEAVER_SHED_ON_LOAD");
+                    }
                     // 8-bit KV (rotated keys; +0.013% PPL, GOALS V2-6) keeps a
                     // long context's VRAM mirror from eating the expert cache:
                     // the 30B's 48 attention layers need 3 GiB at f32 for 16k.
@@ -662,8 +669,15 @@ impl Session {
                     // The device decode's buffers, then the planned context's KV
                     // mirror, both before the expert cache is sized: neither may
                     // be the allocation that finds the card full.
-                    if model.prepare_device_decode() {
+                    let ready = model.prepare_device_decode();
+                    if ready {
                         note!("  device decode: engine ready");
+                    } else if env_flag("WEAVER_SHED_ON_LOAD") {
+                        return Err(
+                            "the dense half was shed while loading, but the device decoder did not \
+                             start; its host copy has been released, so the CPU path cannot run"
+                                .into(),
+                        );
                     }
                     let r = model.reserve_kv_mirrors();
                     if r > 0 {
