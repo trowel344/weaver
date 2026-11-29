@@ -22,7 +22,9 @@ what actually passes.
   quantizing the dense half at runtime with round-to-nearest. `weaver generate`
   takes the same switches (`WEAVER_GPU=1 WEAVER_DENSE_Q4=1`, or
   `--dense-payload FILE`); its decode on the 0.5B fixture went from 74.25 to
-  4.97 ms/token. The payload's lazily-uploaded device bytes are now reported too.
+  4.97 ms/token. A tied checkpoint's separate head payload is uploaded with the
+  rest, so its logits run on the card, and the payload's device bytes are now
+  reported (294 MiB of the 295 MiB file's 169 projections on the 0.5B fixture).
 
 ### Fixed
 

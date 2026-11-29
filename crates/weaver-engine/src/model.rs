@@ -712,14 +712,17 @@ impl Model {
         //
         // When the head has been quantized separately (`lm_head` holds a
         // payload), the table is *only* the lookup: it stays at full width, and
-        // the payload is what the logits projection uses.
+        // the payload is what the logits projection uses — and it goes to the
+        // card below, so tied checkpoints do not run their logits on the host.
         let head_separate = !self.lm_head.is_empty();
         if head_bits == 4 {
-            if self.tied && !head_separate {
-                put(&self.embed, self.cfg.vocab, hidden);
-            }
-            if !self.tied {
+            if head_separate || !self.tied {
+                // A payload head goes to the card like any other projection, so
+                // tied checkpoints run their logits there too. The embedding
+                // table stays at full width either way: it is only the lookup.
                 put(&self.lm_head, self.cfg.vocab, hidden);
+            } else {
+                put(&self.embed, self.cfg.vocab, hidden);
             }
         }
         for l in &self.layers {
@@ -972,13 +975,12 @@ impl Model {
     /// reporting VRAM adds this to that number.
     pub fn dense_payload_device_bytes(&self) -> usize {
         let mut n = 0;
+        // `dense_projections` includes the logits projection, so this counts
+        // every payload once.
         for (_, w, _, _) in self.dense_projections() {
             if let W::Q4(q) = w {
                 n += q.device_bytes();
             }
-        }
-        if let W::Q4(q) = self.head() {
-            n += q.device_bytes();
         }
         n
     }
