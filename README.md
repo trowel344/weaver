@@ -196,7 +196,7 @@ UI. The setup screen has three tabs:
 
 | tab | what it does |
 |---|---|
-| **Models** | local checkpoints found in `target/hf`, `models`, `target/*/dense`, `$WEAVER_MODEL`, `$WEAVER_MODELS`, `~/models`, the HuggingFace cache (`$HF_HOME`/`~/.cache/huggingface/hub`, current revision of each repo), LM Studio/Ollama model dirs, or passed with `--model`/`--dense`; shows architecture, context, size, and whether it is a base or instruct checkpoint |
+| **Models** | local checkpoints found in `target/hf`, `models`, `target/*/dense`, `$WEAVER_MODEL`, `$WEAVER_MODELS`, `~/models`, the HuggingFace cache (`$HF_HUB_CACHE`/`$HF_HOME`/`~/.cache/huggingface/hub`, current revision of each repo), LM Studio/Ollama model dirs, or passed with `--model`/`--dense`; `--model` also takes a directory name or repo id that is already installed (`Qwen/Qwen2.5-0.5B`), and nothing is ever downloaded; shows architecture, context, size, and whether it is a base or instruct checkpoint |
 | **Settings** | temperature, top-p, max new tokens, context, and the system prompt |
 | **Advanced** | GPU auto/GPU/CPU, sampling seed, expert cache size, and thinking |
 
@@ -247,7 +247,9 @@ weaver
 
 # Or point it at a checkpoint, or use a packed 30B-class one streamed from disk
 weaver --model target/hf/Qwen2.5-0.5B-Instruct
+weaver --model Qwen/Qwen2.5-0.5B      # the same, named as the hub knows it
 weaver --dense target/qwen30b/dense --experts target/qwen30b/experts.q4
+weaver --model target/qwen30b         # packed; experts.q4 comes with it
 
 # One answer, no REPL (the answer is stdout; banner and stats are stderr)
 weaver --prompt "Why is the sky blue?" --max 128

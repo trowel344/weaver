@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::cfg::{ArchConfig, AttnKind};
 use crate::gpu;
+use crate::locate::{hf_snapshot_is_current, roots as discovery_roots};
 use weaver_model::json::Json;
 
 use super::{detect_model, Opts, Session, StreamKind};
@@ -2994,71 +2995,6 @@ fn is_test_fixture(path: &Path) -> bool {
         })
 }
 
-/// Roots searched for checkpoints, with how many directory levels below each
-/// root to search. Depth 0 checks only the root; depth 1 adds its children.
-///
-/// The HuggingFace cache needs four levels: `models--org--name/snapshots/<rev>`
-/// is where `config.json` actually lives in a downloaded repository.
-fn discovery_roots() -> Vec<(PathBuf, usize)> {
-    let mut roots: Vec<(PathBuf, usize)> = vec![
-        (PathBuf::from("models"), 3),
-        (PathBuf::from("target/hf"), 2),
-    ];
-
-    // A colon-separated list of extra roots, for a library on another disk.
-    if let Some(paths) = std::env::var_os("WEAVER_MODELS") {
-        for path in std::env::split_paths(&paths) {
-            if !path.as_os_str().is_empty() {
-                roots.push((path, 4));
-            }
-        }
-    }
-
-    if let Some(home) = home_dir() {
-        for path in [
-            home.join("models"),
-            home.join(".local/share/weaver/models"),
-            home.join(".cache/lm-studio/models"),
-            home.join(".lmstudio/models"),
-        ] {
-            roots.push((path, 4));
-        }
-    }
-    if let Some(ollama) = std::env::var_os("OLLAMA_MODELS") {
-        roots.push((PathBuf::from(ollama), 4));
-    } else if let Some(home) = home_dir() {
-        roots.push((home.join(".ollama/models"), 4));
-    }
-
-    let hub = std::env::var_os("HUGGINGFACE_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("TRANSFORMERS_CACHE").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HF_HOME").map(|p| PathBuf::from(p).join("hub")))
-        .or_else(|| {
-            std::env::var_os("XDG_CACHE_HOME")
-                .map(|p| PathBuf::from(p).join("huggingface/hub"))
-        })
-        .or_else(|| home_dir().map(|p| p.join(".cache/huggingface/hub")));
-    if let Some(hub) = hub {
-        roots.push((hub, 4));
-    }
-
-    // Keep the first occurrence of a root that several variables point at, and
-    // drop roots that do not exist so a scan never pays for a failed stat.
-    let mut unique = HashSet::new();
-    roots.retain(|(path, _)| {
-        path.is_dir()
-            && unique.insert(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
-    });
-    roots
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-}
-
 /// Search `root` for directories holding a `config.json`. A directory that
 /// looks like a checkpoint is consumed whole: its subdirectories are not
 /// searched again, so a snapshot is never listed once per nested folder.
@@ -3121,26 +3057,6 @@ fn push_checkpoint(
         None => push_dense(out, seen, dir.to_path_buf()),
     }
     true
-}
-
-/// A HuggingFace hub checkout keeps every revision under
-/// `models--org--name/snapshots/<rev>`. Only the revision named by `refs/main`
-/// is the current one; listing every revision would show stale duplicates.
-fn hf_snapshot_is_current(dir: &Path) -> bool {
-    let Some(snapshots) = dir.parent() else {
-        return true;
-    };
-    if snapshots.file_name().and_then(|s| s.to_str()) != Some("snapshots") {
-        return true;
-    }
-    let Some(repo) = snapshots.parent() else {
-        return true;
-    };
-    let Ok(main) = fs::read_to_string(repo.join("refs/main")) else {
-        return true;
-    };
-    let rev = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-    main.trim() == rev
 }
 
 fn push_dense(out: &mut Vec<ModelEntry>, seen: &mut HashSet<PathBuf>, path: PathBuf) {

@@ -9,6 +9,19 @@ what actually passes.
 
 ### Changed
 
+- **Installed checkpoints can be named, not just pathed.** `--model`, `--dense`,
+  `weaver inspect` and `weaver generate` accept a directory name or a repo id
+  that is already on disk (`Qwen/Qwen2.5-0.5B`, `qwen30b`), matched against
+  `target/hf`, `models`, the working tree, `$WEAVER_MODELS`, `~/models`, LM
+  Studio's library and the HuggingFace cache (`$HF_HUB_CACHE` is read as well as
+  the older spellings). A packed checkpoint found that way brings its
+  `experts.q4` with it, so `weaver --model target/qwen30b` and
+  `weaver --dense target/qwen30b/dense` start without the second flag. Nothing
+  is downloaded; a miss names every place that was searched.
+- **`weaver inspect` handles the big checkpoints.** It reads the weights at
+  bf16 unless told otherwise (the 4B was OOM-killed loading them as f32 on a
+  15 GB box) and accepts a packed checkpoint, reporting the expert geometry
+  from the container when only the dense half is loaded.
 - **Gate C passes.** The dense half's GPTQ solve now runs at group 32 from 64
   calibration windows: **10.0323** PPL against 9.4014 f32 (**+6.7%**, bar +8%),
   with the token table quantized too. The 0.2.0 recipe scored 10.6406 (+13.18%).

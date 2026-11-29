@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use weaver_engine::cfg::AttnKind;
 use weaver_engine::expert::{self, ExpertSource, NoExperts, PagedExperts, write_container};
 use weaver_engine::gen::{generate, GenConfig};
+use weaver_engine::locate;
 use weaver_engine::model::{Loaded, Model};
 use weaver_engine::moe::Mlp;
 
@@ -59,8 +60,8 @@ fn print_usage() {
          weaver [chat] [OPTIONS]             setup screens, then interactive chat\n  \
          weaver --prompt TEXT [OPTIONS]      one answer, then exit\n  \
          weaver serve [OPTIONS]              OpenAI-compatible HTTP endpoint\n  \
-         weaver inspect <dir>\n  \
-         weaver generate <dir> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n                    [--dense-payload FILE]   (WEAVER_GPU=1 WEAVER_DENSE_Q4=1 for 4-bit dense)\n\n\
+         weaver inspect <dir|name>\n  \
+         weaver generate <dir|name> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n                    [--dense-payload FILE]   (WEAVER_GPU=1 WEAVER_DENSE_Q4=1 for 4-bit dense)\n\n\
          chat options: weaver chat --help\n  \
          serve options: --host ADDR --port N"
     );
@@ -81,9 +82,22 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn inspect(dir: &Path) -> io::Result<()> {
-    let l = Model::load(dir)?;
+    let cp = locate::resolve(&dir.to_string_lossy())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // Inspect reads the weights only to count and name them, so it does not
+    // need f32. The 4B checkpoint was OOM-killed at that width on a 15 GB box;
+    // bf16 is lossless for a bf16 checkpoint, and no tensor value is printed.
+    if std::env::var_os("WEAVER_HOST_BF16").is_none() {
+        std::env::set_var("WEAVER_HOST_BF16", "1");
+    }
+    let packed = cp.experts.is_some();
+    let l = if packed {
+        Model::load_dense(&cp.dir)?
+    } else {
+        Model::load(&cp.dir)?
+    };
     let c = &l.model.cfg;
-    println!("checkpoint   {}", dir.display());
+    println!("checkpoint   {}", cp.dir.display());
     println!("attention    {:?}", c.kind);
     println!("layers       {}  (hidden {}, heads {}, kv heads {}, head_dim {})", c.n_layers, c.hidden, c.n_heads, c.n_kv_heads, c.head_dim);
     if c.kind == AttnKind::Mla {
@@ -114,8 +128,17 @@ fn inspect(dir: &Path) -> io::Result<()> {
             }
         }
     }
-    println!("params       {:.2} M", l.params as f64 / 1e6);
-    if let Some(e) = &l.experts {
+    println!("params       {:.2} M", params_of(&l, packed) as f64 / 1e6);
+    if let Some(container) = &cp.experts {
+        let moe = (0..c.n_layers).filter(|&i| c.is_moe_layer(i)).count();
+        println!(
+            "experts      packed container {} ({} layers x {} experts, {:.2} MB per blob)",
+            container.display(),
+            moe,
+            c.n_experts,
+            expert::packed_bytes(c.hidden, c.moe_intermediate) as f64 / 1e6
+        );
+    } else if let Some(e) = &l.experts {
         let bytes = e.n_layers() as f64 * e.n_experts() as f64 * expert::packed_bytes(c.hidden, c.moe_intermediate) as f64;
         println!(
             "experts      {} layers x {} experts, {:.2} MB packed ({:.2} MB per blob)",
@@ -136,7 +159,32 @@ fn inspect(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The parameter count to report. A packed checkpoint's routed experts are in
+/// the container, not in the loaded dense half, so count them from the geometry.
+fn params_of(l: &Loaded, packed: bool) -> u64 {
+    let c = &l.model.cfg;
+    if !packed {
+        return l.params;
+    }
+    let moe = (0..c.n_layers).filter(|&i| c.is_moe_layer(i)).count() as u64;
+    l.params + moe * c.n_experts as u64 * 3 * c.hidden as u64 * c.moe_intermediate as u64
+}
+
 fn generate_cmd(dir: &Path, args: &[String]) -> io::Result<()> {
+    let cp = locate::resolve(&dir.to_string_lossy())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if let Some(container) = &cp.experts {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a packed checkpoint; run it with `weaver --dense {} --experts {}`",
+                dir.display(),
+                cp.dir.display(),
+                container.display()
+            ),
+        ));
+    }
+    let dir = &cp.dir;
     // The same 4-bit dense path `chat` and `serve` take. It is opt-in here
     // because `generate` is a debug view: `WEAVER_GPU=1` puts the weights on the
     // card, `WEAVER_DENSE_Q4=1` sheds the dense half, and `--dense-payload

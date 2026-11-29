@@ -95,8 +95,10 @@ SERVE
   --port N           port (default 8080)
 
 MODEL
-  --model DIR        dense HuggingFace checkpoint
-  --dense DIR        dense half of a packed checkpoint
+  --model DIR|NAME   dense HuggingFace checkpoint; NAME is a directory name or
+                     a repo id already installed (Qwen/Qwen2.5-0.5B)
+  --dense DIR|NAME   dense half of a packed checkpoint (its experts.q4 is
+                     picked up beside it when --experts is omitted)
   --experts FILE     expert container written by pack_q4
   --dense-payload FILE  solved 4-bit dense payload for --model (default: the
                      cached recipe next to the checkpoint)
@@ -305,14 +307,47 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         o.model = Some(PathBuf::from(p));
     }
     match (&o.dense, &o.experts) {
-        (Some(_), None) => return Err("--dense needs --experts".into()),
         (None, Some(_)) => return Err("--experts needs --dense".into()),
-        (Some(_), Some(_)) if o.model.is_some() => {
+        // `--dense` without `--experts` is allowed: the container may sit beside
+        // it. It is still a checkpoint choice, so it cannot accompany `--model`.
+        (Some(_), _) if o.model.is_some() => {
             return Err("choose either --model or --dense/--experts".into());
         }
         _ => {}
     }
+    resolve_checkpoints(&mut o)?;
     Ok(o)
+}
+
+/// Turn a checkpoint spec into what the loader wants.
+///
+/// A `--model` may name a directory, a repo id or a directory name that is
+/// already installed; so may `--dense`. A packed checkpoint found either way
+/// carries its `experts.q4` with it, so `--model target/qwen30b` and
+/// `--dense target/qwen30b/dense` both work alone. Nothing is fetched: the
+/// error from `locate::resolve` names the places that were searched.
+fn resolve_checkpoints(o: &mut Opts) -> Result<(), String> {
+    if let Some(spec) = o.model.take() {
+        let cp = crate::locate::resolve(&spec.to_string_lossy())?;
+        match cp.experts {
+            Some(experts) => {
+                o.dense = Some(cp.dir);
+                o.experts = Some(experts);
+            }
+            None => o.model = Some(cp.dir),
+        }
+    }
+    if let Some(spec) = o.dense.take() {
+        let cp = crate::locate::resolve(&spec.to_string_lossy())?;
+        o.dense = Some(cp.dir);
+        if o.experts.is_none() {
+            o.experts = cp.experts;
+        }
+    }
+    if o.dense.is_some() && o.experts.is_none() {
+        return Err("--dense needs --experts (no experts.q4 beside that dense directory)".into());
+    }
+    Ok(())
 }
 
 fn value(args: &[String], i: usize, flag: &str) -> Result<String, String> {
@@ -1403,6 +1438,18 @@ fn human_params(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_flag_cannot_be_paired_with_a_packed_flag() {
+        let args = ["--model", "some-model", "--dense", "some-dense"]
+            .map(String::from)
+            .to_vec();
+        let e = match parse(&args) {
+            Ok(_) => panic!("a model flag plus a dense flag must be rejected"),
+            Err(e) => e,
+        };
+        assert!(e.contains("choose either"), "{e}");
+    }
 
     fn collect(splitter: &mut ThinkSplitter, chunks: &[&str]) -> (String, String) {
         let mut thinking = String::new();

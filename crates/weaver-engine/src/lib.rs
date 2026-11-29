@@ -42,6 +42,7 @@ pub mod devdec;
 pub mod lookahead;
 // Compiles to a no-op unless build.rs found nvcc (`cfg(cuda)`).
 pub mod gpu;
+pub mod locate;
 pub mod math;
 pub mod model;
 pub mod moe;
