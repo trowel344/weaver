@@ -17,8 +17,12 @@ what actually passes.
   loading it whole was OOM-killed (12.0 GB peak), while the layer-wise path
   peaks at 5.97 GB. Measured: 122.1 B parameters, 844 expert slots, **1.8
   tok/s** over 64 tokens at ctx 2048, 8.8 s TTFT, 37 % expert hit, 88.8 GB
-  read; the answer is coherent. A model that ships a payload keeps the old
-  path, so the 30B's recovered rounding is untouched.
+  read; the answer is coherent. The cache is the lever, not context: at the
+  default 844 slots it hits 37 %, while `--slots 1000` with `WEAVER_RAM_GIB=6`
+  (2,284 slots) reaches 46 % over 64 tokens and 47 % over 128 at 2.0 tok/s;
+  8 GiB of RAM slots OOM-kills this box, and 2K vs 8K context made no
+  difference. A model that ships a payload keeps the old path, so the 30B's
+  recovered rounding is untouched.
 - **Installed checkpoints can be named, not just pathed.** `--model`, `--dense`,
   `weaver inspect` and `weaver generate` accept a directory name or a repo id
   that is already on disk (`Qwen/Qwen2.5-0.5B`, `qwen30b`), matched against

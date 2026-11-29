@@ -287,7 +287,7 @@ Most of these exist because a measurement forced one.
 | `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |
 | `WEAVER_CTX=<n>` | The context length the KV cache is sized for. The width is chosen from it and the memory available. |
 | `WEAVER_KV_WIDTH=f32\|f16\|bf16` | Override the KV cache's width. The automatic choice is right on this box; this is for one that is not. |
-| `WEAVER_RAM_GIB=auto\|N` | Host-RAM tier for experts. Off by default; at this size it measured a net loss. |
+| `WEAVER_RAM_GIB=auto\|N` | Host-RAM tier for experts. Off by default; on the 35B it measured a net loss. On the 122B, 6 GiB raised the expert hit rate 37% -> 46% and decode 1.8 -> 2.0 tok/s; 8 GiB OOM-kills this 15 GB box. |
 | `WEAVER_PREFETCH=m` | Speculative expert prefetch. Off by default — it measured *slower* (see `GOALS.md` V2-B). |
 | `WEAVER_ODIRECT=0` | Bypass `O_DIRECT`. Measured slower; the page cache is a tax here. |
 | `WEAVER_THREADS=N` | Host threads for the attention scan and matvecs. |
