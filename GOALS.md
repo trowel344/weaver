@@ -1286,3 +1286,25 @@ Open: prefill is ~200 tok/s at 125k (10 min) — the 4B's note applies, it is GP
 GEMM throughput; and steady anonymous RSS is ~4.2 GB (2 GB bf16 embedding + the
 host KV planned for 131k), with the long prefill's transient pushing MemAvailable to
 1.57 GB. Both are the next work on this model.
+
+### 2026-11-30: the 35B in a real agent loop at ~95k does not warm up
+
+The open question above was whether a served agent session settles above the
+cold-pool bound. Replayed through `weaver serve` (WEAVER_SERVE_STATS=1): a
+94,470-token context of this repo's Rust source, then 7 agent steps, each sending
+back the model's real reply plus ~1,200 characters of new source and asking for
+~100 words; quiet card, 3,239 slots, 8-bit KV.
+
+| step | new tokens read | decode | decode hit rate | MiB/token |
+|---|---|---|---|---|
+| 0 | 94,470 (113 s) | 11.1 tok/s | 80.6% | 99 |
+| 1-7 | 388-614 (7.6-9.0 s) | **8.5-11.3 tok/s** | **70.8-80.3%** | 100-149 |
+
+There is no warm regime in agent mode: the decode hit rate never climbs, and the
+step right after the 94k read is no colder than the later ones, so the short
+prefills between steps are not what evicts the hot set — the decode working set
+itself is larger than the cache. That matches the Belady bound (89.8% < 91.6%
+needed). The 20 tok/s observed earlier was a repeat over an *identical* context,
+not an agent loop. **20 tok/s on the 35B in agent mode needs the expert set in RAM
+or VRAM (32 GB RAM or 24 GB VRAM), not code.** On this box the agent model that
+clears 20 at 100k+ is Ornith-1.5-9B (32-35 tok/s, above).
