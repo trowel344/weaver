@@ -333,6 +333,11 @@ struct Server {
     resident: Option<usize>,
     /// Slots whose requests were redirected to the loaded model (logged once).
     redirect_noted: Vec<usize>,
+    /// Whether the resident model was loaded for a request. The start-up
+    /// warm-up only guesses (`pick(None)`, the 0.5B with no `--model`), so the
+    /// first request may still replace it; stickiness starts after that. Pinned
+    /// to the guess, a 9B request was answered by the 0.5B.
+    chosen: bool,
 }
 
 impl Server {
@@ -421,6 +426,7 @@ impl Server {
             slots,
             resident: None,
             redirect_noted: Vec::new(),
+            chosen: false,
         })
     }
 
@@ -487,7 +493,7 @@ impl Server {
         let idx = self.pick(want);
         let switch = std::env::var("WEAVER_SERVE_SWITCH").map(|v| v == "1").unwrap_or(false);
         match self.resident {
-            Some(r) if r != idx && !switch => {
+            Some(r) if r != idx && !switch && self.chosen => {
                 if !self.redirect_noted.contains(&idx) {
                     eprintln!(
                         "  requests for {:?} are served by the loaded {:?} (set WEAVER_SERVE_SWITCH=1 to swap models per request)",
@@ -504,6 +510,7 @@ impl Server {
     fn session(&mut self, want: Option<&str>) -> Result<&mut Session, String> {
         let idx = self.effective(want);
         self.load(idx)?;
+        self.chosen = true;
         Ok(self.slots[idx].session.as_mut().unwrap())
     }
 }
