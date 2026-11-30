@@ -605,7 +605,7 @@ impl Session {
             }
         }
 
-        let (model, experts, name, slots) =
+        let (model, experts, name, slots, model_dir) =
             if let (Some(dense), Some(container)) = (&opts.dense, &opts.experts) {
                 // A packed checkpoint exists because the model does not fit, and
                 // its dense half alone is 9.3 GB at f32 on the 35B: loaded that
@@ -773,6 +773,7 @@ impl Session {
                     Box::new(paged) as Box<dyn ExpertSource>,
                     name,
                     slots,
+                    Some(dense.clone()),
                 )
             } else {
                 let dir = opts
@@ -789,8 +790,21 @@ impl Session {
                 // OOM kill; this way the 9B peaks at ~6 GB of VRAM and decodes
                 // at 35 tok/s with 92k tokens of real context. Explicit settings
                 // win, and a checkpoint that fits keeps the old path.
+                if crate::model::is_quantized_source(&dir) {
+                    return Err(format!(
+                        "{} is a raw GPTQ checkpoint; its expert tensors are not readable until `pack_q4` repacks them (see bench/CHECKPOINTS.md)",
+                        dir.display()
+                    ));
+                }
                 let (shed, weights, avail) = sheds_on_load(&dir);
                 if use_gpu && shed {
+                    if std::env::var("WEAVER_DENSE_Q4").map(|v| v == "0").unwrap_or(false) {
+                        return Err(
+                            "WEAVER_DENSE_Q4=0 cannot be combined with a checkpoint too large \
+                             for RAM: its layers are shed at 4 bits while loading"
+                                .into(),
+                        );
+                    }
                     default_on("WEAVER_SHED_ON_LOAD");
                     default_on("WEAVER_HOST_BF16");
                     default_on("WEAVER_DENSE_Q4");
@@ -802,6 +816,11 @@ impl Session {
                         weights as f64 / 1e9,
                         avail as f64 / 1e9
                     );
+                } else if use_gpu && std::env::var_os("WEAVER_SHED_ON_LOAD").is_some() {
+                    // Exported by hand but this checkpoint fits whole. Shedding
+                    // would release its pages and then require the device
+                    // decoder; loading it normally is faster and exact.
+                    std::env::remove_var("WEAVER_SHED_ON_LOAD");
                 }
                 note!("loading {}…", dir.display());
                 let loaded =
@@ -866,18 +885,16 @@ impl Session {
                 // A HuggingFace cache snapshot's own folder is a commit hash;
                 // the picker's name is the repo (`ornith-ai/Ornith-1.5-9B`).
                 let name = tui::model_name(&dir);
-                (model, experts, name, 0)
+                (model, experts, name, 0, Some(dir))
             };
 
         let c = model.cfg.clone();
-        let tokenizer_dir = opts.tokenizer.as_deref().or_else(|| {
-            if let Some(d) = &opts.dense {
-                Some(d.as_path())
-            } else {
-                opts.model.as_deref()
-            }
-        });
-        let tk = Tokenizer::open(tokenizer_dir.unwrap_or(Path::new(".")))
+        // The checkpoint the loader actually opened, not the flag that named it:
+        // plain `weaver` resolves the 0.5B through `detect_model`, and looking
+        // for the tokenizer under `.` failed after the weights were already in
+        // RAM. Same for a packed model paired by discovery without `--dense`.
+        let tokenizer_dir = opts.tokenizer.clone().or(model_dir);
+        let tk = Tokenizer::open(tokenizer_dir.as_deref().unwrap_or(Path::new(".")))
             .map_err(|e| format!("tokenizer: {e}"))?;
 
         // Thinking is a property of the tokenizer/template, not the attention
@@ -1452,20 +1469,14 @@ fn detect_model() -> Option<PathBuf> {
         .find(|p| p.join("config.json").exists())
 }
 
-/// Whether a plain checkpoint is too big to hold at bf16 here, so it has to be
-/// loaded at 4 bits layer by layer: its safetensors are more than 60% of the RAM
-/// available now. Returns the verdict, the weight bytes and the available bytes.
+/// Whether a plain checkpoint has to be loaded at 4 bits layer by layer. Its
+/// bf16 weights double when materialized as f32, and that copy must not fit
+/// with room to spare; a checkpoint that does fit is loaded whole. Returns the
+/// verdict, the weight bytes and the available bytes.
 pub(crate) fn sheds_on_load(dir: &std::path::Path) -> (bool, u64, u64) {
-    let weights: u64 = std::fs::read_dir(dir)
-        .map(|it| {
-            it.flatten()
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors"))
-                .filter_map(|e| std::fs::metadata(e.path()).ok().map(|m| m.len()))
-                .sum()
-        })
-        .unwrap_or(0);
-    let avail = crate::budget::mem_available_bytes().unwrap_or(u64::MAX);
-    (weights > avail / 10 * 6, weights, avail)
+    let weights = crate::model::checkpoint_weight_bytes(dir);
+    let avail = crate::budget::mem_available_bytes().unwrap_or(0);
+    (crate::model::needs_layer_shed(weights, avail), weights, avail)
 }
 
 /// Turn an opt-in switch on unless the user set it either way. Called while the

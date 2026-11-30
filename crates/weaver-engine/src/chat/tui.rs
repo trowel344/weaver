@@ -3116,6 +3116,12 @@ fn push_packed(
 /// download has a config beside weights this engine does not read, and a
 /// packed model needs its tokenizer next to `dense/`.
 fn runnable(dir: &Path, packed: bool) -> Result<(), String> {
+    if !packed && crate::model::is_quantized_source(dir) {
+        return Err(format!(
+            "raw GPTQ checkpoint: run pack_q4 first ({})",
+            dir.display()
+        ));
+    }
     let files: Vec<String> = fs::read_dir(dir)
         .map(|it| it.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
         .unwrap_or_default();

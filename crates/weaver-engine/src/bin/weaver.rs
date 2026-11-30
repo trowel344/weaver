@@ -91,6 +91,15 @@ fn inspect(dir: &Path) -> io::Result<()> {
         std::env::set_var("WEAVER_HOST_BF16", "1");
     }
     let packed = cp.experts.is_some();
+    if !packed && weaver_engine::model::is_quantized_source(&cp.dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a raw GPTQ checkpoint; its experts must be packed first with pack_q4",
+                cp.dir.display()
+            ),
+        ));
+    }
     // A packed dense half can be larger than this box's RAM (the 122B's is
     // 10.6 GB at bf16). Inspect prints counts, not values, so shedding each
     // layer to the card as it loads is free here and keeps the tool usable on

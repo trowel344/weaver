@@ -55,6 +55,23 @@ what actually passes.
 
 ### Fixed
 
+- **A checkpoint that fits is no longer shed.** With `WEAVER_SHED_ON_LOAD=1`
+  exported, the 0.5B registered its layers at 4 bits, released their host pages,
+  then failed to start the device decoder — so it could not load at all. Shedding
+  now needs the f32 copy not to fit (bf16 bytes x2 against `MemAvailable` minus
+  1 GiB), and `chat` clears the switch for a checkpoint that fits. The 0.5B loads
+  in 1.4 s at 94 tok/s with the switch set; the 4B (9.3 GB, 18.6 GB at f32) still
+  sheds and loads.
+- **A no-argument run finds its tokenizer.** The checkpoint was auto-detected,
+  but the tokenizer was opened under `.`: `weaver --prompt` loaded the 0.5B and
+  then died with "no tokenizer.json under .". It now uses the checkpoint that
+  was actually opened, including a packed model paired by discovery without
+  `--dense`.
+- **A raw GPTQ source is not offered as a plain checkpoint.**
+  `target/qwen35-122b-gptq` is an 84 GB packer input whose experts are
+  `qweight`/`qzeros` tensors the loader does not read; selecting it read tens of
+  gigabytes and could never load. The picker hides it, `inspect` refuses it, and
+  an explicit `--model` fails at once with "pack it with pack_q4 first".
 - **The intermittent device/host parity failure (P2-12) was a staging race, not
   float accumulation.** Every reader thread staged its host→device copy through
   one process-global pinned ring with a plain cursor: two readers could pick the

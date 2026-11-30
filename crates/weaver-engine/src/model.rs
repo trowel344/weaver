@@ -177,6 +177,38 @@ fn shed_layer_to_q4(layer: &Layer, cfg: &ArchConfig) -> usize {
     n.get()
 }
 
+/// Bytes of the safetensors files directly in `dir`.
+pub fn checkpoint_weight_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors"))
+                .filter_map(|e| std::fs::metadata(e.path()).ok().map(|m| m.len()))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Whether a checkpoint must be registered layer by layer: bf16 weights double
+/// when materialized as f32, and that copy does not fit with 1 GiB to spare. A
+/// model that fits is loaded whole; shedding it only costs its rounding, and an
+/// exported `WEAVER_SHED_ON_LOAD=1` must not make a 0.5B unloadable.
+pub fn needs_layer_shed(weights: u64, available: u64) -> bool {
+    weights.saturating_mul(2) > available.saturating_sub(1 << 30)
+}
+
+/// Whether `dir` is an un-packed quantized (GPTQ) checkpoint. Its experts are
+/// `qweight`/`qzeros` tensors this loader does not read; `pack_q4` turns them
+/// into the container format. Listing one as a plain checkpoint meant reading
+/// tens of gigabytes that could never finish loading.
+pub fn is_quantized_source(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let text = text.to_ascii_lowercase();
+    text.contains("\"quant_method\"") && text.contains("\"gptq\"")
+}
+
 pub struct Loaded {
     pub model: Model,
     pub experts: Option<ResidentExperts>,
@@ -420,7 +452,14 @@ impl Model {
         let shed_on_load = std::env::var("WEAVER_SHED_ON_LOAD")
             .map(|v| v == "1")
             .unwrap_or(false)
-            && crate::gpu::init();
+            && crate::gpu::init()
+            // The switch may be exported globally, and the shed pass releases
+            // host pages before the device decoder has been proven. A model
+            // whose f32 copy fits is loaded whole, as it always was.
+            && needs_layer_shed(
+                checkpoint_weight_bytes(dir),
+                crate::budget::mem_available_bytes().unwrap_or(0),
+            );
         let mut shed_layers = 0;
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut expert_layers: Vec<Vec<f32>> = Vec::new();
