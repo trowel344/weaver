@@ -1581,7 +1581,7 @@ impl Model {
             let s0 = std::time::Instant::now();
             let done = match &layer.mlp {
                 Mlp::Moe(p) => moe::moe_block_rs(p, n, hidden, i, experts, n_dev, r_dev),
-                Mlp::Dense(_) => false,
+                Mlp::Dense(d) => moe::dense_mlp_rs(d, n, hidden, n_dev, r_dev),
             };
             if !done {
                 fetch(&mut host_rows);
@@ -1627,7 +1627,8 @@ impl Model {
             && opts.stop_layers.is_none()
             && calib::capture(|_| ()).is_none()
             && !crate::lookahead::enabled()
-            && experts.device_tier()
+            // A model with no routed layers has no pager to be on the card.
+            && (experts.device_tier() || self.layers.iter().all(|l| matches!(l.mlp, Mlp::Dense(_))))
             && self.rows_on_card(&mut x, n, experts);
         for i in 0..self.layers.len() {
             if on_card {

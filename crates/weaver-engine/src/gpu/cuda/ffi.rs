@@ -129,6 +129,16 @@ extern "C" {
         x: *const f32,
         out: *mut f32,
     ) -> i32;
+    pub(crate) fn wg_gemm_q4_selftest(
+        rows: i32,
+        cols: i32,
+        n: i32,
+        log2group: i32,
+        iters: i32,
+        ms_v1: *mut f32,
+        ms_v2: *mut f32,
+        mismatches: *mut i64,
+    ) -> i32;
     pub(crate) fn wg_gemm_q4(
         w: *const u8,
         scales: *const f32,

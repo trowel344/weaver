@@ -397,6 +397,33 @@ fn shared_on_device_w(sh: &DenseMlp, wts: &[f32], n: usize, hidden: usize) -> us
 
 static SHARED_DEV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A dense MLP over the residual stream's normed rows on the card, its output
+/// added into the residual there: the shared-expert launch with every row at
+/// weight 1. Without it a dense model's prefill shipped every layer's rows to
+/// the host and back three times (gate, up, down), with the SiLU on the CPU.
+/// False (and nothing added) when the weights are not 4-bit on the card or a
+/// launch is declined; the caller then runs the layer on the host.
+pub fn dense_mlp_rs(d: &DenseMlp, n: usize, hidden: usize, n_dev: u64, r_dev: u64) -> bool {
+    if !crate::gpu::moe_begin_dev(n_dev, n, hidden) {
+        return false;
+    }
+    let ones = vec![1.0f32; n];
+    if shared_on_device_w(d, &ones, n, hidden) != n {
+        crate::gpu::moe_abandon();
+        return false;
+    }
+    assert!(crate::gpu::moe_end_dev(r_dev), "dense MLP accumulator add failed: {}", crate::gpu::last_error());
+    DENSE_DEV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+static DENSE_DEV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Dense MLP layers that ran on the card's residual rows. For tests.
+pub fn dense_device_runs() -> u64 {
+    DENSE_DEV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Shared-expert passes that ran on the card's staged rows. For tests.
 pub fn shared_device_runs() -> u64 {
     SHARED_DEV.load(std::sync::atomic::Ordering::Relaxed)

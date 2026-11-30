@@ -648,3 +648,7 @@ pub fn loop_set_tc(_on: bool) {}
 pub fn loop_set_attn_tiled(_on: bool) {}
 
 pub fn loop_set_attn_policy(_p: i32) {}
+
+pub fn q4_gemm_selftest(_rows: usize, _cols: usize, _n: usize, _group: usize, _iters: usize) -> Option<(f32, f32, i64)> {
+    None
+}

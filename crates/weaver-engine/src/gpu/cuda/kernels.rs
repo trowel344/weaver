@@ -514,6 +514,28 @@ pub fn q4_matvec_many_bf16(items: &[(&[u16], usize, usize)], x: &[f32], out: &mu
     rc == 0
 }
 
+/// The two forms of the 4-bit GEMM on the same random `rows x cols` weight and
+/// `n` tokens: `(ms first form, ms second form, outputs whose bits differ)`.
+pub fn q4_gemm_selftest(rows: usize, cols: usize, n: usize, group: usize, iters: usize) -> Option<(f32, f32, i64)> {
+    if !super::init() || !group.is_power_of_two() {
+        return None;
+    }
+    let (mut a, mut b, mut m) = (0f32, 0f32, 0i64);
+    let rc = unsafe {
+        super::ffi::wg_gemm_q4_selftest(
+            rows as i32,
+            cols as i32,
+            n as i32,
+            group.trailing_zeros() as i32,
+            iters as i32,
+            &mut a,
+            &mut b,
+            &mut m,
+        )
+    };
+    (rc == 0).then_some((a, b, m))
+}
+
 /// Release every 4-bit dense tensor the device holds.
 pub(super) fn release_q4() {
     for (_, d) in q4_map().lock().expect("q4 lock").drain() {

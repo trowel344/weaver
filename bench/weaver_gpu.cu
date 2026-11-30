@@ -1301,6 +1301,331 @@ __global__ __launch_bounds__(128) void wg_gemm_tc(const void *__restrict__ wv,
     }
 }
 
+// --- the 4-bit GEMM, second form: bigger tiles, a pipelined k loop -----------
+//
+// `wg_gemm_tc<true>` measured ~5.9 TFLOP/s on the 9B's projections, a quarter of
+// what the tensor cores do at fp16 in, fp32 accumulate: every k-step loaded its
+// tiles with plain loads and then waited for them, only half the threads
+// dequantized the weights, and a 64-row tile read each activation tile for 64
+// rows only. This form keeps every output's arithmetic exactly as it was — the
+// same fp16 operands, the same `mma.m16n8k16` sequence over k, the same partial
+// sum per 32-column stage scaled by its group's f32 scale — so it is
+// bit-identical to `wg_gemm_tc<true>`, and changes only the schedule:
+//
+// * 128 rows x 64 tokens per block, 256 threads (8 warps of 32 x 32): each
+//   activation tile serves twice the rows.
+// * k advances 64 columns at a time (two 32-column stages, scaled separately).
+// * the raw tiles (packed nibbles, fp16 activations) are fetched with
+//   `cp.async` into a double buffer, so stage s+1 is in flight while stage s
+//   is multiplied.
+// * every thread dequantizes: half a row's 64 weights each, with the exact
+//   0x6400 trick (fp16 1024 + nibble, minus 1032) instead of int->half
+//   conversions.
+//
+// It needs `cols % 64 == 0`; other shapes keep `wg_gemm_tc<true>`.
+
+#define G2_BM 128
+#define G2_BN 64
+#define G2_BK 64
+#define G2_LD (G2_BK + 8)  // halves per smem row: 144 B, the same conflict-free offset pattern
+
+__device__ __forceinline__ void g2_cp16(void *smem, const void *gmem) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+}
+__device__ __forceinline__ void g2_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void g2_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+// Four packed bytes (eight nibbles, low first) -> four half2 of nibble - 8, exact.
+__device__ __forceinline__ uint4 g2_deq8(unsigned int w) {
+    const unsigned int lo = w & 0x0F0F0F0Fu, hi = (w >> 4) & 0x0F0F0F0Fu;
+    // byte j's (lo, hi) pair -> half2 bits 0x6400|lo , 0x6400|hi (1024 + nibble).
+    const unsigned int p0 = 0x64006400u | (lo & 0xFFu) | ((hi & 0xFFu) << 16);
+    const unsigned int p1 = 0x64006400u | ((lo >> 8) & 0xFFu) | (((hi >> 8) & 0xFFu) << 16);
+    const unsigned int p2 = 0x64006400u | ((lo >> 16) & 0xFFu) | (((hi >> 16) & 0xFFu) << 16);
+    const unsigned int p3 = 0x64006400u | (lo >> 24) | ((hi >> 24) << 16);
+    const __half2 k = __halves2half2(__ushort_as_half(0x6408u), __ushort_as_half(0x6408u));  // 1032
+    uint4 r;
+    __half2 h;
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p0), k);
+    r.x = *reinterpret_cast<uint32_t *>(&h);
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p1), k);
+    r.y = *reinterpret_cast<uint32_t *>(&h);
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p2), k);
+    r.z = *reinterpret_cast<uint32_t *>(&h);
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p3), k);
+    r.w = *reinterpret_cast<uint32_t *>(&h);
+    return r;
+}
+
+// One 128 x 64 output tile: rows m0.., tokens n0.. of `out[t*rows + r]`.
+__device__ __forceinline__ void g2_tile(const void *__restrict__ wv, const float *__restrict__ scales,
+                                        const __half *__restrict__ xh, const float *__restrict__ xs,
+                                        float *__restrict__ out, const float *__restrict__ bias,
+                                        int rows, int cols, int n, int ngroups, int log2group,
+                                        int m0, int n0) {
+    __shared__ __align__(16) uint4 Wr[2][G2_BM][2];           // raw nibbles: 32 B a row a stage
+    __shared__ __align__(16) __half Xs[2][G2_BN * G2_LD];     // fp16 activations
+    __shared__ __align__(16) __half Wh[G2_BM * G2_LD];        // dequantized weights
+    __shared__ float Ss[2][G2_BM];                            // the two 32-column stages' scales
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, tig = lane & 3;
+    const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
+    const int nst = cols / G2_BK;
+    const long wrow = cols >> 5;  // uint4 per weight row
+
+    auto load = [&](int s, int b) {
+        const int k0 = s * G2_BK;
+        {   // weights: 128 rows x 2 uint4, one per thread
+            const int rr = tid >> 1, part = tid & 1, r = m0 + rr;
+            if (r < rows) {
+                g2_cp16(&Wr[b][rr][part], (const uint4 *)wv + (long)r * wrow + (k0 >> 5) + part);
+            } else {
+                Wr[b][rr][part] = make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+            }
+        }
+#pragma unroll
+        for (int i = tid; i < G2_BN * 8; i += 256) {  // activations: 64 tokens x 8 uint4
+            const int tt = i >> 3, c8 = (i & 7) * 8, t = n0 + tt;
+            __half *dst = &Xs[b][tt * G2_LD + c8];
+            if (t < n) {
+                g2_cp16(dst, xh + (long)t * cols + k0 + c8);
+            } else {
+                *(uint4 *)dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
+
+    load(0, 0);
+    g2_commit();
+    for (int s = 0; s < nst; ++s) {
+        const int b = s & 1;
+        if (s + 1 < nst) {
+            load(s + 1, b ^ 1);
+            g2_commit();
+            g2_wait<1>();
+        } else {
+            g2_wait<0>();
+        }
+        __syncthreads();
+        {   // dequantize stage s: thread -> (row, 32-column half)
+            const int rr = tid >> 1, part = tid & 1;
+            const uint4 v = Wr[b][rr][part];
+            uint4 *dst = (uint4 *)(Wh + rr * G2_LD + part * 32);
+            dst[0] = g2_deq8(v.x);
+            dst[1] = g2_deq8(v.y);
+            dst[2] = g2_deq8(v.z);
+            dst[3] = g2_deq8(v.w);
+            const int r = m0 + rr;
+            const int k0 = s * G2_BK + part * 32;
+            Ss[part][rr] = r < rows ? scales[(long)r * ngroups + (k0 >> log2group)] : 0.0f;
+        }
+        __syncthreads();
+        const __half *xb = Xs[b];
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            float part[2][4][4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) part[i][j][k] = 0.0f;
+#pragma unroll
+            for (int kk = st * 32; kk < st * 32 + 32; kk += 16) {
+                uint32_t a[2][4], bb[4][2];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const __half *p = Wh + (wm + mi * 16 + g) * G2_LD + kk + 2 * tig;
+                    a[mi][0] = *(const uint32_t *)p;
+                    a[mi][1] = *(const uint32_t *)(p + 8 * G2_LD);
+                    a[mi][2] = *(const uint32_t *)(p + 8);
+                    a[mi][3] = *(const uint32_t *)(p + 8 * G2_LD + 8);
+                }
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const __half *p = xb + (wn + ni * 8 + g) * G2_LD + kk + 2 * tig;
+                    bb[ni][0] = *(const uint32_t *)p;
+                    bb[ni][1] = *(const uint32_t *)(p + 8);
+                }
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) wg_mma16816(part[mi][ni], a[mi], bb[ni]);
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const float s0 = Ss[st][wm + mi * 16 + g], s1 = Ss[st][wm + mi * 16 + g + 8];
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    acc[mi][ni][0] += part[mi][ni][0] * s0;
+                    acc[mi][ni][1] += part[mi][ni][1] * s0;
+                    acc[mi][ni][2] += part[mi][ni][2] * s1;
+                    acc[mi][ni][3] += part[mi][ni][3] * s1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = m0 + wm + mi * 16 + g + (e >> 1) * 8;
+                const int t = n0 + wn + ni * 8 + 2 * tig + (e & 1);
+                if (r < rows && t < n) {
+                    float v = acc[mi][ni][e] * xs[t];
+                    if (bias) v += bias[r];
+                    out[(long)t * rows + r] = v;
+                }
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void wg_gemm_q4v2(const void *__restrict__ wv,
+                                                    const float *__restrict__ scales,
+                                                    const __half *__restrict__ xh,
+                                                    const float *__restrict__ xs,
+                                                    float *__restrict__ out,
+                                                    const float *__restrict__ bias, int rows,
+                                                    int cols, int n, int ngroups, int log2group) {
+    g2_tile(wv, scales, xh, xs, out, bias, rows, cols, n, ngroups, log2group,
+            blockIdx.x * G2_BM, blockIdx.y * G2_BN);
+}
+
+// Whether the second form runs (`WEAVER_GEMM_V2=0` keeps the first, for A/B).
+static int wg_gemm_v2_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WEAVER_GEMM_V2");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+// Every 4-bit GEMM launch goes through here: the second form where the shape
+// allows it, the first otherwise. Same arguments as `wg_gemm_tc<true>`.
+static void wg_q4_gemm_launch(const void *wv, const float *scales, const __half *xh,
+                              const float *xs, float *out, const float *bias, int rows, int cols,
+                              int n, int ngroups, int log2group) {
+    if (wg_gemm_v2_on() && (cols % G2_BK) == 0) {
+        dim3 grid((unsigned)((rows + G2_BM - 1) / G2_BM), (unsigned)((n + G2_BN - 1) / G2_BN));
+        wg_gemm_q4v2<<<grid, 256, 0, g_stream>>>(wv, scales, xh, xs, out, bias, rows, cols, n,
+                                                 ngroups, log2group);
+    } else {
+        dim3 grid((unsigned)((rows + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
+        wg_gemm_tc<true><<<grid, 128, 0, g_stream>>>(wv, scales, xh, xs, out, bias, rows, cols, n,
+                                                     ngroups, log2group);
+    }
+}
+
+// --- harness: the two forms on the same random data -------------------------
+__global__ void g2_fill_u32(unsigned int *p, long n, unsigned int seed) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned int x = (unsigned int)i * 2654435761u ^ seed;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    p[i] = x;
+}
+__global__ void g2_fill_f32(float *p, long n, unsigned int seed, float lo, float hi) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned int x = (unsigned int)i * 2654435761u ^ seed;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    p[i] = lo + (hi - lo) * (float)(x >> 8) / 16777216.0f;
+}
+
+extern "C" int wg_gemm_q4_selftest(int rows, int cols, int n, int log2group, int iters,
+                                   float *ms_v1, float *ms_v2, long *mismatches) {
+    if (rows <= 0 || cols <= 0 || n <= 0 || cols % G2_BK || (1 << log2group) % 32) return -2;
+    if (wg_streams() != 0) return -1;
+    const int ngroups = (cols + (1 << log2group) - 1) >> log2group;
+    const long wn = (long)rows * cols / 8, sn = (long)rows * ngroups, xn = (long)n * cols,
+               on = (long)n * rows;
+    unsigned int *w = NULL;
+    float *s = NULL, *x = NULL, *xs = NULL, *o1 = NULL, *o2 = NULL;
+    __half *xh = NULL;
+    int rc = -1;
+    if (cudaMalloc((void **)&w, wn * 4) || cudaMalloc((void **)&s, sn * 4) ||
+        cudaMalloc((void **)&x, xn * 4) || cudaMalloc((void **)&xh, xn * 2) ||
+        cudaMalloc((void **)&xs, (long)n * 4) || cudaMalloc((void **)&o1, on * 4) ||
+        cudaMalloc((void **)&o2, on * 4)) {
+        goto done;
+    }
+    g2_fill_u32<<<(unsigned)((wn + 255) / 256), 256, 0, g_stream>>>(w, wn, 0x1234u);
+    g2_fill_f32<<<(unsigned)((sn + 255) / 256), 256, 0, g_stream>>>(s, sn, 0x77u, 0.001f, 0.02f);
+    g2_fill_f32<<<(unsigned)((xn + 255) / 256), 256, 0, g_stream>>>(x, xn, 0x99u, -3.0f, 3.0f);
+    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(x, xh, xs, cols);
+    {
+        cudaEvent_t e0, e1, e2;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventCreate(&e2);
+        dim3 g1((unsigned)((rows + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
+        dim3 g2((unsigned)((rows + G2_BM - 1) / G2_BM), (unsigned)((n + G2_BN - 1) / G2_BN));
+        // Warm both, then time each over `iters` launches.
+        wg_gemm_tc<true><<<g1, 128, 0, g_stream>>>(w, s, xh, xs, o1, NULL, rows, cols, n, ngroups,
+                                                   log2group);
+        wg_gemm_q4v2<<<g2, 256, 0, g_stream>>>(w, s, xh, xs, o2, NULL, rows, cols, n, ngroups,
+                                               log2group);
+        cudaEventRecord(e0, g_stream);
+        for (int i = 0; i < iters; ++i)
+            wg_gemm_tc<true><<<g1, 128, 0, g_stream>>>(w, s, xh, xs, o1, NULL, rows, cols, n,
+                                                       ngroups, log2group);
+        cudaEventRecord(e1, g_stream);
+        for (int i = 0; i < iters; ++i)
+            wg_gemm_q4v2<<<g2, 256, 0, g_stream>>>(w, s, xh, xs, o2, NULL, rows, cols, n,
+                                                   ngroups, log2group);
+        cudaEventRecord(e2, g_stream);
+        if (cudaEventSynchronize(e2) != cudaSuccess) goto done;
+        cudaEventElapsedTime(ms_v1, e0, e1);
+        cudaEventElapsedTime(ms_v2, e1, e2);
+        *ms_v1 /= iters;
+        *ms_v2 /= iters;
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaEventDestroy(e2);
+    }
+    {
+        unsigned int *h1 = (unsigned int *)malloc(on * 4), *h2 = (unsigned int *)malloc(on * 4);
+        if (h1 && h2 && cudaMemcpy(h1, o1, on * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(h2, o2, on * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            long m = 0;
+            for (long i = 0; i < on; ++i) m += h1[i] != h2[i];
+            *mismatches = m;
+            rc = 0;
+        }
+        free(h1);
+        free(h2);
+    }
+done:
+    cudaFree(w);
+    cudaFree(s);
+    cudaFree(x);
+    cudaFree(xh);
+    cudaFree(xs);
+    cudaFree(o1);
+    cudaFree(o2);
+    return rc;
+}
+
 static __half *g_xh = NULL;
 static size_t g_xhcap = 0;
 static float *g_xs = NULL;
@@ -1348,7 +1673,7 @@ int wg_gemm_q4(const void *w, const float *scales, int rows, int cols, int log2g
     if (n <= 0 || rows <= 0 || cols <= 0 || (cols & 31) != 0 || (group & 31) != 0) return -2;
     if (wg_gemm_begin(n, rows, cols, x_host) != 0) return -1;
     dim3 grid((unsigned)((rows + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
-    wg_gemm_tc<true><<<grid, 128, 0, g_stream>>>(w, scales, g_xh, g_xs, g_out, bias, rows, cols,
+    wg_q4_gemm_launch(w, scales, g_xh, g_xs, g_out, bias, rows, cols,
                                                  n, (cols + group - 1) / group, log2group);
     return wg_finish((size_t)n * (size_t)rows, out_host);
 }
@@ -4036,14 +4361,14 @@ int wg_expert_mlp_q4(const void *gq, const float *gs, const void *uq, const floa
     }
     wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_ex_x, g_ex_xh, g_ex_s, hidden);
     dim3 gi((unsigned)((inter + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
-    wg_gemm_tc<true><<<gi, 128, 0, g_stream>>>(gq, gs, g_ex_xh, g_ex_s, g_ex_g, NULL, inter,
+    wg_q4_gemm_launch(gq, gs, g_ex_xh, g_ex_s, g_ex_g, NULL, inter,
                                                hidden, n, (hidden + group - 1) / group, log2group);
-    wg_gemm_tc<true><<<gi, 128, 0, g_stream>>>(uq, us, g_ex_xh, g_ex_s, g_ex_u, NULL, inter,
+    wg_q4_gemm_launch(uq, us, g_ex_xh, g_ex_s, g_ex_u, NULL, inter,
                                                hidden, n, (hidden + group - 1) / group, log2group);
     wg_silu_mul<<<(unsigned)((gn + 255) / 256), 256, 0, g_stream>>>(g_ex_g, g_ex_u, (long)gn);
     wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_ex_g, g_ex_xh, g_ex_s, inter);
     dim3 gd((unsigned)((hidden + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
-    wg_gemm_tc<true><<<gd, 128, 0, g_stream>>>(dq, ds, g_ex_xh, g_ex_s, g_ex_y, NULL, hidden,
+    wg_q4_gemm_launch(dq, ds, g_ex_xh, g_ex_s, g_ex_y, NULL, hidden,
                                                inter, n, (inter + group - 1) / group, log2group);
     if (cudaMemcpyAsync(y_host, g_ex_y, xn * sizeof(float), cudaMemcpyDeviceToHost, g_stream) !=
         cudaSuccess) {
@@ -4194,6 +4519,40 @@ __global__ __launch_bounds__(128) void wg_gemm_tc_grouped(const WgExpertRef *__r
     }
 }
 
+// The second form for a group of experts (`g2_tile`, bit-identical to the first):
+// block z is expert z, its rows `ref.off ..` of the staged tokens.
+template <int WHICH>
+__global__ __launch_bounds__(256) void wg_gemm_q4v2_grouped(const WgExpertRef *__restrict__ tab,
+                                                            const __half *__restrict__ xh,
+                                                            const float *__restrict__ xs,
+                                                            float *__restrict__ out, int rows,
+                                                            int cols, int ngroups, int log2group) {
+    const WgExpertRef ref = tab[blockIdx.z];
+    const int n0 = blockIdx.y * G2_BN;
+    if (n0 >= ref.n) return;
+    const void *wv = (const void *)(WHICH == 0 ? ref.gq : WHICH == 1 ? ref.uq : ref.dq);
+    const float *scales = (const float *)(WHICH == 0 ? ref.gs : WHICH == 1 ? ref.us : ref.ds);
+    g2_tile(wv, scales, xh + (long)ref.off * cols, xs + ref.off, out + (long)ref.off * rows, NULL,
+            rows, cols, ref.n, ngroups, log2group, blockIdx.x * G2_BM, n0);
+}
+
+// Every grouped launch goes through here: `tiles` token tiles of 64, `ne` experts.
+static_assert(GM_BN == G2_BN, "grouped launches count token tiles of GM_BN for both forms");
+template <int WHICH>
+static void wg_q4_grouped_launch(unsigned tiles, int ne, const WgExpertRef *tab, const __half *xh,
+                                 const float *xs, float *out, int rows, int cols, int ngroups,
+                                 int log2group) {
+    if (wg_gemm_v2_on() && (cols % G2_BK) == 0) {
+        dim3 grid((unsigned)((rows + G2_BM - 1) / G2_BM), tiles, (unsigned)ne);
+        wg_gemm_q4v2_grouped<WHICH><<<grid, 256, 0, g_stream>>>(tab, xh, xs, out, rows, cols,
+                                                                ngroups, log2group);
+    } else {
+        dim3 grid((unsigned)((rows + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
+        wg_gemm_tc_grouped<WHICH><<<grid, 128, 0, g_stream>>>(tab, xh, xs, out, rows, cols,
+                                                              ngroups, log2group);
+    }
+}
+
 static WgExpertRef *g_ex_tab = NULL;
 static size_t g_ex_tabcap = 0;
 
@@ -4235,14 +4594,14 @@ int wg_experts_mlp_q4(const unsigned long long *ptrs, const int *counts, int ne,
     wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_x, g_ex_xh, g_ex_s, hidden);
     dim3 gi((unsigned)((inter + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
     const int ng_h = (hidden + group - 1) / group, ng_i = (inter + group - 1) / group;
-    wg_gemm_tc_grouped<0><<<gi, 128, 0, g_stream>>>(g_ex_tab, g_ex_xh, g_ex_s, g_ex_g, inter,
+    wg_q4_grouped_launch<0>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_g, inter,
                                                     hidden, ng_h, log2group);
-    wg_gemm_tc_grouped<1><<<gi, 128, 0, g_stream>>>(g_ex_tab, g_ex_xh, g_ex_s, g_ex_u, inter,
+    wg_q4_grouped_launch<1>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_u, inter,
                                                     hidden, ng_h, log2group);
     wg_silu_mul<<<(unsigned)((gn + 255) / 256), 256, 0, g_stream>>>(g_ex_g, g_ex_u, (long)gn);
     wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_g, g_ex_xh, g_ex_s, inter);
     dim3 gd((unsigned)((hidden + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
-    wg_gemm_tc_grouped<2><<<gd, 128, 0, g_stream>>>(g_ex_tab, g_ex_xh, g_ex_s, g_ex_y, hidden,
+    wg_q4_grouped_launch<2>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_y, hidden,
                                                     inter, ng_i, log2group);
     if (cudaMemcpyAsync(y_host, g_ex_y, xn * sizeof(float), cudaMemcpyDeviceToHost, g_stream) !=
         cudaSuccess) {
@@ -4429,14 +4788,14 @@ int wg_experts_mlp_q4_acc(const unsigned long long *ptrs, const int *counts, int
     wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_x, g_ex_xh, g_ex_s, hidden);
     dim3 gi((unsigned)((inter + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
     const int ng_h = (hidden + group - 1) / group, ng_i = (inter + group - 1) / group;
-    wg_gemm_tc_grouped<0><<<gi, 128, 0, g_stream>>>(g_ex_tab, g_ex_xh, g_ex_s, g_ex_g, inter,
+    wg_q4_grouped_launch<0>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_g, inter,
                                                     hidden, ng_h, log2group);
-    wg_gemm_tc_grouped<1><<<gi, 128, 0, g_stream>>>(g_ex_tab, g_ex_xh, g_ex_s, g_ex_u, inter,
+    wg_q4_grouped_launch<1>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_u, inter,
                                                     hidden, ng_h, log2group);
     wg_silu_mul<<<(unsigned)((gn + 255) / 256), 256, 0, g_stream>>>(g_ex_g, g_ex_u, (long)gn);
     wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_g, g_ex_xh, g_ex_s, inter);
     dim3 gd((unsigned)((hidden + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
-    wg_gemm_tc_grouped<2><<<gd, 128, 0, g_stream>>>(g_ex_tab, g_ex_xh, g_ex_s, g_ex_y, hidden,
+    wg_q4_grouped_launch<2>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_y, hidden,
                                                     inter, ng_i, log2group);
     // Each token's rows in the group's order (a stable counting sort on the
     // host, which has the token of every row), then one ordered add per token.
@@ -4906,10 +5265,10 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     // of one layer can differ.
     auto ngr = [](int cols, int lg) { return (cols + (1 << lg) - 1) >> lg; };
     dim3 gq((unsigned)((cd + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
-    wg_gemm_tc<true><<<gq, 128, 0, g_stream>>>(wq, ws, g_gl_xh, g_gl_xs, d_mixed, NULL, cd,
+    wg_q4_gemm_launch(wq, ws, g_gl_xh, g_gl_xs, d_mixed, NULL, cd,
                                                hidden, n, ngr(hidden, lg_q), lg_q);
     dim3 gz((unsigned)((vd + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
-    wg_gemm_tc<true><<<gz, 128, 0, g_stream>>>(zq, zs, g_gl_xh, g_gl_xs, g_pf_b, NULL, vd, hidden,
+    wg_q4_gemm_launch(zq, zs, g_gl_xh, g_gl_xs, g_pf_b, NULL, vd, hidden,
                                                n, ngr(hidden, lg_z), lg_z);
     // The scan, as `wg_gdn_prefill` runs it.
     wg_gdn_conv_k<<<(unsigned)((sz_mixed + 255) / 256), 256, 0, g_stream>>>(
@@ -4927,7 +5286,7 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     // Out-projection.
     wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_pf_b, g_gl_xh, g_gl_xs, vd);
     dim3 go((unsigned)((hidden + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
-    wg_gemm_tc<true><<<go, 128, 0, g_stream>>>(oq, os, g_gl_xh, g_gl_xs, g_gl_res, NULL, hidden,
+    wg_q4_gemm_launch(oq, os, g_gl_xh, g_gl_xs, g_gl_res, NULL, hidden,
                                                vd, n, ngr(vd, lg_o), lg_o);
     const int tail = n < hist ? n : hist;
     if (cudaMemcpyAsync(state, d_state, sz_state * sizeof(float), cudaMemcpyDeviceToHost,
@@ -5098,11 +5457,11 @@ int wg_gqa_proj(const float *x_host, int n, int hidden, const void *wq, const fl
     auto ngr = [](int cols, int lg) { return (cols + (1 << lg) - 1) >> lg; };
     wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(xin, g_gq_xh, g_gq_xs, hidden);
     const unsigned nt = (unsigned)((n + GM_BN - 1) / GM_BN);
-    wg_gemm_tc<true><<<dim3((unsigned)((qw + GM_BM - 1) / GM_BM), nt), 128, 0, g_stream>>>(
+    wg_q4_gemm_launch(
         wq, sq, g_gq_xh, g_gq_xs, g_gq_q, NULL, qw, hidden, n, ngr(hidden, lgq), lgq);
-    wg_gemm_tc<true><<<dim3((unsigned)((kd + GM_BM - 1) / GM_BM), nt), 128, 0, g_stream>>>(
+    wg_q4_gemm_launch(
         wk, sk, g_gq_xh, g_gq_xs, g_gq_k, NULL, kd, hidden, n, ngr(hidden, lgk), lgk);
-    wg_gemm_tc<true><<<dim3((unsigned)((kd + GM_BM - 1) / GM_BM), nt), 128, 0, g_stream>>>(
+    wg_q4_gemm_launch(
         wv, sv, g_gq_xh, g_gq_xs, g_gq_v, NULL, kd, hidden, n, ngr(hidden, lgv), lgv);
     // Per-head norms, in place (the kernel reduces before it writes).
     if (qn) {
@@ -5155,10 +5514,7 @@ int wg_gqa_attn_out(int n, int qpos0, const void *k, const void *v, const void *
     if (rc != 0) return rc;
     wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_gq_o, g_gq_xh, g_gq_xs, qd);
     const int ng = (qd + (1 << lgo) - 1) >> lgo;
-    wg_gemm_tc<true><<<dim3((unsigned)((hidden + GM_BM - 1) / GM_BM),
-                            (unsigned)((n + GM_BN - 1) / GM_BN)),
-                       128, 0, g_stream>>>(wo, so, g_gq_xh, g_gq_xs, g_gq_res, NULL, hidden, qd,
-                                           n, ng, lgo);
+    wg_q4_gemm_launch(wo, so, g_gq_xh, g_gq_xs, g_gq_res, NULL, hidden, qd, n, ng, lgo);
     if (cudaGetLastError() != cudaSuccess) return -1;
     if (r_dev) {
         if (wg_add_dev(r_dev, g_gq_res, (size_t)n * hidden) != 0) return -1;

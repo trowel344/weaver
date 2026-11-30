@@ -888,3 +888,36 @@ fn a_layer_larger_than_the_cache_is_consumed_in_chunks() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The second form of the 4-bit GEMM (128 x 64 tiles, pipelined k loop) is the
+/// first form's arithmetic on a different schedule, so on the same weights and
+/// tokens every output must have the same bits — on the 9B's projection shapes
+/// and on ragged edges (rows and tokens that do not fill a tile). Prints each
+/// shape's time per launch for both forms.
+#[test]
+fn second_form_q4_gemm_matches_the_first_bit_for_bit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    for &(rows, cols, n, group) in &[
+        (12288usize, 4096usize, 4096usize, 128usize),
+        (4096, 12288, 4096, 128),
+        (8192, 4096, 4096, 128),
+        (1024, 4096, 4096, 128),
+        (1000, 4096, 100, 128),
+        (300, 192, 70, 64),
+        (130, 128, 1, 32),
+    ] {
+        let iters = if rows * cols * n > 1 << 30 { 5 } else { 20 };
+        let (a, b, m) = weaver_engine::gpu::q4_gemm_selftest(rows, cols, n, group, iters).expect("selftest ran");
+        let tflops = |ms: f32| 2.0 * (rows * cols * n) as f64 / (ms as f64 * 1e-3) / 1e12;
+        eprintln!(
+            "q4 gemm {rows}x{cols} n={n} g={group}: first {a:.3} ms ({:.1} TFLOP/s), second {b:.3} ms ({:.1} TFLOP/s), x{:.2}",
+            tflops(a),
+            tflops(b),
+            a / b
+        );
+        assert_eq!(m, 0, "{rows}x{cols} n={n}: {m} outputs differ between the two forms");
+    }
+}

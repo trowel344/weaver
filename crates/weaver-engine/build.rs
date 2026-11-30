@@ -16,8 +16,8 @@ fn main() {
         return;
     }
 
-    // sm_89 is Ada (RTX 4060). The kernels use no arch-specific features, so a
-    // mismatch only costs optimization, not correctness.
+    // sm_89 is Ada (RTX 4060). The second-form 4-bit GEMM uses `cp.async`
+    // (sm_80 and later); nothing else is arch-specific.
     let obj = out.join("weaver_gpu.o");
     let lib = out.join("libweaver_gpu.a");
     let ok = Command::new("nvcc")
