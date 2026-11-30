@@ -756,7 +756,7 @@ flash attention and chunkwise GatedDeltaNet (V2-4), D a literature survey.
 
 | gate | measured | status |
 |---|---|---|
-| V2-1 | 27.3-27.5 tok/s at short context on a quiet box (2026-11-23, bdadb81, 512 steps, nothing else on the GPU or CPU; p50 34.8 ms); earlier 21.1-21.8 (v1 13.6-14.8). Sensitive to other load on the box: gate.sh runs gave 18.8-29.0 | **PASS** |
+| V2-1 | **Real text** (wikitext, 64-token prompt, 512 steps, quiet box, 2026-11-30): **14.7 tok/s**, 86.7% hit, 53 ms drive wait per token; the same run on bench_a2's synthetic stream gives 23.6-23.8 (93.7% hit), and the earlier 21-27.5 figures were synthetic too. v1's 13.6-14.8 was also synthetic, so v2 is still ~1.6x v1 like for like | **FAIL on real text** (14.7 vs 20); PASS on the synthetic stream |
 | V2-2 | **Real text** (wikitext, 131,072-token prompt, 512 decode steps, quiet box, 2026-11-30, 1ac0e7d): **10.4 tok/s**, hit rate 80.9%, 97.6 MB/token, drive wait 75 ms vs compute 21 ms per token, 2,932 expert slots (the 1.33 GiB 8-bit KV mirror takes the rest). The 15.4-19.3 tok/s figures were bench_a2's synthetic token stream, whose routing is far more local (hit 0.92) — not representative. Decode here is drive-bound; the remaining lever is bytes per miss (P2-3) | **FAIL** (10.4 vs 20) |
 | V2-3 | real 131072-token prefill + decode: peak RSS 6.6 GB, VRAM 7.77 GiB, no OOM; decoding past the planned context degrades without a kill | **PASS** (refusal-vs-kill verified at the mechanism, see below) |
 | V2-4 | real 131072 tokens in **310 s** (422 tok/s; residual stream kept on the card across the whole stack, pinned staging, device attention layer); was 578 -> 416 s; peak RSS 6.7 GB, VRAM 7.78 GiB; v1 32k took ~39 min | **PASS** (310 s at 131k vs 360 s at 120k) |
@@ -1245,3 +1245,17 @@ sweep and `CHANGELOG.md` the delta.
 20 tok/s at 100k on the 35B is still not met, and nothing here moves it: the last
 measured number is 12.2 tok/s, and the working set (16 GiB against a ~8.4 GiB
 cache) is the binding constraint, not a code path this change touches.
+
+### 2026-11-30: bench_a2 reads real text by default
+
+`bench_a2` now tokenizes `target/hf/Qwen2.5-0.5B/ppl_corpus.txt` (wikitext-2 test) with
+the model's own tokenizer unless told otherwise (`WEAVER_A2_TOKENS=<ids>`,
+`WEAVER_A2_CORPUS=<text>`, or `WEAVER_A2_SYNTHETIC=1`). Every run prints `A2INPUT` and
+`A2RESULT ... input=<real|synthetic|ids> quiet=<0|1>`; `quiet=0` means another process was
+on the GPU, or the 1-minute load exceeded half the cores, at the start or the end, and
+`WEAVER_A2_REQUIRE_QUIET=1` refuses to start a busy run. `gate.sh` pins the synthetic
+stream so the A2/V3-A history stays comparable.
+
+Why: the synthetic stream misreported V2-1 and V2-2 (23.6 vs 14.7 tok/s short, 19.3 vs
+10.4 at 131k on the 35B) and briefly V2-5 (1.80 vs 2.15).
+

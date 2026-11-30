@@ -31,18 +31,87 @@ use weaver_pager::store::Container;
 
 const MIB: f64 = (1 << 20) as f64;
 
-fn tokens_for(vocab: usize, n: usize) -> Vec<u32> {
-    // `WEAVER_A2_TOKENS=<file>`: whitespace-separated token ids of real text,
-    // teacher-forced in place of the synthetic stream. Routing on real text is
-    // what an instrument such as the lookahead probe needs to see.
+/// The default corpus: wikitext-2 test text kept beside the quality fixture.
+const DEFAULT_CORPUS: &str = "target/hf/Qwen2.5-0.5B/ppl_corpus.txt";
+
+/// The tokens a run feeds, and what they are (printed as `A2INPUT` and in
+/// `A2RESULT input=`).
+///
+/// Real text is the default. The synthetic stream `(i*37+11) % vocab` routes
+/// far more locally than language does: on the 35B at 131k it hit the expert
+/// cache 92% of the time against 81% on wikitext, and reported 19.3 tok/s for
+/// what real text decodes at 10.4 (2026-11-30). Numbers from it are not
+/// comparable with what a user sees, so it is opt-in (`WEAVER_A2_SYNTHETIC=1`).
+///
+/// - `WEAVER_A2_TOKENS=<file>`: whitespace-separated token ids.
+/// - `WEAVER_A2_CORPUS=<file>`: text, tokenized with the model's tokenizer.
+/// - otherwise [`DEFAULT_CORPUS`], tokenized the same way.
+fn tokens_for(vocab: usize, n: usize, dense: &std::path::Path) -> (Vec<u32>, String) {
     if let Ok(path) = std::env::var("WEAVER_A2_TOKENS") {
         let text = std::fs::read_to_string(&path).expect("read WEAVER_A2_TOKENS");
         let ids: Vec<u32> = text.split_whitespace().map(|t| t.parse().expect("token id")).collect();
         assert!(ids.len() >= n, "WEAVER_A2_TOKENS holds {} tokens, need {n}", ids.len());
         assert!(ids.iter().all(|&t| (t as usize) < vocab), "token outside vocab");
-        return ids[..n].to_vec();
+        return (ids[..n].to_vec(), format!("ids:{path}"));
     }
-    (0..n).map(|i| ((i * 37 + 11) % vocab) as u32).collect()
+    let synthetic = || -> Vec<u32> { (0..n).map(|i| ((i * 37 + 11) % vocab) as u32).collect() };
+    if std::env::var("WEAVER_A2_SYNTHETIC").map(|v| v == "1").unwrap_or(false) {
+        return (synthetic(), "synthetic".into());
+    }
+    let corpus = std::env::var("WEAVER_A2_CORPUS").unwrap_or_else(|_| DEFAULT_CORPUS.to_string());
+    let tk = weaver_engine::tokenizer::Tokenizer::open(dense);
+    match (std::fs::read_to_string(&corpus), tk) {
+        (Ok(text), Ok(tk)) => {
+            let mut ids: Vec<u32> = tk.encode(&text).into_iter().filter(|&t| (t as usize) < vocab).collect();
+            assert!(!ids.is_empty(), "{corpus} tokenized to nothing");
+            // A corpus shorter than the run repeats; say so rather than fail.
+            let base = ids.len();
+            while ids.len() < n {
+                let k = (n - ids.len()).min(base);
+                ids.extend_from_within(..k);
+            }
+            let note = if base < n { format!(" (repeated, {base} distinct)") } else { String::new() };
+            (ids[..n].to_vec(), format!("real:{corpus}{note}"))
+        }
+        (text, tk) => {
+            eprintln!(
+                "  WARNING: no real text ({}); falling back to the synthetic stream, whose numbers are not representative",
+                if text.is_err() { format!("cannot read {corpus}") } else { format!("no tokenizer for {}", dense.display()) }
+            );
+            let _ = tk;
+            (synthetic(), "synthetic(fallback)".into())
+        }
+    }
+}
+
+/// Other work on the box that would distort a timing: compute processes on the
+/// GPU besides this one, and the 1-minute load average. Agents' probes, a
+/// game, and a parallel build each invalidated runs that looked clean.
+fn box_state() -> (Vec<String>, f64) {
+    let me = std::process::id().to_string();
+    let apps = std::process::Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let others: Vec<String> = apps
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && l.split(',').next().map(|p| p.trim()) != Some(me.as_str()))
+        .collect();
+    let load = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()))
+        .unwrap_or(0.0);
+    (others, load)
+}
+
+/// A 1-minute load above half the cores means something else is computing. A
+/// fixed 3.0 flagged clean runs: the average still carries the previous
+/// benchmark's own reader threads for a minute after it exits.
+fn busy_load() -> f64 {
+    std::thread::available_parallelism().map(|n| n.get() as f64 * 0.5).unwrap_or(4.0)
 }
 
 /// Resident set size, MiB. The A2 path is bounded by RAM as well as VRAM, so the
@@ -288,7 +357,7 @@ fn main() {
     // Cold prefill. `prompt` tokens through all layers: every expert is a miss.
     // With `WEAVER_KV_TIER` set, a stored conversation that this prompt extends
     // is promoted first and only the new tokens are prefilled.
-    let toks = tokens_for(c.vocab, prompt);
+    let (toks, _) = tokens_for(c.vocab, prompt, &dense);
     let mut kv_tier = match std::env::var("WEAVER_KV_TIER") {
         Ok(dir) => Some(
             weaver_engine::kvtier::KvTier::open(
@@ -416,7 +485,16 @@ fn main() {
     // forcing keeps routing as varied as a real stream. `WEAVER_A2_ARGMAX=1`
     // reproduces the greedy behaviour for comparison.
     let greedy = std::env::var("WEAVER_A2_ARGMAX").map(|v| v == "1").unwrap_or(false);
-    let stream = tokens_for(c.vocab, prompt + decode);
+    let (stream, input) = tokens_for(c.vocab, prompt + decode, &dense);
+    eprintln!("A2INPUT {input}");
+    let (others0, load0) = box_state();
+    if !others0.is_empty() || load0 > busy_load() {
+        eprintln!("A2QUIET start: NOT quiet (load {load0:.1}; other GPU processes: {others0:?})");
+        if std::env::var("WEAVER_A2_REQUIRE_QUIET").map(|v| v == "1").unwrap_or(false) {
+            eprintln!("  WEAVER_A2_REQUIRE_QUIET=1: refusing to time a busy box");
+            std::process::exit(3);
+        }
+    }
     let mut next = argmax(&logits);
     let prof0 = gpu::prof_totals();
     let route0 = weaver_engine::moe::route_prof();
@@ -660,8 +738,14 @@ fn main() {
         after_prefill.accesses()
     );
     let wait_ms = d.wait_ns as f64 / 1e6 / decode as f64;
+    // Quiet at both ends, or the numbers carry `quiet=0`.
+    let (others1, load1) = box_state();
+    let quiet = others0.is_empty() && others1.is_empty() && load0 <= busy_load() && load1 <= busy_load();
+    if !quiet {
+        eprintln!("A2QUIET end: NOT quiet (load {load0:.1} -> {load1:.1}; other GPU processes: {others1:?})");
+    }
     println!(
-        "A2RESULT decode_tok_s={:.2} decode_ms={:.0} steps={} hit_rate={:.4} no_disk_rate={:.4} hits={} ram_hits={} disk_misses={} mb_per_tok={:.1} disk_gbs={:.2} wait_ms_per_tok={:.0} compute_ms_per_tok={:.0} batched_layers={} vram_used_mib={:.0} prefetch_issued={} prefetch_used={} prefetch_wasted_mb_tok={:.2}",
+        "A2RESULT decode_tok_s={:.2} decode_ms={:.0} steps={} hit_rate={:.4} no_disk_rate={:.4} hits={} ram_hits={} disk_misses={} mb_per_tok={:.1} disk_gbs={:.2} wait_ms_per_tok={:.0} compute_ms_per_tok={:.0} batched_layers={} vram_used_mib={:.0} prefetch_issued={} prefetch_used={} prefetch_wasted_mb_tok={:.2} input={} quiet={}",
         tps,
         dt * 1e3,
         decode,
@@ -678,7 +762,9 @@ fn main() {
         vram,
         d.prefetch_issued,
         d.prefetch_used,
-        d.prefetch_wasted_bytes as f64 / MIB / decode as f64
+        d.prefetch_wasted_bytes as f64 / MIB / decode as f64,
+        input.split_whitespace().next().unwrap_or("?"),
+        quiet as u8
     );
 
     // Reader-thread I/O split over the decode window: mean `pread` vs mean

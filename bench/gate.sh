@@ -91,6 +91,13 @@ A2_DENSE=${WEAVER_A2_DENSE:-target/qwen30b/dense}
 A2_CONT=${WEAVER_A2_CONTAINER:-target/qwen30b/experts.q4}
 A2_TPS_MIN=${WEAVER_A2_TPS_MIN:-8.0}
 A2_HIT_MIN=${WEAVER_A2_HIT_MIN:-0.90}
+# bench_a2 feeds real text by default since 2026-11-30. The A2 and V3-A bars
+# below were set, and their history recorded, on its synthetic token stream,
+# which routes far more locally than language (35B short context: 93.7% hit and
+# 23.6 tok/s synthetic against 86.7% and 14.7 tok/s on wikitext). The gates keep
+# the synthetic stream so the numbers stay comparable run to run; it is a
+# regression check, not a measure of what a user sees. Real-text figures are in
+# GOALS.md (v3).
 echo "=== Gate A2: 30B-class MoE from disk ==="
 if [ -d "$A2_DENSE" ] && [ -s "$A2_CONT" ]; then
   # Cold start, prompt 64, 32 decode steps. No warmup: a cache-full measurement
@@ -100,7 +107,7 @@ if [ -d "$A2_DENSE" ] && [ -s "$A2_CONT" ]; then
   # Dense half at 4 bits: 2,939 MiB -> 781 MiB of VRAM, which is ~900 more expert
   # slots and the difference between 81% and 90% of requests served without the
   # drive. Set WEAVER_DENSE_Q4=0 to measure the bf16-dense configuration.
-  if WEAVER_GPU=1 WEAVER_DENSE_Q4=${WEAVER_DENSE_Q4:-1} ./target/release/bench_a2 "$A2_DENSE" "$A2_CONT" "${WEAVER_A2_CACHE:-auto}" 64 32 >"$log" 2>&1; then
+  if WEAVER_A2_SYNTHETIC=1 WEAVER_GPU=1 WEAVER_DENSE_Q4=${WEAVER_DENSE_Q4:-1} ./target/release/bench_a2 "$A2_DENSE" "$A2_CONT" "${WEAVER_A2_CACHE:-auto}" 64 32 >"$log" 2>&1; then
     row=$(grep '^A2RESULT' "$log")
     tps=$(sed -n 's/.*decode_tok_s=\([0-9.]*\).*/\1/p' <<<"$row")
     # The gate asks whether expert requests reach the drive. With a host-RAM tier
@@ -154,7 +161,7 @@ if [ -d "$V3_DENSE" ] && [ -s "$V3_CONT" ]; then
   # The host dense half has to be bf16: as f32 it is 9.2 GB and the OOM killer
   # takes it on this box. The 4-bit dense half is what freed the VRAM for 3,230
   # cache slots; `WEAVER_DENSE_Q4=0` measures the configuration without it.
-  if WEAVER_GPU=1 WEAVER_HOST_BF16=1 WEAVER_DENSE_Q4=${WEAVER_DENSE_Q4:-1} \
+  if WEAVER_A2_SYNTHETIC=1 WEAVER_GPU=1 WEAVER_HOST_BF16=1 WEAVER_DENSE_Q4=${WEAVER_DENSE_Q4:-1} \
      ./target/release/bench_a2 "$V3_DENSE" "$V3_CONT" auto 64 128 >"$log" 2>&1; then
     row=$(grep '^A2RESULT' "$log")
     tps=$(sed -n 's/.*decode_tok_s=\([0-9.]*\).*/\1/p' <<<"$row")
@@ -177,7 +184,7 @@ if [ -d "$V3_DENSE" ] && [ -s "$V3_CONT" ]; then
     tail -5 "$log" | sed 's/^/  /'
     fail=1
   fi
-  if WEAVER_GPU=1 WEAVER_HOST_BF16=1 WEAVER_DENSE_Q4=${WEAVER_DENSE_Q4:-1} \
+  if WEAVER_A2_SYNTHETIC=1 WEAVER_GPU=1 WEAVER_HOST_BF16=1 WEAVER_DENSE_Q4=${WEAVER_DENSE_Q4:-1} \
      ./target/release/bench_a2 "$V3_DENSE" "$V3_CONT" auto 2048 1 >"$log" 2>&1; then
     ms=$(sed -n 's/^A2TTFT ms=\([0-9]*\).*/\1/p' "$log")
     printf '  %-14s %8s ms  (2048-token cold prefill; target <= %s ms)\n' "prefill" "${ms:-?}" "$V3_PREFILL_MS_MAX"
