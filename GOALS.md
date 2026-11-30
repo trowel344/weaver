@@ -1259,3 +1259,30 @@ stream so the A2/V3-A history stays comparable.
 Why: the synthetic stream misreported V2-1 and V2-2 (23.6 vs 14.7 tok/s short, 19.3 vs
 10.4 at 131k on the 35B) and briefly V2-5 (1.80 vs 2.15).
 
+
+### 2026-11-30: Ornith-1.5-9B clears 20 tok/s at 120k+ on real text
+
+The 35B's ceiling here is the drive (proved above). A dense model that fits does not
+page at all, so the user's daily model, **Ornith-1.5-9B** (dense Qwen3.5 hybrid: 32
+layers, 8 full attention, 9.0 B parameters, 19 GB at bf16), was tried whole on the
+card at 4 bits. Real wikitext through `weaver serve`, quiet box, 8-bit KV:
+
+| prompt | prefill | decode | next turn (27 new tokens) | VRAM peak | min MemAvailable |
+|---|---|---|---|---|---|
+| 92,122 tokens | 439 s | **35.3 tok/s** | 6.9 s | 6.1 GB | 2.8 GB |
+| 124,835 tokens | 615 s | **32.2 tok/s** | 9.2 s | 6.8 GB | **1.57 GB** |
+| short | — | 46-47 tok/s | — | 4.8 GB | — |
+
+Answers were grounded in the document both times. **The v2 bar — 20 tok/s at 120k+
+without OOM — is met on this box with this model.** It is not met by the 35B.
+
+What made it run: the 19 GB checkpoint cannot be held at bf16 in 15 GB of RAM, so
+`weaver chat`/`serve` now load any plain checkpoint whose safetensors exceed 60% of
+available RAM the way a packed dense half loads (`sheds_on_load`: 4 bits layer by
+layer, host pages released, 8-bit KV), and `serve` plans such a model at up to
+131,072 tokens in a 2.5 GiB KV budget instead of its native 262k at bf16.
+
+Open: prefill is ~200 tok/s at 125k (10 min) — the 4B's note applies, it is GPU
+GEMM throughput; and steady anonymous RSS is ~4.2 GB (2 GB bf16 embedding + the
+host KV planned for 131k), with the long prefill's transient pushing MemAvailable to
+1.57 GB. Both are the next work on this model.

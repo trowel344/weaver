@@ -569,6 +569,16 @@ fn planned_ctx(dir: Option<&std::path::Path>, near_max: usize, packed: bool) -> 
     let Some(mem) = crate::budget::Memory::from_host() else {
         return near_max;
     };
+    // A plain checkpoint too big for RAM at bf16 is loaded at 4 bits with an
+    // 8-bit KV (see `sheds_on_load`). It has no expert cache to protect, so its
+    // KV may take more VRAM than a packed model's, but its mirror still has to
+    // fit beside the weights: Ornith-1.5-9B at 131,072 tokens peaked at 6.8 GB
+    // of the 8 GB card. Planned the way it runs, it would otherwise ask for its
+    // native 262k at bf16 and fail before the first request.
+    if !packed && super::sheds_on_load(dir).0 {
+        let cap = geo.max_ctx(SHED_KV_BUDGET, KvWidth::I8);
+        return near_max.min(cap).min(131_072).max(512);
+    }
     let width = if packed { KvWidth::I8 } else { KvWidth::BF16 };
     let budget = if packed {
         packed_kv_budget(&geo, near_max, width, mem.free_for_kv())
@@ -578,6 +588,10 @@ fn planned_ctx(dir: Option<&std::path::Path>, near_max: usize, packed: bool) -> 
     let cap = geo.max_ctx(budget, width);
     near_max.min(cap).max(512)
 }
+
+/// KV for a shed plain checkpoint: 2.5 GiB covers Ornith-1.5-9B's 131,072
+/// tokens at 8 bits (~2.3 GB), measured to fit beside its 4-bit weights.
+const SHED_KV_BUDGET: u64 = 5 << 29;
 
 /// The context a budget refusal says would fit ("fix: reduce the context to
 /// 10496 tokens").

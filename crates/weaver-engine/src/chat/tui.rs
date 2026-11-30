@@ -3246,7 +3246,7 @@ fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-fn model_name(dir: &Path) -> String {
+pub(crate) fn model_name(dir: &Path) -> String {
     // HuggingFace cache: models--org--name/snapshots/<rev> is the checkpoint,
     // so the friendly name lives two directories up.
     if dir.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("snapshots") {

@@ -782,6 +782,27 @@ impl Session {
                     .ok_or_else(|| {
                         "no checkpoint found; pass --model DIR or --dense DIR --experts FILE".to_string()
                     })?;
+                // A plain checkpoint too big to hold at bf16 (Ornith-1.5-9B is 19
+                // GB on a 15 GB box) loads the way a packed dense half does:
+                // each layer is registered on the card at 4 bits and its host
+                // pages released as it loads, with an 8-bit KV. Whole, it was an
+                // OOM kill; this way the 9B peaks at ~6 GB of VRAM and decodes
+                // at 35 tok/s with 92k tokens of real context. Explicit settings
+                // win, and a checkpoint that fits keeps the old path.
+                let (shed, weights, avail) = sheds_on_load(&dir);
+                if use_gpu && shed {
+                    default_on("WEAVER_SHED_ON_LOAD");
+                    default_on("WEAVER_HOST_BF16");
+                    default_on("WEAVER_DENSE_Q4");
+                    if std::env::var_os("WEAVER_KV_WIDTH").is_none() {
+                        std::env::set_var("WEAVER_KV_WIDTH", "i8");
+                    }
+                    note!(
+                        "  {:.1} GB of weights against {:.1} GB of free RAM: loading at 4 bits, layer by layer",
+                        weights as f64 / 1e9,
+                        avail as f64 / 1e9
+                    );
+                }
                 note!("loading {}…", dir.display());
                 let loaded =
                     Model::load(&dir).map_err(|e| format!("load {}: {e}", dir.display()))?;
@@ -822,6 +843,12 @@ impl Session {
                 if use_gpu {
                     if model.prepare_device_decode() {
                         note!("  device decode: engine ready");
+                    } else if env_flag("WEAVER_SHED_ON_LOAD") {
+                        return Err(
+                            "the weights were shed to the card while loading, but the device decoder did \
+                             not start; their host copy has been released, so the CPU path cannot run"
+                                .into(),
+                        );
                     }
                     let r = model.reserve_kv_mirrors();
                     if r > 0 {
@@ -836,11 +863,9 @@ impl Session {
                     Some(r) => Box::new(r) as Box<dyn ExpertSource>,
                     None => Box::new(NoExperts) as Box<dyn ExpertSource>,
                 };
-                let name = dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("model")
-                    .to_string();
+                // A HuggingFace cache snapshot's own folder is a commit hash;
+                // the picker's name is the repo (`ornith-ai/Ornith-1.5-9B`).
+                let name = tui::model_name(&dir);
                 (model, experts, name, 0)
             };
 
@@ -1425,6 +1450,22 @@ fn detect_model() -> Option<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .find(|p| p.join("config.json").exists())
+}
+
+/// Whether a plain checkpoint is too big to hold at bf16 here, so it has to be
+/// loaded at 4 bits layer by layer: its safetensors are more than 60% of the RAM
+/// available now. Returns the verdict, the weight bytes and the available bytes.
+pub(crate) fn sheds_on_load(dir: &std::path::Path) -> (bool, u64, u64) {
+    let weights: u64 = std::fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors"))
+                .filter_map(|e| std::fs::metadata(e.path()).ok().map(|m| m.len()))
+                .sum()
+        })
+        .unwrap_or(0);
+    let avail = crate::budget::mem_available_bytes().unwrap_or(u64::MAX);
+    (weights > avail / 10 * 6, weights, avail)
 }
 
 /// Turn an opt-in switch on unless the user set it either way. Called while the
