@@ -256,8 +256,12 @@ __global__ void add_bias_kernel(float *__restrict__ out, const float *__restrict
 // columns. `group & 31 == 0` guarantees a 32-weight chunk never straddles a
 // group, so the scale is loop-invariant per iteration rather than per weight.
 
+// The nibble minus 8, as an exact float, without an int-to-float convert (a
+// quarter-rate instruction on this architecture, and the bottleneck of every 4-bit
+// kernel here): 0x4B000000 | n is 2^23 + n, and 2^23 + n - (2^23 + 8) = n - 8
+// exactly. Same values, so every kernel's output is unchanged bit for bit.
 __device__ __forceinline__ float wg_nib(unsigned int w, int k) {
-    return (float)((int)((w >> (4 * k)) & 0xFu) - 8);
+    return __uint_as_float(((w >> (4 * k)) & 0xFu) | 0x4B000000u) - 8388616.0f;
 }
 
 __device__ __forceinline__ void wg_acc8(unsigned int word, const float4 xa, const float4 xb,
@@ -3707,6 +3711,117 @@ int wg_d_gemv_q4(const uint8_t *w, const float *scales, int rows, int cols, int 
                  const float *x, float *out) {
     if (wg_streams() != 0) return -1;
     wg_q4_dispatch(w, scales, rows, cols, log2group, x, out);
+    return 0;
+}
+
+// --- one weight read, NB activation vectors ----------------------------------
+//
+// A speculative verification multiplies the same weights by 2-4 rows. Launched
+// row by row it reads the weights 2-4 times; this reads them once. Each vector
+// keeps its own float4 accumulators and the same `wg_acc32` call order as
+// `wg_gemv_q4_rows4`, so every output vector is bit-identical to the one the
+// single-row kernel produces for it. x vector b starts at `x + b * xs4` (float4
+// units), out vector b at `out + b * os`.
+}  // extern "C" -- the batched kernel below is a template
+
+template <int NB, int R>
+__global__ __launch_bounds__(256, (NB <= 2 ? 2 : 1)) void wg_gemv_q4_rows4_n(
+    const uint4 *__restrict__ w, const float *__restrict__ scales,
+    const float4 *__restrict__ x, int xs4, float *__restrict__ out, int os, int rows, int cols,
+    int ngroups, int log2group) {
+    const int lane = threadIdx.x & (WG_WARP - 1);
+    const int wid = threadIdx.x / WG_WARP;
+    const int cols32 = cols >> 5;
+    const int stride = gridDim.x * WG_WARPS * R;
+    for (int r = (blockIdx.x * WG_WARPS + wid) * R; r < rows; r += stride) {
+        const uint4 *wr = w + (long)r * cols32;
+        const float *sr = scales + (long)r * ngroups;
+        float4 a[R][NB];
+#pragma unroll
+        for (int j = 0; j < R; ++j)
+#pragma unroll
+            for (int b = 0; b < NB; ++b) a[j][b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = lane; i < cols32; i += WG_WARP) {
+            const int g = (i << 5) >> log2group;
+            uint4 v[R];
+            float p[R];
+#pragma unroll
+            for (int j = 0; j < R; ++j) {
+                v[j] = wr[(long)j * cols32 + i];
+                p[j] = sr[(long)j * ngroups + g];
+            }
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                const float4 *xr = x + (long)b * xs4 + (i << 3);
+#pragma unroll
+                for (int j = 0; j < R; ++j) wg_acc32(v[j], xr, p[j], a[j][b]);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            float t[R];
+#pragma unroll
+            for (int j = 0; j < R; ++j)
+                t[j] = wg_warp_reduce((a[j][b].x + a[j][b].y) + (a[j][b].z + a[j][b].w));
+            if (lane == 0) {
+                float *o = out + (long)b * os;
+#pragma unroll
+                for (int j = 0; j < R; ++j) o[r + j] = t[j];
+            }
+        }
+    }
+}
+
+extern "C" {
+
+// `n` (2..4) vectors against one 4-bit weight; -2 when the shape has no batched
+// kernel (the caller then runs the vectors one at a time).
+int wg_d_gemv_q4_n(const uint8_t *w, const float *scales, int rows, int cols, int log2group,
+                   const float *x, int xs, float *out, int os, int n) {
+    if (wg_streams() != 0) return -1;
+    const int group = 1 << log2group;
+    const int ngroups = (cols + group - 1) / group;
+    if ((cols & 31) != 0 || (group & 31) != 0 || (rows & 3) != 0 || (xs & 3) != 0 || n < 2 || n > 4)
+        return -2;
+    const uint4 *wv = (const uint4 *)w;
+    const float4 *xv = (const float4 *)x;
+    // Accumulator registers are R * NB float4: keep that at 8 so the kernel stays
+    // near 100 registers (three blocks per SM) instead of spilling at 255.
+    auto grid = [&](int r) {
+        int pb = WG_WARPS * r;
+        int g = (rows + pb - 1) / pb;
+        return dim3((unsigned)(g > 65535 ? 65535 : g));
+    };
+    static int variant = -1;
+    if (variant < 0) {
+        const char *e = getenv("WEAVER_GEMVN");
+        variant = e ? atoi(e) : 0;
+    }
+    if (n == 2 && variant == 1 && (rows & 7) == 0) {
+        wg_gemv_q4_rows4_n<2, 8><<<grid(8), 256, 0, g_stream>>>(wv, scales, xv, xs >> 2, out, os, rows, cols, ngroups, log2group);
+        return 0;
+    }
+    if (n == 4 && variant == 2) {
+        wg_gemv_q4_rows4_n<2, 4><<<grid(4), 256, 0, g_stream>>>(wv, scales, xv, xs >> 2, out, os, rows, cols, ngroups, log2group);
+        wg_gemv_q4_rows4_n<2, 4><<<grid(4), 256, 0, g_stream>>>(wv, scales, xv + 2 * (xs >> 2), xs >> 2, out + 2 * (long)os, os, rows, cols, ngroups, log2group);
+        return 0;
+    }
+    if (n == 3 && variant == 2) {
+        wg_gemv_q4_rows4_n<2, 4><<<grid(4), 256, 0, g_stream>>>(wv, scales, xv, xs >> 2, out, os, rows, cols, ngroups, log2group);
+        wg_gemv_q4_rows4_n<1, 4><<<grid(4), 256, 0, g_stream>>>(wv, scales, xv + 2 * (xs >> 2), xs >> 2, out + 2 * (long)os, os, rows, cols, ngroups, log2group);
+        return 0;
+    }
+    switch (n) {
+    case 2:
+        wg_gemv_q4_rows4_n<2, 4><<<grid(4), 256, 0, g_stream>>>(wv, scales, xv, xs >> 2, out, os, rows, cols, ngroups, log2group);
+        break;
+    case 3:
+        wg_gemv_q4_rows4_n<3, 4><<<grid(4), 256, 0, g_stream>>>(wv, scales, xv, xs >> 2, out, os, rows, cols, ngroups, log2group);
+        break;
+    default:
+        wg_gemv_q4_rows4_n<4, 4><<<grid(4), 256, 0, g_stream>>>(wv, scales, xv, xs >> 2, out, os, rows, cols, ngroups, log2group);
+        break;
+    }
     return 0;
 }
 

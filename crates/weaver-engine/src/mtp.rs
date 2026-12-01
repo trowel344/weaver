@@ -14,7 +14,8 @@
 //! the reference implementations hand over), and a chained second draft feeds
 //! the head's own normed output back in as `h`. Everything is config-driven: the
 //! layer is loaded by the ordinary layer loader under the `mtp.` prefix, as a
-//! full-attention MoE layer of the target's own geometry.
+//! full-attention layer of the target's own geometry: an MoE layer when the
+//! target has experts, a dense layer when it has none (Qwen3.5-4B/9B).
 //!
 //! The head's routed experts are 4-bit blobs in host RAM (~0.4 GB for 256
 //! experts), quantized at load; its dense part is f32 on the host.
@@ -29,6 +30,9 @@ use crate::expert::{ExpertSource, ExpertWeights, Q4Expert};
 use crate::math::{self, W};
 use crate::model::{ForwardOpts, Model};
 use crate::weights::{self, Shards};
+
+/// ns in the head's step: `[projection, device stack]` (diagnostic).
+pub static STEP_NS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The MTP head's routed experts, one layer, 4-bit, in host RAM.
 pub struct MtpExperts {
@@ -141,7 +145,8 @@ impl Mtp {
         if !sh.has("mtp.fc.weight") {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no mtp.fc.weight: not an MTP checkpoint"));
         }
-        // One full-attention MoE layer of the target's geometry.
+        // One full-attention layer of the target's geometry: MoE when the target
+        // has experts, dense when it has none (`is_moe_layer` follows the config).
         let mut cfg = target.clone();
         cfg.n_layers = 1;
         cfg.linear_layers = vec![false];
@@ -149,6 +154,7 @@ impl Mtp {
         cfg.moe_freq = 1;
         let layer = weights::load_layer(&sh, &cfg, 0)?;
         let (h, i) = (cfg.hidden, cfg.moe_intermediate);
+        let dense = cfg.n_experts == 0;
 
         let fc = W::load(sh.get("mtp.fc.weight")?);
         if fc.len() != h * 2 * h {
@@ -159,7 +165,8 @@ impl Mtp {
         let norm = fold(&cfg, sh.get("mtp.norm.weight")?);
 
         // Experts: bf16 in the file, 4-bit blobs here.
-        let layout = Layout::new(h, i, group);
+        // A dense head has no experts: the layout is a placeholder.
+        let layout = if dense { Layout::new(h, 2, group.max(32).next_power_of_two()) } else { Layout::new(h, i, group) };
         let b = layout.blob_bytes();
         let mut blobs = vec![0u8; cfg.n_experts * b];
         for e in 0..cfg.n_experts {
@@ -190,14 +197,43 @@ impl Mtp {
     /// Call before the target's expert cache is sized.
     pub fn upload_to_gpu(&mut self) -> usize {
         let mut n = self.stack.upload_to_gpu();
-        if let W::F32(v) = &self.fc {
-            if crate::gpu::upload_bf16(v) {
-                n += 1;
+        match &self.fc {
+            W::F32(v) => {
+                if crate::gpu::upload_bf16(v) {
+                    n += 1;
+                }
             }
+            W::Bf16(v) => {
+                if crate::gpu::upload_bf16_raw(v) {
+                    n += 1;
+                }
+            }
+            _ => {}
         }
-        if std::env::var("WEAVER_MTP_EXPERTS_GPU").map(|v| v != "0").unwrap_or(true) && self.experts.upload() {
+        if self.experts.n_experts > 0
+            && std::env::var("WEAVER_MTP_EXPERTS_GPU").map(|v| v != "0").unwrap_or(true)
+            && self.experts.upload()
+        {
             n += self.experts.n_experts;
         }
+        n
+    }
+
+    /// Whether the head's layer is dense (the target has no experts).
+    pub fn is_dense(&self) -> bool {
+        self.experts.n_experts == 0
+    }
+
+    /// Move a dense head's projections to 4 bits on the card (`WEAVER_MTP_Q4=0`
+    /// keeps bf16). The draft only has to be right often, not exact, and its
+    /// layer is read once per drafted token: at 4 bits that is ~0.12 GB against
+    /// ~0.44 GB for the 9B's head. Call after [`Self::upload_to_gpu`]. Returns
+    /// the number of tensors registered.
+    pub fn shed_to_q4(&mut self) -> usize {
+        if std::env::var("WEAVER_MTP_Q4").map(|v| v == "0").unwrap_or(false) {
+            return 0;
+        }
+        let (n, _) = self.stack.shed_dense_to_q4();
         n
     }
 
@@ -237,8 +273,34 @@ impl Mtp {
     pub fn step(&mut self, embed: &W, head: &W, next: &[u32], h: &[f32], want_logits: bool) -> (Vec<f32>, Vec<Vec<f32>>) {
         let n = next.len();
         let hd = self.hidden;
+        {
+            let fc = &self.fc;
+            if n <= crate::devdec::VERIFY_MAX && std::env::var_os("WEAVER_MTP_HOSTFC").is_none() {
+                let mut cat = vec![0.0f32; n * 2 * hd];
+                for r in 0..n {
+                    let row = &mut cat[r * 2 * hd..(r + 1) * 2 * hd];
+                    let (e, hh) = row.split_at_mut(hd);
+                    embed.row_into(next[r] as usize, hd, e);
+                    math::rmsnorm(e, &self.pre_e, self.eps);
+                    hh.copy_from_slice(&h[r * hd..(r + 1) * hd]);
+                    math::rmsnorm(hh, &self.pre_h, self.eps);
+                }
+                let t0 = std::time::Instant::now();
+                if let Some((logits, mut y)) = self.stack.forward_cat_dev(&cat, fc, head, want_logits, &mut self.experts) {
+                    STEP_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    for r in 0..n {
+                        math::rmsnorm(&mut y[r * hd..(r + 1) * hd], &self.norm, self.eps);
+                    }
+                    return (y, logits);
+                }
+            }
+        }
+        let t0 = std::time::Instant::now();
         let z = self.project(embed, next, h);
+        STEP_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
         if let Some((logits, mut y)) = self.stack.forward_vecs_dev(&z, head, want_logits, &mut self.experts) {
+            STEP_NS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             for r in 0..n {
                 math::rmsnorm(&mut y[r * hd..(r + 1) * hd], &self.norm, self.eps);
             }
@@ -266,6 +328,20 @@ impl Mtp {
         let hd = self.hidden;
         assert_eq!(h.len(), n * hd);
         let mut z = vec![0.0f32; n * hd];
+        if n > 1 {
+            // A prefill chunk: one matmul instead of a matvec per row.
+            let mut cat = vec![0.0f32; n * 2 * hd];
+            for r in 0..n {
+                let row = &mut cat[r * 2 * hd..(r + 1) * 2 * hd];
+                let (e, hh) = row.split_at_mut(hd);
+                embed.row_into(next[r] as usize, hd, e);
+                math::rmsnorm(e, &self.pre_e, self.eps);
+                hh.copy_from_slice(&h[r * hd..(r + 1) * hd]);
+                math::rmsnorm(hh, &self.pre_h, self.eps);
+            }
+            math::matmul_w(&self.fc, hd, 2 * hd, &cat, n, None, &mut z);
+            return z;
+        }
         let mut cat = vec![0.0f32; 2 * hd];
         for r in 0..n {
             let (e, hh) = cat.split_at_mut(hd);

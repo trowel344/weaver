@@ -342,10 +342,23 @@ pub enum VerifyInput<'a> {
     Tokens(&'a [u32]),
     /// `[n x hidden]`.
     Vecs(&'a [f32]),
+    /// The MTP head's `[embedding ; hidden]` rows and its `fc` weight.
+    Cat { cat: &'a [f32], fc: &'a W },
 }
 
 /// Most rows one device verification carries.
 pub const VERIFY_MAX: usize = 4;
+
+/// `WEAVER_VPROF=1` stage times of the batched verify, ns:
+/// `[projections, attention rows, GatedDeltaNet rows, dense MLP, head]`.
+#[cfg(cuda)]
+pub fn vprof() -> [u64; 5] {
+    std::array::from_fn(|i| imp::verify::VPROF[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+#[cfg(not(cuda))]
+pub fn vprof() -> [u64; 5] {
+    [0; 5]
+}
 
 static VERIFIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -393,6 +406,7 @@ impl DevDecode {
             let inp = match input {
                 VerifyInput::Tokens(t) => imp::verify::Input::Tokens(t),
                 VerifyInput::Vecs(x) => imp::verify::Input::Vecs(x),
+                VerifyInput::Cat { cat, fc } => imp::verify::Input::Cat { cat, fc },
             };
             match imp::verify::run(eng, ver, parts, inp, want_logits, experts) {
                 Some(r) => {

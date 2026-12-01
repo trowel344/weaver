@@ -1526,3 +1526,57 @@ FMA per output per 32 columns) is ALU-bound, ~4x the mma time. Not tried: group
 scales of 64+ on the activation side with int32 accumulation across groups when the
 weight group is also 128 (halves the epilogue, costs outlier resolution); a weight
 side int8 with a row scale (inexact: rejected).
+
+### 2026-12-01: MTP self-speculation pays on a dense model that is resident in VRAM
+
+The 35B's MTP lost because its decode was drive-bound and a k-row verify read k times
+the experts (see "MTP status: parked" above). A dense model on the card is the other
+case: decode streams the weights from VRAM, and a verify of 2 rows reads them once.
+The checkpoints' own one-layer **dense** `mtp.*` head (Qwen3.5-4B, Ornith-1.5-9B) now
+drafts for the target, greedy-exact: the output is the plain greedy sequence token for
+token (checked at every k and context below, and by `tests/mtp_dense.rs` on the 4B).
+
+What it took, because the existing device verify did not win on its own: it ran each
+row through every projection separately (k+1 reads of the weights). The dense verify now
+batches the projections across rows with a new 4-bit GEMV that reads each weight once
+for 2-4 vectors and is **bit-identical** per vector to the single-row kernel
+(`wg_gemv_q4_rows4_n`, `bench_gemvn` checks every output bit); only the position-
+dependent parts (rope, attention, the GatedDeltaNet step) stay per row. The head's
+`fc` runs on the card (the host matvec was 3 ms of every ~3.5 ms draft step), and the
+head's projections sit at 4 bits. `WEAVER_MTP=k` turns it on in `weaver chat` and
+`serve`, for turns at `--temp 0` only (the accept rule is the greedy one).
+
+`bench_mtp_dense`, back to back in one process, real prose (markdown docs), 192 new
+tokens (128 at short context), 4-bit weights, 8-bit KV:
+
+| model | context | plain tok/s | k=1 | k=2 | k=3 | tokens/verify (k=1/2/3) | output |
+|---|---|---|---|---|---|---|---|
+| 4B | 64 | 77.5 | **88.1 (+14%)** | 75.1 | 63.4 | 1.74 / 2.23 / 2.35 | identical |
+| 4B | 32k | 61.9 | **66.7 (+8%)** | 59.1 | - | 1.79 / 2.40 | identical |
+| 9B | 64 | 47.8 | **56.6 (+19%)** | 49.9 | 44.1 | 1.83 / 2.40 / 2.71 | identical |
+| 9B | 32k | 41.9 | **47.7 (+14%)** | 41.9 | - | 1.90 / 2.53 | identical |
+| 9B | 90k | 35.6 | **37.9 (+6.5%)** | - | - | 1.89 | identical |
+
+Through `weaver --prompt ... --temp 0 --max 300` (4B, short): 75.5 tok/s plain, 87.3
+with `WEAVER_MTP=1`, 74.3 with `WEAVER_MTP=2`; the three answers are byte-identical.
+
+Why k=1 and why the gain shrinks with context. The head is right 74-83% of the time
+at depth 1 on the 4B/9B (0.89-0.90 on the 9B at 32k-90k), but the depth-2 and depth-3 drafts
+fall off, and a verify of n rows is not n times cheaper than n steps here: the
+batched kernel costs 1.3x one row at n=2 and 2.3-2.5x at n=4 (the GEMV is ALU/issue
+bound, not bandwidth bound; at n=1 it reaches ~220 GB/s of the card's 272), so k=2 and
+k=3 break even or lose. The attention of each verified row still reads the whole KV
+(unbatched), so the 2-row verify costs 1.4x a step at 32k and 1.5x at 90k, and the
+draft's own attention grows with context as well. A kernel that attends the verify rows
+to a shared KV read is the lever for long context (est. +25% at 90k instead of +6.5%);
+not built.
+
+VRAM cost on the 9B: the head's 4-bit weights ~170 MiB, its KV mirror 2 KiB per token
+(0.18 GB at 90k, 0.26 GB at 131k), plus ~25 MiB of verify buffers; the head's 0.4 GB of
+host weights is released after registration. The 120k+ decode that peaked at 6.8 GB
+therefore needs ~7.2 GB with MTP: tight on the 8 GiB card when anything else holds VRAM.
+
+**Recommended:** `WEAVER_MTP=1` for greedy dense serving (agents with `temperature: 0`),
+off by default (sampled turns do not use it). Not done: sampled speculation (rejection
+rule; the plain sampler already sorts the 248k vocabulary per token, which would be paid
+per verified row), a multi-query attention kernel, on-device argmax for the draft.
