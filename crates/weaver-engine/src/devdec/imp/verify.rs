@@ -40,6 +40,10 @@ pub enum Input<'a> {
     Tokens(&'a [u32]),
     /// `[n x hidden]`.
     Vecs(&'a [f32]),
+    /// `[n x 2*hidden]` rows `[embedding ; hidden state]`, already normed: the
+    /// MTP head's `fc` projection (`hidden x 2*hidden`, `fc` its host f32
+    /// weight, mirrored on the card) runs on the card into the stack's input.
+    Cat { cat: &'a [f32], fc: &'a crate::math::W },
 }
 
 /// What a verification produced: per-row logits (when asked for) and the
@@ -78,16 +82,293 @@ pub struct Verify {
     snap_of: Vec<Option<(u64, u64)>>,
     /// Rows of the last verification, for [`rollback`].
     last_rows: usize,
+    /// Row-batched buffers, when every layer's MLP is dense: the verification
+    /// then reads each weight once for all its rows ([`dense_layers`]).
+    dense: Option<DenseBufs>,
+    /// Staging for [`Input::Cat`]: device rows, and their offset in `pin_in`.
+    cat_dev: u64,
+    in_cat: usize,
+}
+
+/// `NMAX` rows of one buffer, `stride` floats apart.
+#[derive(Clone, Copy)]
+struct RowBuf {
+    base: u64,
+    stride: usize,
+}
+
+impl RowBuf {
+    fn at(&self, r: usize) -> u64 {
+        self.base + (r * self.stride * 4) as u64
+    }
+}
+
+/// The activation buffers of a row-batched verification (one set per row).
+#[derive(Clone, Copy)]
+struct DenseBufs {
+    arena: u64,
+    q: RowBuf,
+    k: RowBuf,
+    v: RowBuf,
+    att: RowBuf,
+    y: RowBuf,
+    mixed: RowBuf,
+    z: RowBuf,
+    gdn: RowBuf,
+    gu: RowBuf,
+    h: RowBuf,
+    b: RowBuf,
+    a: RowBuf,
+    /// `NMAX * max(cols)` floats, for permuted inputs.
+    scratch: u64,
 }
 
 impl Drop for Verify {
     fn drop(&mut self) {
         dev::sync();
         crate::gpu::free_ptr(self.arena);
+        if let Some(d) = self.dense {
+            crate::gpu::free_ptr(d.arena);
+        }
+        if self.cat_dev != 0 {
+            crate::gpu::free_ptr(self.cat_dev);
+        }
         for p in self.snaps.drain(..) {
             crate::gpu::free_ptr(p);
         }
     }
+}
+
+impl DenseBufs {
+    /// Buffers for a stack whose every MLP is dense; `None` otherwise (or when
+    /// the card has no room, in which case the row-by-row path runs).
+    fn new(eng: &Engine, cfg: &crate::cfg::ArchConfig) -> Option<DenseBufs> {
+        if std::env::var("WEAVER_VERIFY_BATCH").map(|v| v == "0").unwrap_or(false) {
+            return None;
+        }
+        let mut inter = 0usize;
+        for l in &eng.layers {
+            match &l.mlp {
+                MlpDev::Dense(d) => inter = inter.max(d.inter),
+                _ => return None,
+            }
+        }
+        let hidden = eng.hidden;
+        let stride = if cfg.attn_output_gate { 2 * cfg.head_dim } else { cfg.head_dim };
+        let (qw, kd, qd) = (cfg.n_heads * stride, cfg.n_kv_heads * cfg.head_dim, cfg.n_heads * cfg.head_dim);
+        let vd = cfg.lin_v_heads * cfg.lin_v_dim;
+        let nvh = cfg.lin_v_heads;
+        let al = |n: usize| n.max(1).div_ceil(64) * 64;
+        let sizes = [
+            al(qw),
+            al(kd),
+            al(kd),
+            al(qd),
+            hidden,
+            al(eng.conv_dim),
+            al(vd),
+            al(vd),
+            al(2 * inter),
+            al(inter),
+            al(nvh),
+            al(nvh),
+        ];
+        let scratch_n = NMAX * [hidden, qd, vd, inter].into_iter().max().unwrap_or(hidden);
+        let total: usize = sizes.iter().map(|&n| n * NMAX).sum::<usize>() + scratch_n;
+        let arena = crate::gpu::alloc(total * 4)?;
+        let mut at = 0usize;
+        let mut mk = |stride: usize| {
+            let r = RowBuf { base: arena + (at * 4) as u64, stride };
+            at += stride * NMAX;
+            r
+        };
+        let q = mk(sizes[0]);
+        let k = mk(sizes[1]);
+        let v = mk(sizes[2]);
+        let att = mk(sizes[3]);
+        let y = mk(sizes[4]);
+        let mixed = mk(sizes[5]);
+        let z = mk(sizes[6]);
+        let gdn = mk(sizes[7]);
+        let gu = mk(sizes[8]);
+        let h = mk(sizes[9]);
+        let b = mk(sizes[10]);
+        let a = mk(sizes[11]);
+        let scratch = arena + (at * 4) as u64;
+        Some(DenseBufs { arena, q, k, v, att, y, mixed, z, gdn, gu, h, b, a, scratch })
+    }
+}
+
+/// `WEAVER_VPROF=1`: ns per stage of the batched verify (a sync after each, so
+/// the sum exceeds an unprofiled run). 0 proj, 1 gqa rows, 2 gdn rows, 3 mlp small, 4 head.
+pub static VPROF: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn vprof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WEAVER_VPROF").is_some())
+}
+
+/// Every layer for `n` rows, with each projection reading its weights once for
+/// all rows. Per row, in order: the position-dependent parts (rope, the
+/// attention's own append and read, the recurrent step); across rows: the
+/// projections. Each projection's output for a row is bit-identical to the
+/// single-row step's ([`dev::gemv_n`]), and so is everything else, so a
+/// verified row computes exactly what a decode step of that row would.
+fn dense_layers(
+    eng: &Engine,
+    v: &Verify,
+    d: DenseBufs,
+    cfg: &crate::cfg::ArchConfig,
+    cache: &mut crate::attn::KvCache,
+    n: usize,
+) -> Option<()> {
+    let hidden = eng.hidden;
+    let (half, conv_dim, taps) = (eng.rope_half, eng.conv_dim, eng.taps);
+    let eps = cfg.rms_eps;
+    let (nh, nkv, hd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+    let stride = if cfg.attn_output_gate { 2 * hd } else { hd };
+    let (qw, kd, qd) = (nh * stride, nkv * hd, nh * hd);
+    let group = if nkv > 0 { nh / nkv } else { 1 };
+    let inv = cfg.rope_attn_factor() / (hd.max(1) as f32).sqrt();
+    let (nkh, dk, nvh, dv) = (cfg.lin_k_heads, cfg.lin_k_dim, cfg.lin_v_heads, cfg.lin_v_dim);
+    let vd = nvh * dv;
+    let sc = d.scratch;
+    let row = |base: u64, r: usize| base + (r * hidden * 4) as u64;
+    let cs_of = |r: usize| v.cs + (r * v.rot * 4) as u64;
+    let gm = |w: DevW, rows: usize, cols: usize, x: RowBuf, out: RowBuf| {
+        dev::gemv_n(w, rows, cols, x.base, x.stride, out.base, out.stride, n, sc)
+    };
+    let nrm = RowBuf { base: v.ns, stride: hidden };
+    let prof = vprof();
+    let mut t = std::time::Instant::now();
+    let mut lap = |k: usize| {
+        if prof {
+            dev::sync();
+            VPROF[k].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            t = std::time::Instant::now();
+        }
+    };
+    for (i, ld) in eng.layers.iter().enumerate() {
+        if !dev::rmsnorm(v.xs, v.ns, ld.input_norm, hidden, n, hidden, eps) {
+            return None;
+        }
+        match &ld.attn {
+            AttnDev::Gqa(g) => {
+                let c = &cache.layers[i];
+                let base = c.len;
+                let mut ok = gm(g.q, qw, hidden, nrm, d.q) && gm(g.k, kd, hidden, nrm, d.k) && gm(g.v, kd, hidden, nrm, d.v);
+                lap(0);
+                for r in 0..n {
+                    let (q, k, vv) = (d.q.at(r), d.k.at(r), d.v.at(r));
+                    ok = ok
+                        && g.q_b.map_or(true, |bb| dev::bias(q, bb, qw))
+                        && g.k_b.map_or(true, |bb| dev::bias(k, bb, kd))
+                        && g.v_b.map_or(true, |bb| dev::bias(vv, bb, kd))
+                        && match g.q_norm {
+                            Some((w, true)) => dev::rmsnorm(q, q, w, hd, nh, stride, eps),
+                            Some((w, false)) => dev::rmsnorm(q, q, w, qd, 1, qd, eps),
+                            None => true,
+                        }
+                        && match g.k_norm {
+                            Some((w, true)) => dev::rmsnorm(k, k, w, hd, nkv, hd, eps),
+                            Some((w, false)) => dev::rmsnorm(k, k, w, kd, 1, kd, eps),
+                            None => true,
+                        };
+                    if half > 0 {
+                        ok = ok && dev::rope(q, nh, stride, cs_of(r), half) && dev::rope(k, nkv, hd, cs_of(r), half);
+                    }
+                }
+                if !ok {
+                    return None;
+                }
+                for r in 0..n {
+                    let (q, k, vv) = (d.q.at(r), d.k.at(r), d.v.at(r));
+                    let kv = if r == 0 {
+                        crate::gpu::kv_decode_append(g.key, c.epoch, nkv, hd, base, k, vv, &c.k, &c.v, c.stable)?
+                    } else {
+                        crate::gpu::kv_decode_append_next(g.key, c.epoch, nkv, hd, base + r, k, vv)?
+                    };
+                    if kv.width == crate::attn::KvWidth::I8 && !dev::rotq(q, nh, stride, hd) {
+                        return None;
+                    }
+                    let at = v.out_kv + r * v.kv_row + g.kv_at;
+                    if !(dev::attn(q, &kv, nkv, group, hd, stride, inv, cfg.attn_output_gate, d.att.at(r))
+                        && dev::d2h(&v.pin_out, at, k, kd)
+                        && dev::d2h(&v.pin_out, at + kd, vv, kd))
+                    {
+                        return None;
+                    }
+                }
+                lap(1);
+                if !(gm(g.o, hidden, qd, d.att, d.y) && dev::axpy(v.xs, d.y.base, 1.0, n * hidden)) {
+                    return None;
+                }
+                lap(0);
+            }
+            AttnDev::Gdn(g) => {
+                let split = super::super::r2() && dk % 8 == 0 && dk / 8 <= 32 && dk <= 256;
+                if !(gm(g.in_qkv, conv_dim, hidden, nrm, d.mixed) && gm(g.in_z, vd, hidden, nrm, d.z)) {
+                    return None;
+                }
+                lap(0);
+                for r in 0..n {
+                    let mixed = d.mixed.at(r);
+                    let ba = match (g.in_b, g.in_a) {
+                        (DevW::Bf16(wb), DevW::Bf16(wa)) if split => dev::GdnBa::Weights { wb, wa, xn: row(v.ns, r) },
+                        _ => {
+                            if !(dev::gemv(g.in_b, nvh, hidden, row(v.ns, r), d.b.at(r), sc)
+                                && dev::gemv(g.in_a, nvh, hidden, row(v.ns, r), d.a.at(r), sc))
+                            {
+                                return None;
+                            }
+                            dev::GdnBa::Vectors { b: d.b.at(r), a: d.a.at(r) }
+                        }
+                    };
+                    let mut ok = dev::gdn_conv(mixed, g.hist, g.conv_w, conv_dim, taps);
+                    ok = ok
+                        && if split {
+                            dev::gdn_step2(mixed, ba, hidden, g.a_log, g.dt_bias, g.state, d.gdn.at(r), nkh, dk, nvh, dv)
+                                && dev::gated_norm(d.gdn.at(r), d.z.at(r), g.norm, nvh, dv, eps)
+                        } else {
+                            dev::gdn_step(
+                                mixed, d.z.at(r), d.b.at(r), d.a.at(r), g.a_log, g.dt_bias, g.norm, g.state,
+                                d.gdn.at(r), nkh, dk, nvh, dv, eps,
+                            )
+                        };
+                    if ok && r + 1 < n {
+                        let Some((hs, ss)) = v.snap_of[i] else { return None };
+                        let hn = eng.hist_len;
+                        ok = (hn == 0 || dev::copy(hs + (r * hn * 4) as u64, g.hist, hn))
+                            && dev::copy(ss + (r * eng.state_len * 4) as u64, g.state, eng.state_len);
+                    }
+                    if !ok {
+                        return None;
+                    }
+                }
+                lap(2);
+                if !(gm(g.out, hidden, vd, d.gdn, d.y) && dev::axpy(v.xs, d.y.base, 1.0, n * hidden)) {
+                    return None;
+                }
+                lap(0);
+            }
+        }
+        // The MLP, every row at once.
+        let MlpDev::Dense(m) = &ld.mlp else { return None };
+        let inter = m.inter;
+        if !dev::rmsnorm(v.xs, v.ns, ld.post_norm, hidden, n, hidden, eps) {
+            return None;
+        }
+        let up = RowBuf { base: d.gu.base + (inter * 4) as u64, stride: d.gu.stride };
+        let mut ok = gm(m.gate, inter, hidden, nrm, d.gu) && gm(m.up, inter, hidden, nrm, up);
+        for r in 0..n {
+            ok = ok && dev::silu_mul(d.gu.at(r), up.at(r), d.h.at(r), inter);
+        }
+        if !(ok && gm(m.down, hidden, inter, d.h, d.y) && dev::axpy(v.xs, d.y.base, 1.0, n * hidden)) {
+            return None;
+        }
+        lap(3);
+    }
+    Some(())
 }
 
 impl Verify {
@@ -142,7 +423,9 @@ impl Verify {
         let top_k = eng.max_m.saturating_sub(1).max(1);
         let in_cs = al(NMAX * hidden);
         let in_fall = in_cs + al(NMAX * rot);
-        let pin_in = Pinned::new(in_fall + NMAX * top_k * hidden);
+        let in_cat = in_fall + NMAX * top_k * hidden;
+        let pin_in = Pinned::new(in_cat + NMAX * 2 * hidden);
+        let cat_dev = crate::gpu::alloc(NMAX * 2 * hidden * 4).unwrap_or(0);
         let out_rl = 0;
         let out_norm = al(NMAX * n_e);
         let out_kv = out_norm + al(NMAX * hidden);
@@ -159,6 +442,7 @@ impl Verify {
             }
             return None;
         };
+        let dense = DenseBufs::new(eng, cfg);
         Some(Verify {
             key: (eng.layers_at, eng.sig),
             arena,
@@ -184,6 +468,9 @@ impl Verify {
             ptr_row,
             snap_of,
             last_rows: 0,
+            dense,
+            cat_dev,
+            in_cat,
         })
     }
 
@@ -236,6 +523,7 @@ pub fn run(
     let n = match input {
         Input::Tokens(t) => t.len(),
         Input::Vecs(x) => x.len() / hidden,
+        Input::Cat { cat, .. } => cat.len() / (2 * hidden),
     };
     if n == 0 || n > NMAX {
         return None;
@@ -282,6 +570,7 @@ pub fn run(
                 embed.row_into(t[r] as usize, hidden, dst);
             }
             Input::Vecs(x) => dst.copy_from_slice(&x[r * hidden..(r + 1) * hidden]),
+            Input::Cat { .. } => {}
         }
         ok &= dev::h2d(rb(r).x, &v.pin_in, r * hidden, hidden);
         if let (Some(p), true) = (pos, half > 0) {
@@ -303,6 +592,23 @@ pub fn run(
     if !ok {
         return None;
     }
+    if let Input::Cat { cat, fc } = input {
+        let fcw = match fc {
+            crate::math::W::F32(w) => dev::weight_f32(w, hidden, 2 * hidden)?,
+            crate::math::W::Bf16(w) => dev::weight_bf16(w, hidden, 2 * hidden)?,
+            _ => return None,
+        };
+        if v.cat_dev == 0 {
+            return None;
+        }
+        let at = v.in_cat;
+        v.pin_in.as_mut_slice()[at..at + cat.len()].copy_from_slice(cat);
+        if !(dev::h2d(v.cat_dev, &v.pin_in, at, cat.len())
+            && dev::gemv_n(fcw, hidden, 2 * hidden, v.cat_dev, 2 * hidden, v.xs, hidden, n, 0))
+        {
+            return None;
+        }
+    }
 
     let dense = |d: &DenseDev, bb: Bufs, out: u64| -> bool {
         let inter = d.inter;
@@ -316,7 +622,14 @@ pub fn run(
     let mut mk = super::Marks::new(false);
     let nl = eng.layers.len();
     let mut gqa_seen = 0usize;
+    let batched = v.dense;
+    if let Some(d) = batched {
+        dense_layers(eng, v, d, cfg, cache, n)?;
+    }
     for i in 0..nl {
+        if batched.is_some() {
+            break;
+        }
         let ld = &eng.layers[i];
         // ---- the mixer, row by row ----
         for r in 0..n {
@@ -603,7 +916,25 @@ pub fn run(
 
     // ---- the head, and the residual stream for the draft ----
     let mut ok = true;
+    if batched.is_some() && want_logits {
+        let th = std::time::Instant::now();
+        let d = batched.unwrap();
+        ok = dev::rmsnorm(v.xs, v.ns, eng.final_norm, hidden, n, hidden, eps)
+            && dev::gemv_n(eng.head, vocab, hidden, v.ns, hidden, v.logits, vocab, n, d.scratch);
+        for r in 0..n {
+            ok = ok
+                && dev::d2h(&v.pin_out, v.out_res + r * hidden, rb(r).x, hidden)
+                && dev::d2h(&v.pin_out, v.out_logits + r * vocab, row(v.logits, r, vocab), vocab);
+        }
+        if vprof() {
+            dev::sync();
+            VPROF[4].fetch_add(th.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     for r in 0..n {
+        if batched.is_some() && want_logits {
+            break;
+        }
         let br = rb(r);
         ok = ok && dev::d2h(&v.pin_out, v.out_res + r * hidden, br.x, hidden);
         if want_logits {

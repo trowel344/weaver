@@ -37,6 +37,7 @@ use crate::gen::{resume_prefix, sample, GenConfig, Rng};
 use crate::gpu;
 use crate::loopedtrans::{LoopConfig, LoopModel, LoopState};
 use crate::model::Model;
+use crate::mtpdec::{MtpDecoder, SpecFeed};
 use crate::tokenizer::Tokenizer;
 use weaver_pager::q4;
 use weaver_pager::store::Container;
@@ -366,6 +367,9 @@ struct Session {
     /// A depth-mixed (Inkling 2) checkpoint, which has its own decoder.
     ink: Option<InkChat>,
     experts: Box<dyn ExpertSource>,
+    /// `WEAVER_MTP=k`: the model's own MTP head drafts and the model verifies
+    /// (greedy only; a dense model on the card).
+    mtp: Option<MtpDecoder>,
     tk: Tokenizer,
     name: String,
     system: String,
@@ -915,7 +919,7 @@ impl Session {
         // plain `weaver` resolves the 0.5B through `detect_model`, and looking
         // for the tokenizer under `.` failed after the weights were already in
         // RAM. Same for a packed model paired by discovery without `--dense`.
-        let tokenizer_dir = opts.tokenizer.clone().or(model_dir);
+        let tokenizer_dir = opts.tokenizer.clone().or(model_dir.clone());
         let tk = Tokenizer::open(tokenizer_dir.as_deref().unwrap_or(Path::new(".")))
             .map_err(|e| format!("tokenizer: {e}"))?;
 
@@ -960,10 +964,22 @@ impl Session {
             note!("  /help for commands; /quit or Ctrl-D to exit");
         }
 
+        let mut model = model;
+        let mut mtp = None;
+        if let (Some(k), true, Some(dir)) = (MtpDecoder::env_k(), use_gpu && gpu::resident() > 0, model_dir.as_deref()) {
+            match crate::mtpdec::attach(&mut model, dir, k) {
+                Ok(d) => {
+                    note!("  mtp: self-speculation k={k} (greedy turns, --temp 0)");
+                    mtp = Some(d);
+                }
+                Err(e) => note!("  mtp: not used ({e})"),
+            }
+        }
         Ok(Session {
             model: Some(model),
             ink: None,
             experts,
+            mtp,
             tk,
             name: name.clone(),
             system: opts.system.clone(),
@@ -1022,6 +1038,7 @@ impl Session {
         Ok(Session {
             model: None,
             ink: Some(InkChat { model, state, fed: Vec::new() }),
+            mtp: None,
             experts: Box::new(NoExperts),
             tk,
             name,
@@ -1046,6 +1063,9 @@ impl Session {
         self.cache = None;
         if let Some(m) = self.model.as_mut() {
             m.reset();
+        }
+        if let Some(d) = self.mtp.as_mut() {
+            d.reset();
         }
         if let Some(ink) = self.ink.as_mut() {
             ink.state = ink.model.new_state(self.max_ctx);
@@ -1155,7 +1175,12 @@ impl Session {
         let model = self.model.as_mut().expect("general model");
         let resumed = resume_prefix(model, &ids, resume);
         let t0 = Instant::now();
-        let mut logits = model.forward(&ids[resumed..], self.experts.as_mut());
+        let use_mtp = self.mtp.is_some() && self.temperature <= 0.0 && resumed < ids.len();
+        let mut feed = SpecFeed::default();
+        let mut logits = match self.mtp.as_mut() {
+            Some(d) if use_mtp => d.prefill(model, self.experts.as_mut(), &ids[resumed..]),
+            _ => model.forward(&ids[resumed..], self.experts.as_mut()),
+        };
         let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_first = Instant::now();
 
@@ -1177,7 +1202,10 @@ impl Session {
                 stopped = true;
                 break;
             }
-            let tok = sample(&logits, &cfg, &mut rng);
+            let tok = match (use_mtp, step) {
+                (true, 1..) => feed.pop().expect("a block token"),
+                _ => sample(&logits, &cfg, &mut rng),
+            };
             gen_ids.push(tok);
             if self.tk.eos.contains(&tok) {
                 break;
@@ -1211,7 +1239,15 @@ impl Session {
             if step + 1 == max_new {
                 break;
             }
-            logits = self.model.as_mut().expect("general model").forward(&[tok], self.experts.as_mut());
+            if use_mtp {
+                let (d, m) = (self.mtp.as_mut().unwrap(), self.model.as_mut().unwrap());
+                feed.refill(d, m, self.experts.as_mut(), tok);
+            } else {
+                logits = self.model.as_mut().expect("general model").forward(&[tok], self.experts.as_mut());
+            }
+        }
+        if use_mtp {
+            feed.finish(self.mtp.as_mut().unwrap(), self.model.as_mut().unwrap());
         }
         splitter.finish(on_text);
 

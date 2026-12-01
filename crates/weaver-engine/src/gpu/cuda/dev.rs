@@ -152,6 +152,54 @@ pub fn gemv(w: DevW, rows: usize, cols: usize, x: u64, out: u64, scratch: u64) -
     }
 }
 
+/// `n` vectors against one weight: `out_r = W x_r`, `x_r` at `x + r * xs` and
+/// `out_r` at `out + r * os` (floats; both multiples of 4 for the batched
+/// kernel). A 4-bit weight of a supported shape reads its bytes once for all `n`
+/// vectors, each output bit-identical to [`gemv`]'s; anything else runs the
+/// vectors one at a time. `scratch` must hold `n * cols` floats (a permuted
+/// payload gathers each vector into it first).
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_n(w: DevW, rows: usize, cols: usize, x: u64, xs: usize, out: u64, os: usize, n: usize, scratch: u64) -> bool {
+    if n == 1 {
+        return gemv(w, rows, cols, x, out, scratch);
+    }
+    if let DevW::Q4 { q, s, group, perm } = w {
+        let (xin, xstride) = if perm != 0 {
+            for r in 0..n {
+                let ok = unsafe {
+                    wg_d_gather(f(x + (r * xs * 4) as u64), perm as *const u16, f(scratch + (r * cols * 4) as u64), cols as i32)
+                };
+                if ok != 0 {
+                    return false;
+                }
+            }
+            (scratch, cols)
+        } else {
+            (x, xs)
+        };
+        let rc = unsafe {
+            wg_d_gemv_q4_n(
+                q as *const u8,
+                s as *const f32,
+                rows as i32,
+                cols as i32,
+                group.trailing_zeros() as i32,
+                f(xin),
+                xstride as i32,
+                f(out),
+                os as i32,
+                n as i32,
+            )
+        };
+        match rc {
+            0 => return true,
+            -2 => {}
+            _ => return false,
+        }
+    }
+    (0..n).all(|r| gemv(w, rows, cols, x + (r * xs * 4) as u64, out + (r * os * 4) as u64, scratch))
+}
+
 /// 4-bit GEMV straight from a pager slot.
 pub fn gemv_q4(q: u64, s: u64, rows: usize, cols: usize, group: usize, x: u64, out: u64) -> bool {
     unsafe {

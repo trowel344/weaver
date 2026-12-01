@@ -47,6 +47,7 @@ pub mod math;
 pub mod model;
 pub mod moe;
 pub mod mtp;
+pub mod mtpdec;
 pub mod par;
 pub mod predict;
 pub mod q4file;

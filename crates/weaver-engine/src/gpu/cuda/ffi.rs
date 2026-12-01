@@ -189,6 +189,18 @@ extern "C" {
         x: *const f32,
         out: *mut f32,
     ) -> i32;
+    pub(crate) fn wg_d_gemv_q4_n(
+        w: *const u8,
+        scales: *const f32,
+        rows: i32,
+        cols: i32,
+        log2group: i32,
+        x: *const f32,
+        xs: i32,
+        out: *mut f32,
+        os: i32,
+        n: i32,
+    ) -> i32;
     pub(crate) fn wg_d_gemv_bf16(w: *const u16, rows: i32, cols: i32, x: *const f32, out: *mut f32) -> i32;
     pub(crate) fn wg_d_gemv_f32(w: *const f32, rows: i32, cols: i32, x: *const f32, out: *mut f32) -> i32;
     pub(crate) fn wg_d_bias(out: *mut f32, bias: *const f32, rows: i32) -> i32;

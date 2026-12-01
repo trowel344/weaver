@@ -1994,6 +1994,13 @@ impl Model {
         true
     }
 
+    /// [`Self::rollback_rows`] again on the same device verification, to a
+    /// shorter prefix (a block cut short after it was rolled back once).
+    pub fn rollback_rows_again(&mut self, rows: usize, keep: usize) -> bool {
+        self.vdev = true;
+        self.rollback_rows(rows, keep)
+    }
+
     /// Undo the tail of a checkpointed verification pass, hybrid models included.
     ///
     /// The last host forward ran `rows` rows with GDN checkpoints on
@@ -2111,6 +2118,31 @@ impl Model {
             cache: &mut self.cache,
         };
         self.dev.verify_rows(parts, crate::devdec::VerifyInput::Vecs(x), want_logits, experts)
+    }
+
+    /// [`Self::forward_vecs_dev`] for the MTP head: `cat` is `[n x 2*hidden]`
+    /// rows of `[normed embedding ; normed hidden state]`, and `fc` (host f32,
+    /// mirrored on the card) projects them on the card.
+    pub fn forward_cat_dev(
+        &mut self,
+        cat: &[f32],
+        fc: &W,
+        head: &W,
+        want_logits: bool,
+        experts: &mut dyn ExpertSource,
+    ) -> Option<(Vec<Vec<f32>>, Vec<f32>)> {
+        if !crate::devdec::enabled() || cat.len() / (2 * self.cfg.hidden) > crate::devdec::VERIFY_MAX {
+            return None;
+        }
+        let parts = crate::devdec::Parts {
+            cfg: &self.cfg,
+            layers: &self.layers,
+            embed: &self.embed,
+            head,
+            norm: &self.norm,
+            cache: &mut self.cache,
+        };
+        self.dev.verify_rows(parts, crate::devdec::VerifyInput::Cat { cat, fc }, want_logits, experts)
     }
 
     /// Build the device engine and the verifier's buffers now, with `head` (or

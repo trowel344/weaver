@@ -1509,11 +1509,23 @@ fn generate(
     let mut sys_snap = if resumed >= sys_len { carried_sys.unwrap_or_default() } else { Vec::new() };
     let mut from = resumed;
     if sys_len > 0 && resumed < sys_len {
-        let _ = model.forward(&ids[resumed..sys_len], sess.experts.as_mut());
+        match sess.mtp.as_mut() {
+            Some(d) if params.temperature <= 0.0 => {
+                d.prefill(model, sess.experts.as_mut(), &ids[resumed..sys_len]);
+            }
+            _ => {
+                let _ = model.forward(&ids[resumed..sys_len], sess.experts.as_mut());
+            }
+        }
         sys_snap = model.recurrent_snapshot();
         from = sys_len;
     }
-    let mut logits = model.forward(&ids[from..], sess.experts.as_mut());
+    let use_mtp = sess.mtp.is_some() && params.temperature <= 0.0 && from < ids.len();
+    let mut feed = crate::mtpdec::SpecFeed::default();
+    let mut logits = match sess.mtp.as_mut() {
+        Some(d) if use_mtp => d.prefill(model, sess.experts.as_mut(), &ids[from..]),
+        _ => model.forward(&ids[from..], sess.experts.as_mut()),
+    };
     let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let cache_prefill = sess.experts.stats();
     let snap = model.recurrent_snapshot();
@@ -1534,7 +1546,10 @@ fn generate(
     let mut alive = true;
 
     for step in 0..params.max_new {
-        let tok = sample(&logits, &cfg, &mut rng);
+        let tok = match (use_mtp, step) {
+            (true, 1..) => feed.pop().expect("a block token"),
+            _ => sample(&logits, &cfg, &mut rng),
+        };
         gen_ids.push(tok);
         if sess.tk.eos.contains(&tok) {
             finish = "stop";
@@ -1576,7 +1591,15 @@ fn generate(
             finish = "length";
             break;
         }
-        logits = sess.model.as_mut().expect("general model").forward(&[tok], sess.experts.as_mut());
+        if use_mtp {
+            let (d, m) = (sess.mtp.as_mut().unwrap(), sess.model.as_mut().unwrap());
+            feed.refill(d, m, sess.experts.as_mut(), tok);
+        } else {
+            logits = sess.model.as_mut().expect("general model").forward(&[tok], sess.experts.as_mut());
+        }
+    }
+    if use_mtp {
+        feed.finish(sess.mtp.as_mut().unwrap(), sess.model.as_mut().unwrap());
     }
     if alive {
         scanner.finish(emit);
