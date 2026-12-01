@@ -1626,3 +1626,33 @@ this box with a normal desktop running, the safe tier is ~3.6 GiB and buys 12.5 
 the 19.5 figure needs ~2.4 GiB more free RAM. The margin fell from 3 GiB to 1.8 because
 the host KV (1 GiB) is allocated after the tier is sized — sizing the tier last would make
 the headroom exact.
+
+### 2026-12-01 (later): one KV read for the verify rows — MTP k=1 now wins at long context
+
+The verify's attention ran once per row, each reading the whole KV. The tensor-core
+decode kernel (`wg_attn_tc_i8_kernel`) already pads a GQA group (4 heads on the 4B/9B)
+to 8 MMA columns, so the 2 rows of a k=1 block fit in one pass: column c is head
+`c % group` of row `c / group`, row r attends to the first `len + r` positions (the
+block's own causal mask is a per-column end position). Each column keeps its own dot
+products, softmax and accumulator, so a row's output is bit-identical to a one-row
+launch with the same slicing; to make the slicing the same for consecutive lengths, the
+kernel now cuts a row into slices of 256 positions (past 128 slices: `ceil(len/128)`
+rounded up to a tile) instead of `ceil(len / ceil(len/256))`, for plain decode too.
+Blocks of 3-4 rows run as pairs. `WEAVER_VERIFY_MQA=0` restores one pass per row.
+Output stays token-for-token the plain greedy sequence (192/192 in every run below,
+`tests/mtp_dense.rs`).
+
+Back to back, one lock hold per model/context, real prose, 192 new tokens:
+
+| model | ctx | plain tok/s | k=1 per-row attn | **k=1 shared KV** | k=2 shared KV | 2-row verify ms |
+|---|---|---|---|---|---|---|
+| 9B | 32k | 43.5 | 45.8 (+5%) | **52.5 (+20%)** | 47.2 (+8%) | 34.9 -> 30.4 |
+| 9B | 90k | 37.3 | 36.5 (-2%) | **42.9 (+15%)** | 33.9 (-9%) | 42.0 -> 35.4 |
+| 4B | 32k | 58.3-65.1 (run to run) | 71.3 | 75.9 | 64.7 | 21.9 -> 20.6 |
+
+(The 4B pair is noisy: its plain runs differ by 10% between the two processes, so
+only the verify time is a like-for-like comparison there. The 9B pairs share a plain
+speed within 0.2%.) k=2 does not win at long context: its 3-row verify is a pair plus a
+single (about 2 steps) and the batched GEMV costs 2.3-2.5x one row at n=4, which this
+change does not touch. k=1 stays the recommendation; at 90k it went from +6.5% to
++15% on the 9B.
