@@ -7,6 +7,8 @@ what actually passes.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-02
+
 ### Added
 
 - **One-line install.** `install.sh` (`curl -fsSL …/install.sh | sh`) picks the CUDA
@@ -20,27 +22,6 @@ what actually passes.
   packed for the pager afterwards (`--recover` for GPTQ sources) and its source
   removed unless `--keep-source` is given. It shells out to `curl`; the workspace still
   has no dependencies. Loading a model never touches the network.
-
-### Changed
-
-- **The CUDA runtime is linked statically** when the toolkit ships
-  `libcudart_static.a`, so a binary needs only the NVIDIA driver.
-  `WEAVER_CUDART=dynamic` restores the shared library.
-- **`WEAVER_CUDA_ARCHS`** builds for several GPU generations (`80,86,89,90`; the last
-  also embeds PTX). The default stays `sm_89`. A GPU older than `sm_80` is now
-  refused at initialisation, so the engine takes the CPU path instead of failing at
-  its first kernel launch.
-
-### Fixed
-
-- Qwen2/3-MoE checkpoints with `decoder_sparse_step > 1` or `mlp_only_layers` treated
-  every layer as sparse; the engine and `pack_q4` now follow the config's schedule.
-  `pack_q4` also no longer panics on the dense layers of DeepSeek-style models
-  (`first_k_dense_replace`): their container blobs are left empty.
-
-## [0.3.0] — 2026-12-02
-
-### Added
 
 - **An exclusive host-RAM expert tier, now the default tier mode.** An expert evicted
   from VRAM moves into RAM (copied off the decode path by a reader thread) and its RAM
@@ -130,6 +111,13 @@ what actually passes.
   4.97 ms/token. A tied checkpoint's separate head payload is uploaded with the
   rest, so its logits run on the card, and the payload's device bytes are now
   reported (294 MiB of the 295 MiB file's 169 projections on the 0.5B fixture).
+- **The CUDA runtime is linked statically** when the toolkit ships
+  `libcudart_static.a`, so a binary needs only the NVIDIA driver.
+  `WEAVER_CUDART=dynamic` restores the shared library.
+- **`WEAVER_CUDA_ARCHS`** builds for several GPU generations (`80,86,89,90`; the last
+  also embeds PTX). The default stays `sm_89`. A GPU older than `sm_80` is now
+  refused at initialisation, so the engine takes the CPU path instead of failing at
+  its first kernel launch.
 
 ### Fixed
 
@@ -180,6 +168,11 @@ what actually passes.
   could also reuse slots whose grouped kernels were still queued — the copy
   stream has no ordering against the compute stream — and now waits for the
   chunk before the next one claims slots.
+
+- Qwen2/3-MoE checkpoints with `decoder_sparse_step > 1` or `mlp_only_layers` treated
+  every layer as sparse; the engine and `pack_q4` now follow the config's schedule.
+  `pack_q4` also no longer panics on the dense layers of DeepSeek-style models
+  (`first_k_dense_replace`): their container blobs are left empty.
 
 ## [0.2.0] — 2026-11-28
 

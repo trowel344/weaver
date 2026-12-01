@@ -32,6 +32,12 @@ if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
   git clone https://github.com/$REPO && cd weaver && cargo install --path crates/weaver-engine --bin weaver --bin pack_q4"
 fi
 
+# The binaries are built for x86-64-v3 (AVX2 and FMA, Intel Haswell / AMD Zen and later).
+if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+    die "this CPU has no AVX2, which the prebuilt binaries need. Build from source instead:
+  git clone https://github.com/$REPO && cd weaver && cargo install --path crates/weaver-engine --bin weaver --bin pack_q4"
+fi
+
 if command -v curl >/dev/null 2>&1; then
     fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then

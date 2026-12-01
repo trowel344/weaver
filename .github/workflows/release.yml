@@ -44,6 +44,10 @@ jobs:
       - name: Build
         env:
           WEAVER_CUDA_ARCHS: "80,86,89,90"
+          # .cargo/config.toml builds for the local CPU (target-cpu=native), which on
+          # a runner could mean AVX-512 and a binary that dies with SIGILL on a
+          # user's machine. Release binaries target x86-64-v3: AVX2 + FMA, 2013 on.
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
         run: |
           if [ "${{ matrix.variant }}" = cpu ]; then
             # Hide any nvcc so the build cannot pick up CUDA by accident.
