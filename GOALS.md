@@ -1616,3 +1616,13 @@ within 1%.
 The 35B at 100k of real text is now 0.5 tok/s from the v3 bar of 20, against the
 "12.2 tok/s quality-neutral ceiling" recorded on 2026-11-28 — that ceiling counted VRAM
 slots only.
+
+**The default, checked on the real 35B (2026-12-01, after the freeze).** `WEAVER_RAM_GIB=6`
+with no mode set, same 99,594-token config, run under a 9 GiB cgroup cap with a
+MemAvailable watchdog. The new clamp fired: 6.6 GiB was available when the tier was sized,
+so it got 3.6 GiB (2,334 slots). Result **16.19 tok/s**, 92.7% served without the drive,
+37.2 MiB/token, wait 42 ms; minimum MemAvailable during the run 1.8 GiB, no kill. So on
+this box with a normal desktop running, the safe tier is ~3.6 GiB and buys 12.5 -> 16.2;
+the 19.5 figure needs ~2.4 GiB more free RAM. The margin fell from 3 GiB to 1.8 because
+the host KV (1 GiB) is allocated after the tier is sized — sizing the tier last would make
+the headroom exact.
