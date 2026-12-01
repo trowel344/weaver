@@ -1430,3 +1430,99 @@ quadratically: it, not the scan, is the next prefill lever at long context. Prep
 is now a third of the chunked cost and runs one block per SM (96 KB of shared memory).
 `device_gdn_sub_batches_are_exact` is exact only for the recurrent kernel (chunks restart
 at a cut); for the chunked kernel it asserts 1e-5. Recommended default: on.
+
+### 2026-12-01: prefill 4-bit GEMM, trading precision for tensor-core rate (opt-in)
+
+Premise, measured first (`mma.sync` loop, 192 blocks x 256 threads, 4 independent
+accumulators, RTX 4060 Laptop, two runs agreeing to 0.2):
+
+| mma | raw rate |
+|---|---|
+| fp16 x fp16 -> **fp32** accumulate (`m16n8k16`; what `wg_gemm_q4v2` uses) | **27.1 TFLOP/s** |
+| fp16 x fp16 -> **fp16** accumulate | **53.2** (2.0x) |
+| s8 x s8 -> s32 (`m16n8k32`) | **107.1** (4.0x) |
+
+So the premise holds, and `wg_gemm_q4v2` at 20-23 TFLOP/s on the 9B's shapes is at
+~80% of the fp32-accumulate ceiling: there is nothing left in that mode, only the
+modes above it. Two opt-in forms, each in its own env value, current kernel the
+default (`WEAVER_GEMM_MODE=f16acc|w4a8`, read once; prefill GEMMs only, decode GEMV
+untouched; dense launches and the grouped/shared-expert launches both take them):
+
+* **f16acc** (`g3_tile_f16`): weights as exact (q/8) fp16 (`0x5800|n` minus 129; the 8
+  folded into the group scale), fp16 activations as before, each 32-column group's
+  partial sum accumulated in fp16 (two k16 mmas, worst case |sum| <= 32 x 1024 x 1 =
+  32768 < 65504) and promoted to the f32 total with the group scale.
+* **w4a8** (`g3_tile_i8`, `wg_x_to_i8`): nibbles unpacked to int8 exactly (n-8, three
+  ops per 4 values), activations quantized per token per 32 columns to int8 (scale =
+  max/127, from the fp16 copy, done once per activation buffer, not once per row
+  tile), one `s8.s8.s32` mma per 32-column group, the s32 result converted and
+  multiplied by (weight group scale x activation group scale). The convert is a
+  magic-bias trick (accumulator initialised to the bits of 1.5 x 2^23, one subtract
+  afterwards): an `I2F` runs at a fraction of the FMA rate on Ada.
+
+Kernel selftest (`faster_q4_gemms_throughput_and_error` in `tests/devdec.rs`; 8-20
+launches per cell; "exact" = `wg_gemm_q4v2` run in the same call; the box is shared,
+so exact reads 19-23 TFLOP/s run to run):
+
+| shape (rows x cols, n = 4096) | exact | f16acc | w4a8 |
+|---|---|---|---|
+| 12288 x 4096 (9B gate/up) g32 | 19-21 | 21.3-21.5 (x1.07-1.10) | **28.2** (x1.45-1.48) |
+| 4096 x 12288 (9B down) g32 | 19.6-21.5 | 21.9 (x1.02-1.09) | **29.4** (x1.46-1.50) |
+| 8192 x 4096 g32 | 21.5-23 | 24.0-24.5 (x1.04-1.12) | **32.0** (x1.40-1.49) |
+| 1024 x 4096 g32 | 22.8-23.2 | 25.5-26.0 (x1.11-1.12) | **34-35** (x1.50-1.55) |
+| 9216 x 2560 / 2560 x 9216 (4B-sized) g32 | 22-23.7 | 23.4-24.2 (x1.01-1.10) | **32-33** (x1.39-1.49) |
+| 12288 x 4096 g128 | 19.5-21 | 23.5 (x1.08-1.11) | **31.6** (x1.49-1.50) |
+
+Error against an f64 reference on 400 sampled outputs, divided by the outputs' rms
+(random 4-bit weights, uniform activations; "outliers" = one activation in 256 x20):
+
+| | mean |err| | max |err| | with outliers: mean / max |
+|---|---|---|---|
+| exact (fp16 x fp16 -> f32) | 1.7e-4 | 7.5e-4 | 1.6e-4 / 6.7e-4 |
+| f16acc | 3.0e-4 | 1.2e-3 | 3.0e-4 / 1.5e-3 |
+| w4a8 | 3.1e-3 | 1.4e-2 | **8.1e-3 / 4.1e-2** |
+
+End to end, Ornith-1.5-9B on the card at 4 bits, real text (wikitext tokenized with
+the model's own tokenizer), `bench_dense`, back-to-back, 2 rounds each, other
+agents' jobs queued behind the same GPU lock:
+
+| prefill | exact | f16acc | w4a8 |
+|---|---|---|---|
+| 4k | 4.40 s (931 tok/s) x2 | 3.60-3.63 s (1129-1138) **-18%** | **3.10-3.11 s (1316-1320) -29.5%** |
+| 32k | 40.0-40.3 s (814-819) | 33.7 s (972) **-16%** | **29.1-29.3 s (1119-1124) -27%** |
+
+Last-position logits vs the exact path (same ids): f16acc 4k max |dlogit| 0.038,
+32k 0.097 (the same size as the f32-reference bound the device path already carries);
+w4a8 4k max 0.31 / mean 0.043, 32k max 0.57 / mean 0.081 (logit rms 3.1 / 8.2); the
+argmax is unchanged in all four. Earlier w4a8 4k numbers (3.17-3.25 s) were before the
+accumulator-init trick; 32k and the table above are after it.
+
+Gate B: 290 passed, 0 failed (serial, full suite). Gate C (Qwen2.5-0.5B, wikitext-2, 2048 tokens; f32 = 9.4014). The decode scorer
+feeds one token at a time and never touches these kernels (decode PPL 10.0323,
++6.7%, unchanged). The prefill scorer (`bench_ppl --mode prefill`) does:
+
+| | PPL | vs f32 | vs exact prefill |
+|---|---|---|---|
+| prefill, exact (default) | 9.8962 | +5.26% | - |
+| prefill, f16acc | 9.8947 | +5.24% | -0.015% |
+| prefill, w4a8 | 9.8956 | +5.25% | -0.006% |
+
+Both are inside the noise of the PPL measurement, so Gate C is not moved by either;
+the +6.7% decode figure and the +8% bar are unchanged. The caveat: 0.5B, one corpus,
+2048 tokens. A 9B has no HF f32 reference on this box, so w4a8's cost there is
+evidenced by the logit drift above and the unchanged argmax, not by a 9B PPL.
+
+Verdict. **f16acc is not worth enabling by default**: the kernel gains only 2-12%
+(the exact kernel is not mma-bound at 22 of 27 TFLOP/s, so doubling the mma rate
+cannot show), though end to end it is -16-18% (more than the selftest shapes predict; not
+broken down further) for an error 1.8x the exact path's, which is
+itself well under the fp16 activation rounding. It is a legitimate opt-in and the
+cheapest in precision. **w4a8 is the one that pays**: -27-29.5% prefill at 4k-32k
+for a kernel error ~18x (~50x on outlier-heavy activations) the exact path's; it
+leaves PPL and the top token where they were on the 0.5B, but it is a real precision
+step (int8 activations), so it ships opt-in and the default stays exact. w4a8 reaches
+28-35 TFLOP/s of a 107 raw ceiling: the per-group epilogue (subtract, scale product,
+FMA per output per 32 columns) is ALU-bound, ~4x the mma time. Not tried: group
+scales of 64+ on the activation side with int32 accumulation across groups when the
+weight group is also 128 (halves the epilogue, costs outlier resolution); a weight
+side int8 with a row scale (inexact: rejected).

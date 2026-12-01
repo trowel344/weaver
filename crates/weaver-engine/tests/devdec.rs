@@ -921,3 +921,51 @@ fn second_form_q4_gemm_matches_the_first_bit_for_bit() {
         assert_eq!(m, 0, "{rows}x{cols} n={n}: {m} outputs differ between the two forms");
     }
 }
+
+/// The opt-in faster 4-bit GEMMs (`WEAVER_GEMM_MODE=f16acc|w4a8`) against the
+/// exact second form: throughput on the 9B's and the 4B's projection shapes,
+/// and error against an f64 reference, with and without activation outliers.
+/// Prints the table; asserts only that each stays within a loose error bound.
+#[test]
+fn faster_q4_gemms_throughput_and_error() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    // 9B: hidden 4096, mlp 12288, q/kv projections 8192 / 1024; 4B: hidden 2560, mlp 9216.
+    for &(rows, cols, n, group) in &[
+        (12288usize, 4096usize, 4096usize, 32usize),
+        (4096, 12288, 4096, 32),
+        (8192, 4096, 4096, 32),
+        (1024, 4096, 4096, 32),
+        (9216, 2560, 4096, 32),
+        (2560, 9216, 4096, 32),
+        (12288, 4096, 4096, 128),
+        (1000, 4096, 100, 32),
+        (300, 192, 70, 64),
+    ] {
+        for &outliers in &[false, true] {
+            for mode in [1, 2] {
+                let iters = if rows * cols * n > 1 << 30 { 8 } else { 20 };
+                let (a, b, e) = weaver_engine::gpu::q4_gemm_selftest_mode(rows, cols, n, group, iters, mode, outliers)
+                    .expect("selftest ran");
+                let tf = |ms: f32| 2.0 * (rows * cols * n) as f64 / (ms as f64 * 1e-3) / 1e12;
+                eprintln!(
+                    "q4 gemm {rows}x{cols} n={n} g={group} outl={} {}: exact {a:.3} ms ({:.1} TF/s), new {b:.3} ms ({:.1} TF/s) x{:.2} | err/rms exact max {:.2e} mean {:.2e}, new max {:.2e} mean {:.2e}, new-vs-exact max {:.2e} mean {:.2e}",
+                    outliers as u8,
+                    if mode == 1 { "f16acc" } else { "w4a8" },
+                    tf(a),
+                    tf(b),
+                    a / b,
+                    e[0],
+                    e[1],
+                    e[3],
+                    e[4],
+                    e[5],
+                    e[6]
+                );
+                assert!(e[3] < 0.2, "mode {mode} {rows}x{cols}: max error {} of rms", e[3]);
+            }
+        }
+    }
+}

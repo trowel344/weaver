@@ -23,7 +23,7 @@ mod prefill;
 mod prof;
 
 pub use kernels::{
-    gemm_min_rows, gemv, gemv_bf16, matmul, matmul_bf16, q4_gemm, q4_gemm_expert, q4_gemm_selftest, q4_gemv,
+    gemm_min_rows, gemv, gemv_bf16, matmul, matmul_bf16, q4_gemm, q4_gemm_expert, q4_gemm_selftest, q4_gemm_selftest_mode, q4_gemv,
     q4_gemv_batch, q4_gemv_batch_x, q4_gemv_expert, q4_matvec,
     q4_matvec_bf16, q4_matvec_many_bf16, q4_register, q4_register_bf16,
 };

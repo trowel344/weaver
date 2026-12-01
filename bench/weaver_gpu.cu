@@ -1507,6 +1507,475 @@ __global__ __launch_bounds__(256) void wg_gemm_q4v2(const void *__restrict__ wv,
             blockIdx.x * G2_BM, blockIdx.y * G2_BN);
 }
 
+// --- the 4-bit GEMM, third forms: a little precision for tensor-core rate ------
+//
+// `g2_tile` runs fp16 x fp16 -> fp32 at ~22-23 TFLOP/s; the card's raw mma
+// rate for that mode is ~27 (`bench` note in GOALS.md), and half of fp16 with
+// fp16 accumulate (~53) and a quarter of s8 x s8 -> s32 (~107). Two opt-in forms
+// move to the faster modes, selected by `WEAVER_GEMM_MODE`:
+//
+//   f16acc  weights as exact (q / 8) fp16, the same fp16 activations, but the
+//           32-column group's partial sum accumulates in fp16 (two k16 mmas) and
+//           is promoted to the f32 total, scaled by the group's scale, per group.
+//           |x| < 1024 and |q/8| <= 1 keep a 32-term partial under 32768.
+//   w4a8    weights unpacked to int8 exactly (q in -8..7), activations quantized
+//           per token and per 32 columns to int8 (`wg_x_to_i8`), one s8 mma per
+//           32-column group, the s32 result converted and scaled by the weight
+//           group's scale times the activation group's scale.
+//
+// Mode 0 (the default) never reaches this code.
+
+#define G3_LDB 80  // bytes per int8 smem row: 20 words, conflict-free for a 4-byte fragment read
+
+__device__ __forceinline__ void g2_cp8(void *smem, const void *gmem) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
+}
+
+__device__ __forceinline__ void wg_mma_s8(int *c, const uint32_t *a, const uint32_t *b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ void wg_mma_s8_init(int *d, const uint32_t *a, const uint32_t *b, int init) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(init));
+}
+__device__ __forceinline__ void wg_mma_f16(uint32_t *c, const uint32_t *a, const uint32_t *b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, "
+        "{%0,%1};\n"
+        : "+r"(c[0]), "+r"(c[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Eight nibbles (low first) -> eight (q / 8) fp16, exact: 0x5800 | n is 128 + n/8.
+__device__ __forceinline__ uint4 g3_deq8_eighth(unsigned int w) {
+    const unsigned int lo = w & 0x0F0F0F0Fu, hi = (w >> 4) & 0x0F0F0F0Fu;
+    const unsigned int p0 = 0x58005800u | (lo & 0xFFu) | ((hi & 0xFFu) << 16);
+    const unsigned int p1 = 0x58005800u | ((lo >> 8) & 0xFFu) | (((hi >> 8) & 0xFFu) << 16);
+    const unsigned int p2 = 0x58005800u | ((lo >> 16) & 0xFFu) | (((hi >> 16) & 0xFFu) << 16);
+    const unsigned int p3 = 0x58005800u | (lo >> 24) | ((hi >> 24) << 16);
+    const __half2 k = __halves2half2(__ushort_as_half(0x5808u), __ushort_as_half(0x5808u));  // 129
+    uint4 r;
+    __half2 h;
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p0), k);
+    r.x = *reinterpret_cast<uint32_t *>(&h);
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p1), k);
+    r.y = *reinterpret_cast<uint32_t *>(&h);
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p2), k);
+    r.z = *reinterpret_cast<uint32_t *>(&h);
+    h = __hsub2(*reinterpret_cast<const __half2 *>(&p3), k);
+    r.w = *reinterpret_cast<uint32_t *>(&h);
+    return r;
+}
+
+// Eight nibbles (low first) -> eight int8 (n - 8), exact, as two words.
+__device__ __forceinline__ uint2 g3_deq8_i8(unsigned int w) {
+    const unsigned int lo = ((w & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u;
+    const unsigned int hi = (((w >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u;
+    // bytes are (n - 8) + 128; flipping the top bit leaves the two's complement of n - 8
+    uint2 r;
+    r.x = __byte_perm(lo, hi, 0x5140) ^ 0x80808080u;
+    r.y = __byte_perm(lo, hi, 0x7362) ^ 0x80808080u;
+    return r;
+}
+
+// Activations to int8, one warp per (token, 32-column group): scale = max|xh| / 127.
+__global__ __launch_bounds__(256) void wg_x_to_i8(const __half *__restrict__ xh,
+                                                  signed char *__restrict__ xq,
+                                                  float *__restrict__ xa, long groups) {
+    const long gi = (long)blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (gi >= groups) return;
+    const int lane = threadIdx.x & 31;
+    const float v = __half2float(xh[gi * 32 + lane]);
+    float m = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+    xq[gi * 32 + lane] = (signed char)__float2int_rn(v / sc);
+    if (lane == 0) xa[gi] = sc;
+}
+
+// One 128 x 64 output tile, f16acc form.
+__device__ __forceinline__ void g3_tile_f16(const void *__restrict__ wv, const float *__restrict__ scales,
+                                            const __half *__restrict__ xh, const float *__restrict__ xs,
+                                            float *__restrict__ out, const float *__restrict__ bias,
+                                            int rows, int cols, int n, int ngroups, int log2group,
+                                            int m0, int n0) {
+    __shared__ __align__(16) uint4 Wr[2][G2_BM][2];
+    __shared__ __align__(16) __half Xs[2][G2_BN * G2_LD];
+    __shared__ __align__(16) __half Wh[G2_BM * G2_LD];
+    __shared__ float Ss[2][G2_BM];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, tig = lane & 3;
+    const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
+    const int nst = cols / G2_BK;
+    const long wrow = cols >> 5;
+
+    auto load = [&](int s, int b) {
+        const int k0 = s * G2_BK;
+        {
+            const int rr = tid >> 1, part = tid & 1, r = m0 + rr;
+            if (r < rows) {
+                g2_cp16(&Wr[b][rr][part], (const uint4 *)wv + (long)r * wrow + (k0 >> 5) + part);
+            } else {
+                Wr[b][rr][part] = make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+            }
+        }
+#pragma unroll
+        for (int i = tid; i < G2_BN * 8; i += 256) {
+            const int tt = i >> 3, c8 = (i & 7) * 8, t = n0 + tt;
+            __half *dst = &Xs[b][tt * G2_LD + c8];
+            if (t < n) {
+                g2_cp16(dst, xh + (long)t * cols + k0 + c8);
+            } else {
+                *(uint4 *)dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
+
+    load(0, 0);
+    g2_commit();
+    for (int s = 0; s < nst; ++s) {
+        const int b = s & 1;
+        if (s + 1 < nst) {
+            load(s + 1, b ^ 1);
+            g2_commit();
+            g2_wait<1>();
+        } else {
+            g2_wait<0>();
+        }
+        __syncthreads();
+        {
+            const int rr = tid >> 1, part = tid & 1;
+            const uint4 v = Wr[b][rr][part];
+            uint4 *dst = (uint4 *)(Wh + rr * G2_LD + part * 32);
+            dst[0] = g3_deq8_eighth(v.x);
+            dst[1] = g3_deq8_eighth(v.y);
+            dst[2] = g3_deq8_eighth(v.z);
+            dst[3] = g3_deq8_eighth(v.w);
+            const int r = m0 + rr;
+            const int k0 = s * G2_BK + part * 32;
+            // the weights are q/8: fold the 8 into the group's scale
+            Ss[part][rr] = r < rows ? 8.0f * scales[(long)r * ngroups + (k0 >> log2group)] : 0.0f;
+        }
+        __syncthreads();
+        const __half *xb = Xs[b];
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            uint32_t part[2][4][2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) part[i][j][0] = part[i][j][1] = 0u;
+#pragma unroll
+            for (int kk = st * 32; kk < st * 32 + 32; kk += 16) {
+                uint32_t a[2][4], bb[4][2];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const __half *p = Wh + (wm + mi * 16 + g) * G2_LD + kk + 2 * tig;
+                    a[mi][0] = *(const uint32_t *)p;
+                    a[mi][1] = *(const uint32_t *)(p + 8 * G2_LD);
+                    a[mi][2] = *(const uint32_t *)(p + 8);
+                    a[mi][3] = *(const uint32_t *)(p + 8 * G2_LD + 8);
+                }
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const __half *p = xb + (wn + ni * 8 + g) * G2_LD + kk + 2 * tig;
+                    bb[ni][0] = *(const uint32_t *)p;
+                    bb[ni][1] = *(const uint32_t *)(p + 8);
+                }
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) wg_mma_f16(part[mi][ni], a[mi], bb[ni]);
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const float s0 = Ss[st][wm + mi * 16 + g], s1 = Ss[st][wm + mi * 16 + g + 8];
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const float2 lo = __half22float2(*reinterpret_cast<const __half2 *>(&part[mi][ni][0]));
+                    const float2 hi = __half22float2(*reinterpret_cast<const __half2 *>(&part[mi][ni][1]));
+                    acc[mi][ni][0] += lo.x * s0;
+                    acc[mi][ni][1] += lo.y * s0;
+                    acc[mi][ni][2] += hi.x * s1;
+                    acc[mi][ni][3] += hi.y * s1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = m0 + wm + mi * 16 + g + (e >> 1) * 8;
+                const int t = n0 + wn + ni * 8 + 2 * tig + (e & 1);
+                if (r < rows && t < n) {
+                    float v = acc[mi][ni][e] * xs[t];
+                    if (bias) v += bias[r];
+                    out[(long)t * rows + r] = v;
+                }
+            }
+        }
+    }
+}
+
+// One 128 x 64 output tile, w4a8 form. xq: int8 [n][cols]; xa: f32 [n][cols/32].
+__device__ __forceinline__ void g3_tile_i8(const void *__restrict__ wv, const float *__restrict__ scales,
+                                           const signed char *__restrict__ xq, const float *__restrict__ xa,
+                                           const float *__restrict__ xs, float *__restrict__ out,
+                                           const float *__restrict__ bias, int rows, int cols, int n,
+                                           int ngroups, int log2group, int m0, int n0) {
+    __shared__ __align__(16) uint4 Wr[2][G2_BM][2];
+    __shared__ __align__(16) signed char Xq[2][G2_BN * G3_LDB];
+    __shared__ __align__(16) float Xa[2][G2_BN * 2];
+    __shared__ __align__(16) signed char Wq[G2_BM * G3_LDB];
+    __shared__ float Ss[2][G2_BM];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, tig = lane & 3;
+    const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
+    const int nst = cols / G2_BK;
+    const long wrow = cols >> 5;
+    const long ngx = cols >> 5;
+
+    auto load = [&](int s, int b) {
+        const int k0 = s * G2_BK;
+        {
+            const int rr = tid >> 1, part = tid & 1, r = m0 + rr;
+            if (r < rows) {
+                g2_cp16(&Wr[b][rr][part], (const uint4 *)wv + (long)r * wrow + (k0 >> 5) + part);
+            } else {
+                Wr[b][rr][part] = make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+            }
+        }
+        {   // activations: 64 tokens x 64 int8 = 4 x 16 B each, one per thread
+            const int tt = tid >> 2, c16 = (tid & 3) * 16, t = n0 + tt;
+            signed char *dst = &Xq[b][tt * G3_LDB + c16];
+            if (t < n) {
+                g2_cp16(dst, xq + (long)t * cols + k0 + c16);
+            } else {
+                *(uint4 *)dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < G2_BN) {  // the tokens' two group scales for this stage
+            const int t = n0 + tid;
+            float *dst = &Xa[b][tid * 2];
+            if (t < n) {
+                g2_cp8(dst, xa + (long)t * ngx + s * 2);
+            } else {
+                dst[0] = dst[1] = 0.0f;
+            }
+        }
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
+
+    load(0, 0);
+    g2_commit();
+    for (int s = 0; s < nst; ++s) {
+        const int b = s & 1;
+        if (s + 1 < nst) {
+            load(s + 1, b ^ 1);
+            g2_commit();
+            g2_wait<1>();
+        } else {
+            g2_wait<0>();
+        }
+        __syncthreads();
+        {
+            const int rr = tid >> 1, part = tid & 1;
+            const uint4 v = Wr[b][rr][part];
+            uint4 *dst = (uint4 *)(Wq + rr * G3_LDB + part * 32);
+            const uint2 d0 = g3_deq8_i8(v.x), d1 = g3_deq8_i8(v.y), d2 = g3_deq8_i8(v.z),
+                        d3 = g3_deq8_i8(v.w);
+            dst[0] = make_uint4(d0.x, d0.y, d1.x, d1.y);
+            dst[1] = make_uint4(d2.x, d2.y, d3.x, d3.y);
+            const int r = m0 + rr;
+            const int k0 = s * G2_BK + part * 32;
+            Ss[part][rr] = r < rows ? scales[(long)r * ngroups + (k0 >> log2group)] : 0.0f;
+        }
+        __syncthreads();
+        const signed char *xb = Xq[b];
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            uint32_t a[2][4], bb[4][2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const signed char *p = Wq + (wm + mi * 16 + g) * G3_LDB + st * 32 + 4 * tig;
+                a[mi][0] = *(const uint32_t *)p;
+                a[mi][1] = *(const uint32_t *)(p + 8 * G3_LDB);
+                a[mi][2] = *(const uint32_t *)(p + 16);
+                a[mi][3] = *(const uint32_t *)(p + 8 * G3_LDB + 16);
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const signed char *p = xb + (wn + ni * 8 + g) * G3_LDB + st * 32 + 4 * tig;
+                bb[ni][0] = *(const uint32_t *)p;
+                bb[ni][1] = *(const uint32_t *)(p + 16);
+            }
+            float sw[2][2], sa[4][2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                sw[mi][0] = Ss[st][wm + mi * 16 + g];
+                sw[mi][1] = Ss[st][wm + mi * 16 + g + 8];
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                sa[ni][0] = Xa[b][(wn + ni * 8 + 2 * tig) * 2 + st];
+                sa[ni][1] = Xa[b][(wn + ni * 8 + 2 * tig + 1) * 2 + st];
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    // The accumulator starts at the bits of 1.5 * 2^23, so the s32 sum lands in
+                    // the float's mantissa (|sum| < 2^22): one subtract, no int->float convert.
+                    int c[4];
+                    wg_mma_s8_init(c, a[mi], bb[ni], 0x4B400000);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float f = __int_as_float(c[e]) - 12582912.0f;
+                        acc[mi][ni][e] += f * (sw[mi][e >> 1] * sa[ni][e & 1]);
+                    }
+                }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = m0 + wm + mi * 16 + g + (e >> 1) * 8;
+                const int t = n0 + wn + ni * 8 + 2 * tig + (e & 1);
+                if (r < rows && t < n) {
+                    float v = acc[mi][ni][e] * xs[t];
+                    if (bias) v += bias[r];
+                    out[(long)t * rows + r] = v;
+                }
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void wg_gemm_q4v3_f16(const void *__restrict__ wv,
+                                                        const float *__restrict__ scales,
+                                                        const __half *__restrict__ xh,
+                                                        const float *__restrict__ xs,
+                                                        float *__restrict__ out,
+                                                        const float *__restrict__ bias, int rows,
+                                                        int cols, int n, int ngroups, int log2group) {
+    g3_tile_f16(wv, scales, xh, xs, out, bias, rows, cols, n, ngroups, log2group,
+                blockIdx.x * G2_BM, blockIdx.y * G2_BN);
+}
+__global__ __launch_bounds__(256) void wg_gemm_q4v3_i8(const void *__restrict__ wv,
+                                                       const float *__restrict__ scales,
+                                                       const signed char *__restrict__ xq,
+                                                       const float *__restrict__ xa,
+                                                       const float *__restrict__ xs,
+                                                       float *__restrict__ out,
+                                                       const float *__restrict__ bias, int rows,
+                                                       int cols, int n, int ngroups, int log2group) {
+    g3_tile_i8(wv, scales, xq, xa, xs, out, bias, rows, cols, n, ngroups, log2group,
+               blockIdx.x * G2_BM, blockIdx.y * G2_BN);
+}
+
+// `WEAVER_GEMM_MODE`: unset/other = the exact form; `f16acc`; `w4a8`.
+static int wg_gemm_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("WEAVER_GEMM_MODE");
+        mode = !e ? 0 : !strcmp(e, "f16acc") ? 1 : !strcmp(e, "w4a8") ? 2 : 0;
+    }
+    return mode;
+}
+
+// int8 copies of an fp16 activation buffer, keyed by the buffer's address.
+struct WgXSide {
+    const void *key;
+    signed char *q;
+    float *a;
+    size_t cap;  // elements
+};
+static WgXSide g_xside[16];
+static WgXSide *wg_xside_find(const void *key) {
+    for (auto &s : g_xside)
+        if (s.key == key) return &s;
+    return NULL;
+}
+// The buffer's side copy (made, or grown, to hold `elems` activations); NULL when it cannot.
+static WgXSide *wg_xside_get(const void *key, size_t elems) {
+    WgXSide *s = wg_xside_find(key);
+    if (!s) {
+        for (auto &c : g_xside)
+            if (!c.key) {
+                s = &c;
+                break;
+            }
+        if (!s) return NULL;
+        s->key = key;
+        s->q = NULL;
+        s->a = NULL;
+        s->cap = 0;
+    }
+    if (s->cap < elems) {
+        cudaFree(s->q);
+        cudaFree(s->a);
+        s->q = NULL;
+        s->a = NULL;
+        s->cap = 0;
+        if (cudaMalloc((void **)&s->q, elems) != cudaSuccess ||
+            cudaMalloc((void **)&s->a, elems / 32 * sizeof(float)) != cudaSuccess) {
+            cudaFree(s->q);
+            s->q = NULL;
+            s->a = NULL;
+            return NULL;
+        }
+        s->cap = elems;
+    }
+    return s;
+}
+
+// Every activation producer goes through here: the fp16 copy and its row scale,
+// and under `w4a8` the int8 copy and its group scales.
+static void wg_x_prep(int n, const float *x, __half *xh, float *xs, int cols) {
+    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(x, xh, xs, cols);
+    if (wg_gemm_mode() == 2 && (cols % 64) == 0) {
+        WgXSide *s = wg_xside_get(xh, (size_t)n * (size_t)cols);
+        if (s) {
+            const long groups = (long)n * (cols / 32);
+            wg_x_to_i8<<<(unsigned)((groups + 7) / 8), 256, 0, g_stream>>>(xh, s->q, s->a, groups);
+        }
+    }
+}
+
 // Whether the second form runs (`WEAVER_GEMM_V2=0` keeps the first, for A/B).
 static int wg_gemm_v2_on(void) {
     static int on = -1;
@@ -1524,6 +1993,20 @@ static void wg_q4_gemm_launch(const void *wv, const float *scales, const __half 
                               int n, int ngroups, int log2group) {
     if (wg_gemm_v2_on() && (cols % G2_BK) == 0) {
         dim3 grid((unsigned)((rows + G2_BM - 1) / G2_BM), (unsigned)((n + G2_BN - 1) / G2_BN));
+        const int mode = wg_gemm_mode();
+        if (mode == 1) {
+            wg_gemm_q4v3_f16<<<grid, 256, 0, g_stream>>>(wv, scales, xh, xs, out, bias, rows, cols,
+                                                         n, ngroups, log2group);
+            return;
+        }
+        if (mode == 2) {
+            const WgXSide *sd = wg_xside_find(xh);
+            if (sd && sd->cap >= (size_t)n * (size_t)cols) {
+                wg_gemm_q4v3_i8<<<grid, 256, 0, g_stream>>>(wv, scales, sd->q, sd->a, xs, out, bias,
+                                                            rows, cols, n, ngroups, log2group);
+                return;
+            }
+        }
         wg_gemm_q4v2<<<grid, 256, 0, g_stream>>>(wv, scales, xh, xs, out, bias, rows, cols, n,
                                                  ngroups, log2group);
     } else {
@@ -1573,7 +2056,7 @@ extern "C" int wg_gemm_q4_selftest(int rows, int cols, int n, int log2group, int
     g2_fill_u32<<<(unsigned)((wn + 255) / 256), 256, 0, g_stream>>>(w, wn, 0x1234u);
     g2_fill_f32<<<(unsigned)((sn + 255) / 256), 256, 0, g_stream>>>(s, sn, 0x77u, 0.001f, 0.02f);
     g2_fill_f32<<<(unsigned)((xn + 255) / 256), 256, 0, g_stream>>>(x, xn, 0x99u, -3.0f, 3.0f);
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(x, xh, xs, cols);
+    wg_x_prep(n, x, xh, xs, cols);
     {
         cudaEvent_t e0, e1, e2;
         cudaEventCreate(&e0);
@@ -1627,6 +2110,138 @@ done:
     return rc;
 }
 
+
+// Activations with the occasional outlier (the shape real hidden states have):
+// uniform in [-3, 3], one in 256 scaled by 20.
+__global__ void g3_fill_x(float *p, long n, unsigned int seed, int outliers) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned int x = (unsigned int)i * 2654435761u ^ seed;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    float v = -3.0f + 6.0f * (float)(x >> 8) / 16777216.0f;
+    if (outliers && (x & 255u) == 7u) v *= 20.0f;
+    p[i] = v;
+}
+
+// The exact form against `mode` (1 f16acc, 2 w4a8) on random data. Times both,
+// then scores each against an f64 reference on 400 sampled outputs:
+// err[0..2] = form-2 max, mean |err| and the reference rms; err[3..4] = mode's max and mean.
+extern "C" int wg_gemm_q4_selftest_mode(int rows, int cols, int n, int log2group, int iters, int mode,
+                                        int outliers, float *ms_v2, float *ms_new, double *err) {
+    if (rows <= 0 || cols <= 0 || n <= 0 || cols % G2_BK || (1 << log2group) % 32) return -2;
+    if (mode != 1 && mode != 2) return -2;
+    if (wg_streams() != 0) return -1;
+    const int ngroups = (cols + (1 << log2group) - 1) >> log2group;
+    const long wn = (long)rows * cols / 8, sn = (long)rows * ngroups, xn = (long)n * cols,
+               on = (long)n * rows;
+    unsigned int *w = NULL;
+    float *s = NULL, *x = NULL, *xs = NULL, *o1 = NULL, *o2 = NULL;
+    __half *xh = NULL;
+    int rc = -1;
+    WgXSide *side = NULL;
+    if (cudaMalloc((void **)&w, wn * 4) || cudaMalloc((void **)&s, sn * 4) ||
+        cudaMalloc((void **)&x, xn * 4) || cudaMalloc((void **)&xh, xn * 2) ||
+        cudaMalloc((void **)&xs, (long)n * 4) || cudaMalloc((void **)&o1, on * 4) ||
+        cudaMalloc((void **)&o2, on * 4)) {
+        goto done;
+    }
+    g2_fill_u32<<<(unsigned)((wn + 255) / 256), 256, 0, g_stream>>>(w, wn, 0x1234u);
+    g2_fill_f32<<<(unsigned)((sn + 255) / 256), 256, 0, g_stream>>>(s, sn, 0x77u, 0.001f, 0.02f);
+    g3_fill_x<<<(unsigned)((xn + 255) / 256), 256, 0, g_stream>>>(x, xn, 0x99u, outliers);
+    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(x, xh, xs, cols);
+    side = wg_xside_get(xh, (size_t)xn);
+    if (!side) goto done;
+    {
+        const long groups = (long)n * (cols / 32);
+        wg_x_to_i8<<<(unsigned)((groups + 7) / 8), 256, 0, g_stream>>>(xh, side->q, side->a, groups);
+    }
+    {
+        cudaEvent_t e0, e1, e2;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventCreate(&e2);
+        dim3 g2((unsigned)((rows + G2_BM - 1) / G2_BM), (unsigned)((n + G2_BN - 1) / G2_BN));
+        auto run_new = [&]() {
+            if (mode == 1)
+                wg_gemm_q4v3_f16<<<g2, 256, 0, g_stream>>>(w, s, xh, xs, o2, NULL, rows, cols, n,
+                                                           ngroups, log2group);
+            else
+                wg_gemm_q4v3_i8<<<g2, 256, 0, g_stream>>>(w, s, side->q, side->a, xs, o2, NULL, rows,
+                                                          cols, n, ngroups, log2group);
+        };
+        wg_gemm_q4v2<<<g2, 256, 0, g_stream>>>(w, s, xh, xs, o1, NULL, rows, cols, n, ngroups,
+                                               log2group);
+        run_new();
+        cudaEventRecord(e0, g_stream);
+        for (int i = 0; i < iters; ++i)
+            wg_gemm_q4v2<<<g2, 256, 0, g_stream>>>(w, s, xh, xs, o1, NULL, rows, cols, n, ngroups,
+                                                   log2group);
+        cudaEventRecord(e1, g_stream);
+        for (int i = 0; i < iters; ++i) run_new();
+        cudaEventRecord(e2, g_stream);
+        if (cudaEventSynchronize(e2) != cudaSuccess) goto done;
+        cudaEventElapsedTime(ms_v2, e0, e1);
+        cudaEventElapsedTime(ms_new, e1, e2);
+        *ms_v2 /= iters;
+        *ms_new /= iters;
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaEventDestroy(e2);
+    }
+    {
+        float *h1 = (float *)malloc(on * 4), *h2 = (float *)malloc(on * 4);
+        unsigned int *hw = (unsigned int *)malloc(wn * 4);
+        float *hs = (float *)malloc(sn * 4), *hx = (float *)malloc(xn * 4);
+        if (h1 && h2 && hw && hs && hx && cudaMemcpy(h1, o1, on * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(h2, o2, on * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(hw, w, wn * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(hs, s, sn * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(hx, x, xn * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            double e1m = 0, e1s = 0, e2m = 0, e2s = 0, rr = 0;
+            const int ns = 400;
+            unsigned long long st = 88172645463325252ull;
+            for (int k = 0; k < ns; ++k) {
+                st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                const long r = (long)(st % (unsigned long long)rows);
+                st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                const long t = (long)(st % (unsigned long long)n);
+                double ref = 0;
+                for (int c = 0; c < cols; ++c) {
+                    const unsigned int word = hw[(long)r * (cols / 8) + c / 8];
+                    const int q = (int)((word >> (4 * (c & 7))) & 0xFu) - 8;
+                    ref += (double)q * hs[(long)r * ngroups + (c >> log2group)] * hx[(long)t * cols + c];
+                }
+                const double d1 = fabs((double)h1[t * rows + r] - ref);
+                const double d2 = fabs((double)h2[t * rows + r] - ref);
+                e1m = fmax(e1m, d1); e1s += d1; e2m = fmax(e2m, d2); e2s += d2; rr += ref * ref;
+            }
+            const double rms = sqrt(rr / ns);
+            err[0] = e1m / rms; err[1] = e1s / ns / rms; err[2] = rms;
+            err[3] = e2m / rms; err[4] = e2s / ns / rms;
+            double dm = 0, ds = 0;
+            for (long i = 0; i < on; ++i) {
+                const double d = fabs((double)h1[i] - (double)h2[i]);
+                dm = fmax(dm, d); ds += d;
+            }
+            err[5] = dm / rms; err[6] = ds / on / rms;
+            rc = 0;
+        }
+        free(h1); free(h2); free(hw); free(hs); free(hx);
+    }
+done:
+    cudaFree(w);
+    cudaFree(s);
+    cudaFree(x);
+    cudaFree(xh);
+    cudaFree(xs);
+    cudaFree(o1);
+    cudaFree(o2);
+    if (side) side->key = NULL, cudaFree(side->q), cudaFree(side->a), side->q = NULL, side->a = NULL, side->cap = 0;
+    return rc;
+}
+
 static __half *g_xh = NULL;
 static size_t g_xhcap = 0;
 static float *g_xs = NULL;
@@ -1660,7 +2275,7 @@ static int wg_gemm_begin(int n, int rows, int cols, const float *x_host) {
         cudaSuccess) {
         return -1;
     }
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_x, g_xh, g_xs, cols);
+    wg_x_prep(n, g_x, g_xh, g_xs, cols);
     return 0;
 }
 
@@ -4692,14 +5307,14 @@ int wg_expert_mlp_q4(const void *gq, const float *gs, const void *uq, const floa
         cudaSuccess) {
         return -1;
     }
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_ex_x, g_ex_xh, g_ex_s, hidden);
+    wg_x_prep(n, g_ex_x, g_ex_xh, g_ex_s, hidden);
     dim3 gi((unsigned)((inter + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
     wg_q4_gemm_launch(gq, gs, g_ex_xh, g_ex_s, g_ex_g, NULL, inter,
                                                hidden, n, (hidden + group - 1) / group, log2group);
     wg_q4_gemm_launch(uq, us, g_ex_xh, g_ex_s, g_ex_u, NULL, inter,
                                                hidden, n, (hidden + group - 1) / group, log2group);
     wg_silu_mul<<<(unsigned)((gn + 255) / 256), 256, 0, g_stream>>>(g_ex_g, g_ex_u, (long)gn);
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_ex_g, g_ex_xh, g_ex_s, inter);
+    wg_x_prep(n, g_ex_g, g_ex_xh, g_ex_s, inter);
     dim3 gd((unsigned)((hidden + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
     wg_q4_gemm_launch(dq, ds, g_ex_xh, g_ex_s, g_ex_y, NULL, hidden,
                                                inter, n, (inter + group - 1) / group, log2group);
@@ -4869,6 +5484,38 @@ __global__ __launch_bounds__(256) void wg_gemm_q4v2_grouped(const WgExpertRef *_
             rows, cols, ref.n, ngroups, log2group, blockIdx.x * G2_BM, n0);
 }
 
+// The third forms for a group of experts (see `g3_tile_f16` / `g3_tile_i8`).
+template <int WHICH>
+__global__ __launch_bounds__(256) void wg_gemm_q4v3_f16_grouped(const WgExpertRef *__restrict__ tab,
+                                                                const __half *__restrict__ xh,
+                                                                const float *__restrict__ xs,
+                                                                float *__restrict__ out, int rows,
+                                                                int cols, int ngroups, int log2group) {
+    const WgExpertRef ref = tab[blockIdx.z];
+    const int n0 = blockIdx.y * G2_BN;
+    if (n0 >= ref.n) return;
+    const void *wv = (const void *)(WHICH == 0 ? ref.gq : WHICH == 1 ? ref.uq : ref.dq);
+    const float *scales = (const float *)(WHICH == 0 ? ref.gs : WHICH == 1 ? ref.us : ref.ds);
+    g3_tile_f16(wv, scales, xh + (long)ref.off * cols, xs + ref.off, out + (long)ref.off * rows, NULL,
+                rows, cols, ref.n, ngroups, log2group, blockIdx.x * G2_BM, n0);
+}
+template <int WHICH>
+__global__ __launch_bounds__(256) void wg_gemm_q4v3_i8_grouped(const WgExpertRef *__restrict__ tab,
+                                                               const signed char *__restrict__ xq,
+                                                               const float *__restrict__ xa,
+                                                               const float *__restrict__ xs,
+                                                               float *__restrict__ out, int rows,
+                                                               int cols, int ngroups, int log2group) {
+    const WgExpertRef ref = tab[blockIdx.z];
+    const int n0 = blockIdx.y * G2_BN;
+    if (n0 >= ref.n) return;
+    const void *wv = (const void *)(WHICH == 0 ? ref.gq : WHICH == 1 ? ref.uq : ref.dq);
+    const float *scales = (const float *)(WHICH == 0 ? ref.gs : WHICH == 1 ? ref.us : ref.ds);
+    g3_tile_i8(wv, scales, xq + (long)ref.off * cols, xa + (long)ref.off * (cols >> 5), xs + ref.off,
+               out + (long)ref.off * rows, NULL, rows, cols, ref.n, ngroups, log2group,
+               blockIdx.x * G2_BM, n0);
+}
+
 // Every grouped launch goes through here: `tiles` token tiles of 64, `ne` experts.
 static_assert(GM_BN == G2_BN, "grouped launches count token tiles of GM_BN for both forms");
 template <int WHICH>
@@ -4877,6 +5524,20 @@ static void wg_q4_grouped_launch(unsigned tiles, int ne, const WgExpertRef *tab,
                                  int log2group) {
     if (wg_gemm_v2_on() && (cols % G2_BK) == 0) {
         dim3 grid((unsigned)((rows + G2_BM - 1) / G2_BM), tiles, (unsigned)ne);
+        const int mode = wg_gemm_mode();
+        if (mode == 1) {
+            wg_gemm_q4v3_f16_grouped<WHICH><<<grid, 256, 0, g_stream>>>(tab, xh, xs, out, rows, cols,
+                                                                        ngroups, log2group);
+            return;
+        }
+        if (mode == 2) {
+            const WgXSide *sd = wg_xside_find(xh);
+            if (sd && sd->cap > 0) {
+                wg_gemm_q4v3_i8_grouped<WHICH><<<grid, 256, 0, g_stream>>>(
+                    tab, sd->q, sd->a, xs, out, rows, cols, ngroups, log2group);
+                return;
+            }
+        }
         wg_gemm_q4v2_grouped<WHICH><<<grid, 256, 0, g_stream>>>(tab, xh, xs, out, rows, cols,
                                                                 ngroups, log2group);
     } else {
@@ -4924,7 +5585,7 @@ int wg_experts_mlp_q4(const unsigned long long *ptrs, const int *counts, int ne,
         return -1;
     }
     const unsigned tiles = (unsigned)((maxn + GM_BN - 1) / GM_BN);
-    wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_x, g_ex_xh, g_ex_s, hidden);
+    wg_x_prep(rows, g_ex_x, g_ex_xh, g_ex_s, hidden);
     dim3 gi((unsigned)((inter + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
     const int ng_h = (hidden + group - 1) / group, ng_i = (inter + group - 1) / group;
     wg_q4_grouped_launch<0>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_g, inter,
@@ -4932,7 +5593,7 @@ int wg_experts_mlp_q4(const unsigned long long *ptrs, const int *counts, int ne,
     wg_q4_grouped_launch<1>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_u, inter,
                                                     hidden, ng_h, log2group);
     wg_silu_mul<<<(unsigned)((gn + 255) / 256), 256, 0, g_stream>>>(g_ex_g, g_ex_u, (long)gn);
-    wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_g, g_ex_xh, g_ex_s, inter);
+    wg_x_prep(rows, g_ex_g, g_ex_xh, g_ex_s, inter);
     dim3 gd((unsigned)((hidden + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
     wg_q4_grouped_launch<2>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_y, hidden,
                                                     inter, ng_i, log2group);
@@ -5118,7 +5779,7 @@ int wg_experts_mlp_q4_acc(const unsigned long long *ptrs, const int *counts, int
     wg_gather_rows<<<(unsigned)((xn + 255) / 256), 256, 0, g_stream>>>(g_mx_src, g_ex_idx, g_ex_x,
                                                                        (long)xn, hidden);
     const unsigned tiles = (unsigned)((maxn + GM_BN - 1) / GM_BN);
-    wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_x, g_ex_xh, g_ex_s, hidden);
+    wg_x_prep(rows, g_ex_x, g_ex_xh, g_ex_s, hidden);
     dim3 gi((unsigned)((inter + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
     const int ng_h = (hidden + group - 1) / group, ng_i = (inter + group - 1) / group;
     wg_q4_grouped_launch<0>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_g, inter,
@@ -5126,7 +5787,7 @@ int wg_experts_mlp_q4_acc(const unsigned long long *ptrs, const int *counts, int
     wg_q4_grouped_launch<1>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_u, inter,
                                                     hidden, ng_h, log2group);
     wg_silu_mul<<<(unsigned)((gn + 255) / 256), 256, 0, g_stream>>>(g_ex_g, g_ex_u, (long)gn);
-    wg_x_to_half<<<(unsigned)rows, 256, 0, g_stream>>>(g_ex_g, g_ex_xh, g_ex_s, inter);
+    wg_x_prep(rows, g_ex_g, g_ex_xh, g_ex_s, inter);
     dim3 gd((unsigned)((hidden + GM_BM - 1) / GM_BM), tiles, (unsigned)ne);
     wg_q4_grouped_launch<2>(tiles, ne, g_ex_tab, g_ex_xh, g_ex_s, g_ex_y, hidden,
                                                     inter, ng_i, log2group);
@@ -5599,7 +6260,7 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
         cudaEventRecord(ev[0], g_stream);
     }
     // In-projections, straight into the scan's buffers.
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(xin, g_gl_xh, g_gl_xs, hidden);
+    wg_x_prep(n, xin, g_gl_xh, g_gl_xs, hidden);
     // Each projection has its own group size: the registry picks 128 when
     // the column count allows it and 32 otherwise, so in- and out-projections
     // of one layer can differ.
@@ -5636,7 +6297,7 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     wg_gdn_out_k<<<(unsigned)((no * 32 + 255) / 256), 256, 0, g_stream>>>(g_pf_d, g_pf_b, d_norm,
                                                                          n, nvh, dv, eps);
     // Out-projection.
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_pf_b, g_gl_xh, g_gl_xs, vd);
+    wg_x_prep(n, g_pf_b, g_gl_xh, g_gl_xs, vd);
     dim3 go((unsigned)((hidden + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
     wg_q4_gemm_launch(oq, os, g_gl_xh, g_gl_xs, g_gl_res, NULL, hidden,
                                                vd, n, ngr(vd, lg_o), lg_o);
@@ -5818,7 +6479,7 @@ int wg_gqa_proj(const float *x_host, int n, int hidden, const void *wq, const fl
         return -1;
     }
     auto ngr = [](int cols, int lg) { return (cols + (1 << lg) - 1) >> lg; };
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(xin, g_gq_xh, g_gq_xs, hidden);
+    wg_x_prep(n, xin, g_gq_xh, g_gq_xs, hidden);
     const unsigned nt = (unsigned)((n + GM_BN - 1) / GM_BN);
     wg_q4_gemm_launch(
         wq, sq, g_gq_xh, g_gq_xs, g_gq_q, NULL, qw, hidden, n, ngr(hidden, lgq), lgq);
@@ -5875,7 +6536,7 @@ int wg_gqa_attn_out(int n, int qpos0, const void *k, const void *v, const void *
             break;
     }
     if (rc != 0) return rc;
-    wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(g_gq_o, g_gq_xh, g_gq_xs, qd);
+    wg_x_prep(n, g_gq_o, g_gq_xh, g_gq_xs, qd);
     const int ng = (qd + (1 << lgo) - 1) >> lgo;
     wg_q4_gemm_launch(wo, so, g_gq_xh, g_gq_xs, g_gq_res, NULL, hidden, qd, n, ng, lgo);
     if (cudaGetLastError() != cudaSuccess) return -1;
