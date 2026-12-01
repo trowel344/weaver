@@ -372,7 +372,7 @@ Most of these exist because a measurement forced one.
 cargo test --release --offline
 ```
 
-294 tests. They need the fixtures in `target/hf/` (see Requirements). The interesting ones are the oracles rather than the unit tests:
+299 tests. They need the fixtures in `target/hf/` (see Requirements). The interesting ones are the oracles rather than the unit tests:
 - **`tests/reference.rs`** compares the engine's logits against HuggingFace
   `transformers` at *every position*, on 8 families, at ≤1e-4 relative error. The
   reference data comes from `bench/ref_logits.py`. A missing dump is a **failure**,
