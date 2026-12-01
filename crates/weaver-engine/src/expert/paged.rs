@@ -267,7 +267,8 @@ pub struct Q4Paged {
     host_slots: Vec<AlignedBuf>,
     /// Optional host-RAM tier between the drive and VRAM (`with_ram`).
     ram: Option<RamTier>,
-    /// Exclusive RAM tier (`WEAVER_RAM_MODE=exclusive`): a blob lives in VRAM or
+    /// Exclusive RAM tier (the default; `WEAVER_RAM_MODE=inclusive` restores the old
+    /// copy-on-read tier): a blob lives in VRAM or
     /// in RAM, not both. VRAM evictions are demoted into RAM, promotions empty
     /// the RAM slot, and drive reads no longer also write RAM, so the distinct
     /// capacity is VRAM slots + RAM slots rather than whichever is larger.
@@ -763,7 +764,9 @@ impl Q4Paged {
     pub fn with_ram(mut self, cap: usize) -> Self {
         if cap > 0 && matches!(self.tier, Tier::Device { .. }) {
             self.ram = Some(RamTier::new(self.layout.blob_bytes(), cap));
-            self.exclusive = std::env::var("WEAVER_RAM_MODE").map(|v| v == "exclusive").unwrap_or(false);
+            // Exclusive by default: 35B at 99.6k real text, 6 GiB, 19.5 tok/s against
+            // 14.3 inclusive and 12.5 with no tier (GOALS.md, 2026-12-01).
+            self.exclusive = std::env::var("WEAVER_RAM_MODE").map(|v| v != "inclusive").unwrap_or(true);
         }
         self
     }

@@ -249,16 +249,18 @@ fn main() {
     // this box before). Capped at the number of experts that exist.
     let total_blobs = c.n_layers * c.n_experts;
     let ram_cap = match std::env::var("WEAVER_RAM_GIB") {
-        Ok(v) if v == "auto" || v.is_empty() => match mem_available_mib() {
-            Some(mib) => {
-                let usable = (mib - 1500.0).max(0.0);
-                ((usable * MIB) as usize / layout.blob_bytes()).min(total_blobs)
-            }
-            None => 0,
-        },
         Ok(v) => {
-            let gib: f64 = v.parse().unwrap_or(0.0);
-            (((gib * (1u64 << 30) as f64) as usize) / layout.blob_bytes()).min(total_blobs)
+            let avail = mem_available_mib().map(|m| (m * MIB) as u64).unwrap_or(0);
+            let (bytes, asked) = weaver_engine::budget::ram_tier_bytes(&v, avail);
+            if bytes < asked {
+                eprintln!(
+                    "A2RAM clamped {:.1} -> {:.1} GiB ({:.1} GiB available, 3 GiB kept free)",
+                    asked as f64 / (1u64 << 30) as f64,
+                    bytes as f64 / (1u64 << 30) as f64,
+                    avail as f64 / (1u64 << 30) as f64
+                );
+            }
+            ((bytes as usize) / layout.blob_bytes()).min(total_blobs)
         }
         // Off unless asked for. Measured on this box: a tier that fits in the ~2.9 GB
         // spare held 587 slots, converted 10 of 12,288 requests, and ran *slower*

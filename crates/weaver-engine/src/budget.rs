@@ -241,6 +241,26 @@ pub fn mem_available_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
+/// Headroom the host-RAM expert tier always leaves to everything else.
+pub const RAM_TIER_HEADROOM: u64 = 3 << 30;
+
+/// Bytes for the host-RAM expert tier from a `WEAVER_RAM_GIB` value (`auto` or
+/// GiB), never more than `available - RAM_TIER_HEADROOM`.
+///
+/// An explicit size used to be taken as given. On 2026-12-01 a 6 GiB tier was
+/// allocated with less than that spare and the box thrashed hard enough to
+/// freeze before the OOM killer acted, so an explicit request is now a ceiling,
+/// not a promise. Returns `(granted, requested)`; they differ when clamped.
+pub fn ram_tier_bytes(value: &str, available: u64) -> (u64, u64) {
+    let ceiling = available.saturating_sub(RAM_TIER_HEADROOM);
+    let requested = if value == "auto" || value.is_empty() {
+        ceiling
+    } else {
+        (value.parse::<f64>().unwrap_or(0.0).max(0.0) * (1u64 << 30) as f64) as u64
+    };
+    (requested.min(ceiling), requested)
+}
+
 /// A configuration that fits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvPlan {
@@ -719,6 +739,22 @@ pub fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_explicit_ram_tier_never_eats_the_headroom() {
+        let gib = 1u64 << 30;
+        // Plenty spare: the request is granted as asked.
+        assert_eq!(ram_tier_bytes("6", 12 * gib), (6 * gib, 6 * gib));
+        // Tight box: clamped to available minus the headroom.
+        assert_eq!(ram_tier_bytes("6", 7 * gib), (4 * gib, 6 * gib));
+        // Less than the headroom free: nothing.
+        assert_eq!(ram_tier_bytes("6", 2 * gib).0, 0);
+        // auto takes the whole ceiling.
+        assert_eq!(ram_tier_bytes("auto", 10 * gib).0, 7 * gib);
+        // Garbage and negatives are off, not a panic.
+        assert_eq!(ram_tier_bytes("lots", 10 * gib).0, 0);
+        assert_eq!(ram_tier_bytes("-2", 10 * gib).0, 0);
+    }
+
     use super::*;
 
     use crate::cfg::ArchConfig;

@@ -736,15 +736,20 @@ impl Session {
                 // Host-RAM second tier for experts evicted from VRAM. The pager
                 // reads with O_DIRECT, so without it every miss goes to the SSD
                 // — and an agent's short tool-result prefills touch nearly every
-                // expert, many of them cold. `WEAVER_RAM_GIB=<GiB>|auto`; auto
-                // keeps 3 GiB of headroom (this box has been OOM-killed before).
+                // expert, many of them cold. `WEAVER_RAM_GIB=<GiB>|auto`; either
+                // way it leaves 3 GiB of headroom (a fixed 6 GiB froze this box).
                 let ram_slots = match std::env::var("WEAVER_RAM_GIB") {
                     Ok(v) if use_gpu => {
-                        let bytes = if v == "auto" {
-                            crate::budget::mem_available_bytes().unwrap_or(0).saturating_sub(3 << 30)
-                        } else {
-                            (v.parse::<f64>().unwrap_or(0.0) * (1u64 << 30) as f64) as u64
-                        };
+                        let avail = crate::budget::mem_available_bytes().unwrap_or(0);
+                        let (bytes, asked) = crate::budget::ram_tier_bytes(&v, avail);
+                        if bytes < asked {
+                            note!(
+                                "  experts: ram tier clamped {:.1} -> {:.1} GiB ({:.1} GiB available, 3 GiB kept free)",
+                                asked as f64 / (1u64 << 30) as f64,
+                                bytes as f64 / (1u64 << 30) as f64,
+                                avail as f64 / (1u64 << 30) as f64
+                            );
+                        }
                         ((bytes / layout.blob_bytes() as u64) as usize).min(c.n_layers * c.n_experts)
                     }
                     _ => 0,
