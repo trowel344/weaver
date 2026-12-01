@@ -7,7 +7,41 @@ what actually passes.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-02
+
+### Added
+
+- **An exclusive host-RAM expert tier, now the default tier mode.** An expert evicted
+  from VRAM moves into RAM (copied off the decode path by a reader thread) and its RAM
+  slot is freed when it is promoted back, so VRAM and RAM hold different experts. 35B
+  at 99,594 tokens of real text, 6 GiB tier: decode **12.5 -> 19.5 tok/s**, 95.2% of
+  expert requests served without the drive, drive traffic 88 -> 24.5 MiB/token.
+  `WEAVER_RAM_MODE=inclusive` restores the old copy-on-read tier (14.3 tok/s). The
+  tier is still off unless `WEAVER_RAM_GIB` is set.
+- **MTP self-speculation for dense models held on the card** (`WEAVER_MTP=1`, greedy
+  turns only). The checkpoint's own one-layer multi-token-prediction head drafts a
+  token, a batched verify checks it, and the output is identical to plain greedy.
+  Ornith-1.5-9B 49.7 -> 57.9 tok/s short and 43.9 -> 49.8 at 32k; Qwen3.5-4B 79.9 ->
+  89.9 and 66.0 -> 69.5. A multi-vector 4-bit GEMV reads each weight once for 2-4
+  rows. Larger `k` measured slower, so `k=1` is the recommendation.
+- **An int8 tensor-core prefill GEMM** (`WEAVER_GEMM_MODE=w4a8`, opt-in): 4-bit
+  weights unpacked exactly to int8, activations quantized per 32 columns. With the
+  chunked scan below, 9B prefill 4k 4.24 -> 2.66 s and 32k 37.8 -> 25.2 s. Perplexity
+  unchanged on the 0.5B; it stays opt-in until it has a long-context quality check on
+  a larger model. `WEAVER_GEMM_MODE=f16acc` is a milder variant.
+- `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue forms, a pull request
+  template, and CI that builds and tests the CPU-only configuration.
+
 ### Changed
+
+- **The GatedDeltaNet prefill scan runs chunkwise on tensor cores** (WY form, 3xTF32,
+  64-token chunks) instead of token by token: the kernel goes 6.0 -> 2.0 ms per 1,024
+  rows and prefill is 5-12% faster on the 9B and 4B; outputs match the old kernel to
+  8.6e-7. `WEAVER_GDN_CHUNK=0` restores the old scan.
+- **The host-RAM tier never takes the last 3 GiB of available memory.** An explicit
+  `WEAVER_RAM_GIB=N` used to be allocated as given; a 6 GiB tier on a box with less
+  spare froze it before the OOM killer acted. Both explicit and `auto` sizes are now
+  clamped to `MemAvailable - 3 GiB`, and `weaver` / `bench_a2` say when they clamp.
 
 - **A big checkpoint loads in 2-3.4 s instead of 14-33 s.** The packed dense
   halves are F32 on disk (9.2 GB for the 35B, 22.9 GB for the 122B), so every

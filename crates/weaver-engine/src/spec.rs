@@ -366,7 +366,7 @@ pub fn spec_generate_separate(
         let mut drafts = Vec::with_capacity(cfg.k);
         let mut pdists: Vec<Vec<f32>> = Vec::with_capacity(cfg.k);
         let mut logits = d_prev.clone();
-        for i in 0..cfg.k {
+        for _ in 0..cfg.k {
             let d = distribution(&logits, &cfg.gen);
             let tok = sample_from(&d, &mut rng);
             drafts.push(tok);

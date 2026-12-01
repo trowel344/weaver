@@ -26,7 +26,7 @@ use crate::math::{self, W};
 
 #[cfg(test)]
 use super::cache::F32Rows;
-use super::cache::{KvRows, KvWidth, LayerCache};
+use super::cache::{KvRows, LayerCache};
 
 pub struct Gqa {
     /// `[q_dim x hidden]` row-major, the HF `nn.Linear` layout.

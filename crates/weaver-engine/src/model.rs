@@ -121,7 +121,7 @@ pub struct Model {
 fn shed_layer_to_q4(layer: &Layer, cfg: &ArchConfig) -> usize {
     let hidden = cfg.hidden;
     let n = std::cell::Cell::new(0usize);
-    let mut put = |w: &W, rows: usize, cols: usize| {
+    let put = |w: &W, rows: usize, cols: usize| {
         if rows == 0 || cols == 0 || w.len() != rows * cols {
             return;
         }

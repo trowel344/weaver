@@ -3,3 +3,7 @@
 # Scratch: gptqmodel writes its per-layer logs into the working directory.
 /logs/
 __pycache__/
+
+# Local tooling: agent worktrees and editor/assistant configs.
+/.claude/
+/opencode.json*
