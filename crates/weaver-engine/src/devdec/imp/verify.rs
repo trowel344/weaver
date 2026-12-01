@@ -199,6 +199,13 @@ impl DenseBufs {
     }
 }
 
+/// `WEAVER_VERIFY_MQA=0` runs each verified row's attention on its own pass over
+/// the KV instead of sharing one (`dev::attn_mq`).
+fn mqa_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WEAVER_VERIFY_MQA").map(|v| v != "0").unwrap_or(true))
+}
+
 /// `WEAVER_VPROF=1`: ns per stage of the batched verify (a sync after each, so
 /// the sum exceeds an unprofiled run). 0 proj, 1 gqa rows, 2 gdn rows, 3 mlp small, 4 head.
 pub static VPROF: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -281,6 +288,11 @@ fn dense_layers(
                 if !ok {
                     return None;
                 }
+                // The shared pass reads the KV once for a pair of rows: every row is
+                // appended first, then each pair attends together (row r to the first
+                // base + r + 1 positions, the block's own causal mask).
+                let mqa = mqa_on();
+                let mut last_kv = None;
                 for r in 0..n {
                     let (q, k, vv) = (d.q.at(r), d.k.at(r), d.v.at(r));
                     let kv = if r == 0 {
@@ -292,11 +304,48 @@ fn dense_layers(
                         return None;
                     }
                     let at = v.out_kv + r * v.kv_row + g.kv_at;
-                    if !(dev::attn(q, &kv, nkv, group, hd, stride, inv, cfg.attn_output_gate, d.att.at(r))
-                        && dev::d2h(&v.pin_out, at, k, kd)
-                        && dev::d2h(&v.pin_out, at + kd, vv, kd))
-                    {
+                    if !(dev::d2h(&v.pin_out, at, k, kd) && dev::d2h(&v.pin_out, at + kd, vv, kd)) {
                         return None;
+                    }
+                    if !mqa {
+                        if !dev::attn(q, &kv, nkv, group, hd, stride, inv, cfg.attn_output_gate, d.att.at(r)) {
+                            return None;
+                        }
+                    }
+                    last_kv = Some(kv);
+                }
+                if mqa {
+                    let kv = last_kv.as_ref()?;
+                    let per = (8 / group.max(1)).max(1);
+                    let mut r0 = 0;
+                    while r0 < n {
+                        let m = per.min(n - r0);
+                        let shared = m >= 2
+                            && dev::attn_mq(
+                                d.q.at(r0),
+                                d.q.stride,
+                                kv,
+                                base + r0 + 1,
+                                m,
+                                nkv,
+                                group,
+                                hd,
+                                stride,
+                                inv,
+                                cfg.attn_output_gate,
+                                d.att.at(r0),
+                                d.att.stride,
+                            )? ;
+                        if !shared {
+                            for r in r0..r0 + m {
+                                // A row's own length: the mirror holds the whole block.
+                                let kvr = crate::gpu::DevKvView { len: base + r + 1, ..*kv };
+                                if !dev::attn(d.q.at(r), &kvr, nkv, group, hd, stride, inv, cfg.attn_output_gate, d.att.at(r)) {
+                                    return None;
+                                }
+                            }
+                        }
+                        r0 += m;
                     }
                 }
                 lap(1);

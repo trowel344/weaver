@@ -316,6 +316,56 @@ pub fn attn(
     }
 }
 
+/// [`attn`] for `nq` rows of one verification block at once: row `r` (queries
+/// `q + r * qrs` floats, output `out + r * ors`) attends to the first
+/// `len0 + r` positions of the mirror `kv`, which already holds all the rows.
+/// One pass over the KV. `Some(false)` when the shape has no such kernel (the
+/// caller runs the rows one at a time); `None` on a launch error.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_mq(
+    q: u64,
+    qrs: usize,
+    kv: &super::DevKvView,
+    len0: usize,
+    nq: usize,
+    nkv: usize,
+    group: usize,
+    hd: usize,
+    stride: usize,
+    scale: f32,
+    gated: bool,
+    out: u64,
+    ors: usize,
+) -> Option<bool> {
+    let rc = unsafe {
+        wg_d_attn_mq(
+            f(q),
+            qrs as i32,
+            kv.k as *const u8,
+            kv.v as *const u8,
+            kv.ks as *const u8,
+            kv.vs as *const u8,
+            kv.code(),
+            len0 as i32,
+            nq as i32,
+            (nkv * group) as i32,
+            nkv as i32,
+            group as i32,
+            hd as i32,
+            stride as i32,
+            scale,
+            gated as i32,
+            f(out),
+            ors as i32,
+        )
+    };
+    match rc {
+        0 => Some(true),
+        -2 => Some(false),
+        _ => None,
+    }
+}
+
 /// Rotate a device query for an 8-bit cache (`attn::rotate_q_i8`, on the card).
 pub fn rotq(q: u64, nh: usize, stride: usize, hd: usize) -> bool {
     unsafe { wg_d_rotq(q as *mut f32, nh as i32, stride as i32, hd as i32) == 0 }

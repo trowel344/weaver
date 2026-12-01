@@ -247,6 +247,26 @@ extern "C" {
         dv: i32,
         eps: f32,
     ) -> i32;
+    pub(crate) fn wg_d_attn_mq(
+        q: *const f32,
+        qrs: i32,
+        kc: *const u8,
+        vc: *const u8,
+        ks: *const u8,
+        vs: *const u8,
+        width: i32,
+        len0: i32,
+        nq: i32,
+        nh: i32,
+        nkv: i32,
+        group: i32,
+        hd: i32,
+        stride: i32,
+        scale: f32,
+        gated: i32,
+        out: *mut f32,
+        ors: i32,
+    ) -> i32;
     pub(crate) fn wg_d_attn(
         q: *const f32,
         kc: *const u8,

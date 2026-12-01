@@ -2861,7 +2861,8 @@ template <int W>
 static void wg_attn_group_launch(dim3 grid, const float *q, const void *kc, const void *vc,
                                  const unsigned short *ks, const unsigned short *vs, float *part,
                                  float *ml, int nkv, int group, int hd, int stride, int len,
-                                 int slice, int nslices, float scale) {
+                                 int slice, int nslices, float scale, int nq = 1, int qrs = 0,
+                                 size_t pstride = 0, size_t mstride = 0) {
     switch (hd / 32) {
         case 8:
             wg_attn_group_launch_e<W, 8>(grid, q, kc, vc, ks, vs, part, ml, nkv, group, stride,
@@ -2942,7 +2943,13 @@ __global__ __launch_bounds__(32 * WG_TC_WARPS, 3) void wg_attn_tc_i8_kernel(
     const float *__restrict__ q, const signed char *__restrict__ kc,
     const signed char *__restrict__ vc, const unsigned short *__restrict__ ks,
     const unsigned short *__restrict__ vs, float *__restrict__ part, float *__restrict__ ml,
-    int nkv, int group, int stride, int len, int slice, int nslices, float scale) {
+    int nkv, int group, int stride, int len, int slice, int nslices, float scale, int nq, int qrs,
+    size_t pstride, size_t mstride) {
+    // `nq` query rows share one pass over the KV (the verify rows of a block):
+    // MMA column c is head c % group of row c / group, row r attends to the first
+    // `len + r` positions. Each column is its own dot product, softmax and
+    // accumulator, so a column's result is bit-identical to a one-row launch of
+    // that row with the same slicing. `len` is row 0's.
     constexpr int HD = NB * 32;
     __shared__ __align__(16) float Psh[WG_TC_WARPS][16][8];
     __shared__ __align__(16) float Csh[WG_TC_WARPS][8];
@@ -2961,7 +2968,12 @@ __global__ __launch_bounds__(32 * WG_TC_WARPS, 3) void wg_attn_tc_i8_kernel(
     const int sl = blockIdx.y * WG_TC_WARPS + warp;
     if (sl >= nslices) return;
     const int t0 = sl * slice;
-    const int t1 = (t0 + slice < len) ? t0 + slice : len;
+    const int lenmax = len + nq - 1;
+    const int t1 = (t0 + slice < lenmax) ? t0 + slice : lenmax;
+    // Per column (heads 2tig and 2tig+1): where its row stops.
+    const int rc0 = min((2 * tig) / group, nq - 1), rc1 = min((2 * tig + 1) / group, nq - 1);
+    const int e0 = (t0 + slice < len + rc0) ? t0 + slice : len + rc0;
+    const int e1 = (t0 + slice < len + rc1) ? t0 + slice : len + rc1;
     float(*P)[8] = Psh[warp];
     float *C = Csh[warp];
     const unsigned int rowb = (unsigned int)(nkv * HD);  // bytes per position (codes)
@@ -2971,8 +2983,9 @@ __global__ __launch_bounds__(32 * WG_TC_WARPS, 3) void wg_attn_tc_i8_kernel(
     // the keys' are (block b, thread tig -> dims 32b + 8 tig + 0..7).
     uint32_t(*Q)[32] = Qsh;
     {
-        const bool real = g < group;
-        const float *qrow = q + (size_t)(kvh * group + (real ? g : 0)) * stride;
+        const bool real = g < group * nq;
+        const int gg = real ? g : 0;
+        const float *qrow = q + (size_t)(gg / group) * qrs + (size_t)(kvh * group + gg % group) * stride;
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
             float x[8], lo[8];
@@ -3050,8 +3063,10 @@ __global__ __launch_bounds__(32 * WG_TC_WARPS, 3) void wg_attn_tc_i8_kernel(
             s[3] = fmaf(tmp[3], scb, s[3]);
         }
         const float ninf = __int_as_float(0xff800000);
-        if (!va) s[0] = s[1] = ninf;
-        if (!vb) s[2] = s[3] = ninf;
+        if (!va || pa >= e0) s[0] = ninf;
+        if (!va || pa >= e1) s[1] = ninf;
+        if (!vb || pb >= e0) s[2] = ninf;
+        if (!vb || pb >= e1) s[3] = ninf;
         // Tile max per head: rows g and g+8 here, the other g over xor 4/8/16.
         float x0 = fmaxf(s[0], s[2]), x1 = fmaxf(s[1], s[3]);
 #pragma unroll
@@ -3112,20 +3127,23 @@ __global__ __launch_bounds__(32 * WG_TC_WARPS, 3) void wg_attn_tc_i8_kernel(
 
 #pragma unroll
     for (int h = 0; h < 8; ++h) {
-        if (h >= group) break;
-        float *pa = part + ((size_t)(kvh * group + h) * nslices + sl) * HD + lane * NB;
+        if (h >= group * nq) break;
+        float *pa = part + (size_t)(h / group) * pstride +
+                    ((size_t)(kvh * group + h % group) * nslices + sl) * HD + lane * NB;
 #pragma unroll
         for (int j = 0; j < NB; ++j) pa[j] = acc[h][j];
     }
     if (g == 0) {
         const int h0 = 2 * tig, h1 = 2 * tig + 1;
-        if (h0 < group) {
-            ml[((size_t)(kvh * group + h0) * nslices + sl) * 2] = m0;
-            ml[((size_t)(kvh * group + h0) * nslices + sl) * 2 + 1] = l0;
+        if (h0 < group * nq) {
+            float *o = ml + (size_t)(h0 / group) * mstride + ((size_t)(kvh * group + h0 % group) * nslices + sl) * 2;
+            o[0] = m0;
+            o[1] = l0;
         }
-        if (h1 < group) {
-            ml[((size_t)(kvh * group + h1) * nslices + sl) * 2] = m1;
-            ml[((size_t)(kvh * group + h1) * nslices + sl) * 2 + 1] = l1;
+        if (h1 < group * nq) {
+            float *o = ml + (size_t)(h1 / group) * mstride + ((size_t)(kvh * group + h1 % group) * nslices + sl) * 2;
+            o[0] = m1;
+            o[1] = l1;
         }
     }
 }
@@ -3133,21 +3151,22 @@ __global__ __launch_bounds__(32 * WG_TC_WARPS, 3) void wg_attn_tc_i8_kernel(
 static void wg_attn_tc_i8_launch(dim3 grid, const float *q, const void *kc, const void *vc,
                                  const unsigned short *ks, const unsigned short *vs, float *part,
                                  float *ml, int nkv, int group, int hd, int stride, int len,
-                                 int slice, int nslices, float scale) {
+                                 int slice, int nslices, float scale, int nq = 1, int qrs = 0,
+                                 size_t pstride = 0, size_t mstride = 0) {
     const unsigned threads = 32 * WG_TC_WARPS;
     const signed char *k = (const signed char *)kc, *v = (const signed char *)vc;
     switch (hd / 32) {
         case 8:
             wg_attn_tc_i8_kernel<8><<<grid, threads, 0, g_stream>>>(
-                q, k, v, ks, vs, part, ml, nkv, group, stride, len, slice, nslices, scale);
+                q, k, v, ks, vs, part, ml, nkv, group, stride, len, slice, nslices, scale, nq, qrs, pstride, mstride);
             break;
         case 4:
             wg_attn_tc_i8_kernel<4><<<grid, threads, 0, g_stream>>>(
-                q, k, v, ks, vs, part, ml, nkv, group, stride, len, slice, nslices, scale);
+                q, k, v, ks, vs, part, ml, nkv, group, stride, len, slice, nslices, scale, nq, qrs, pstride, mstride);
             break;
         default:
             wg_attn_tc_i8_kernel<2><<<grid, threads, 0, g_stream>>>(
-                q, k, v, ks, vs, part, ml, nkv, group, stride, len, slice, nslices, scale);
+                q, k, v, ks, vs, part, ml, nkv, group, stride, len, slice, nslices, scale, nq, qrs, pstride, mstride);
             break;
     }
 }
@@ -3156,22 +3175,23 @@ static void wg_attn_tc_i8_launch(dim3 grid, const float *q, const void *kc, cons
 __global__ void wg_attn_combine_kernel(const float *__restrict__ part,
                                        const float *__restrict__ ml,
                                        const float *__restrict__ q, float *__restrict__ out,
-                                       int nh, int hd, int stride, int nc, int gated) {
+                                       int nh, int hd, int stride, int nc, int gated, int cs) {
     const int lane = threadIdx.x & 31;
     const int h = blockIdx.x;
     if (h >= nh) return;
+    // `cs`: slices between two heads in `part`/`ml` (`nc` of them are this row's).
     float top = __int_as_float(0xff800000);
-    for (int c = 0; c < nc; ++c) top = fmaxf(top, ml[((size_t)h * nc + c) * 2]);
+    for (int c = 0; c < nc; ++c) top = fmaxf(top, ml[((size_t)h * cs + c) * 2]);
     float lsum = 0.0f;
     for (int c = 0; c < nc; ++c) {
-        lsum += ml[((size_t)h * nc + c) * 2 + 1] * __expf(ml[((size_t)h * nc + c) * 2] - top);
+        lsum += ml[((size_t)h * cs + c) * 2 + 1] * __expf(ml[((size_t)h * cs + c) * 2] - top);
     }
     float acc[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
     for (int c = 0; c < nc; ++c) {
-        const float w = __expf(ml[((size_t)h * nc + c) * 2] - top);
-        const float *pa = part + ((size_t)h * nc + c) * hd;
+        const float w = __expf(ml[((size_t)h * cs + c) * 2] - top);
+        const float *pa = part + ((size_t)h * cs + c) * hd;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int d = lane + 32 * i;
@@ -3313,6 +3333,23 @@ static int wg_attn_maxsl(int dflt) {
 
 static int g_attn_fast = 2;  // 4 = tensor-core 8-bit kernel, forced
 
+// How the tensor-core kernel cuts a row of `len` positions: slices of 256 until
+// that would be more than the cap, then `ceil(len / cap)` rounded up to a tile.
+// The cut depends on `len` only through a slow staircase, so the rows of one
+// verification block (consecutive lengths) almost always share it, which is
+// what lets them share one pass over the KV (`wg_d_attn_mq`).
+static void wg_tc_slicing(int len, int *slice, int *nsl) {
+    const int cap = wg_attn_maxsl(128);
+    int n = (len + 255) / 256;
+    int sl = 256;
+    if (n > cap) {
+        sl = (len + cap - 1) / cap;
+        sl = (sl + 15) & ~15;
+    }
+    *slice = sl;
+    *nsl = (len + sl - 1) / sl;
+}
+
 // Chunks per head. More chunks is more parallelism (the card has 24 SMs and a
 // 128k row with 64 chunks of 2048 left most of them waiting on one long chain
 // each); fewer is less combine work. 512 positions a chunk up to 128 chunks.
@@ -3352,10 +3389,8 @@ static int wg_attn_launch(const float *q, const void *kc, const void *vc, const 
     // The tensor-core kernel takes an 8-bit cache by default (mode 2) or when
     // forced (mode 4); mode 3 forces the group kernel for A/B.
     if ((g_attn_fast == 2 || g_attn_fast == 4) && width == WG_KV_I8 && hd_ok && group <= 8) {
-        int nsl = (len + 255) / 256;
-        if (nsl > wg_attn_maxsl(128)) nsl = wg_attn_maxsl(128);
-        const int slice = (len + nsl - 1) / nsl;
-        nsl = (len + slice - 1) / slice;
+        int slice, nsl;
+        wg_tc_slicing(len, &slice, &nsl);
         const size_t gaccs = (size_t)nh * (size_t)nsl * (size_t)hd;
         if (wg_attn_reserve(gaccs + (size_t)nh * (size_t)nsl * 2) != 0) return -1;
         part = g_attn_part;
@@ -3433,7 +3468,7 @@ static int wg_attn_launch(const float *q, const void *kc, const void *vc, const 
             break;
     }
     wg_attn_combine_kernel<<<(unsigned)nh, 32, 0, g_stream>>>(part, ml, q, out, nh, hd, stride,
-                                                              nchunks, gated);
+                                                              nchunks, gated, nchunks);
     return 0;
 }
 
@@ -3898,6 +3933,47 @@ int wg_d_attn(const float *q, const void *kc, const void *vc, const void *ks, co
               int gated, float *out) {
     return wg_attn_launch(q, kc, vc, ks, vs, width, len, nh, nkv, group, hd, stride, scale, gated,
                           out);
+}
+
+// `nq` (2..) rows of one verification block against one KV mirror holding the
+// block's own rows: row r (queries `q + r * qrs`, output `out + r * ors`) attends
+// to the first `len0 + r` positions. One pass over the KV for all of them, on the
+// tensor-core kernel. -2 when the shape or the cut does not allow it (the caller
+// then runs the rows one at a time).
+int wg_d_attn_mq(const float *q, int qrs, const void *kc, const void *vc, const void *ks,
+                 const void *vs, int width, int len0, int nq, int nh, int nkv, int group, int hd,
+                 int stride, float scale, int gated, float *out, int ors) {
+    if (nq < 2 || group * nq > 8 || nh != nkv * group || len0 <= 0) return -2;
+    if (width != WG_KV_I8 || !(hd == 64 || hd == 128 || hd == 256) || hd % WG_KV_BLOCK != 0) return -2;
+    if (!ks || !vs || stride < hd) return -2;
+    if (g_attn_fast != 2 && g_attn_fast != 4) return -2;
+    int slice, nsl0;
+    wg_tc_slicing(len0, &slice, &nsl0);
+    int nslast = 0;
+    for (int r = 0; r < nq; ++r) {
+        int s_r, n_r;
+        wg_tc_slicing(len0 + r, &s_r, &n_r);
+        if (s_r != slice) return -2;
+        nslast = n_r;
+    }
+    if (wg_streams() != 0) return -1;
+    const size_t pst = (size_t)nh * (size_t)nslast * (size_t)hd;
+    const size_t mst = (size_t)nh * (size_t)nslast * 2;
+    if (wg_attn_reserve((size_t)nq * (pst + mst)) != 0) return -1;
+    float *part = g_attn_part;
+    float *ml = g_attn_part + (size_t)nq * pst;
+    dim3 tgrid((unsigned)nkv, (unsigned)((nslast + WG_TC_WARPS - 1) / WG_TC_WARPS));
+    wg_attn_tc_i8_launch(tgrid, q, kc, vc, (const unsigned short *)ks, (const unsigned short *)vs,
+                         part, ml, nkv, group, hd, stride, len0, slice, nslast, scale, nq, qrs, pst,
+                         mst);
+    for (int r = 0; r < nq; ++r) {
+        int s_r, n_r;
+        wg_tc_slicing(len0 + r, &s_r, &n_r);
+        wg_attn_combine_kernel<<<(unsigned)nh, 32, 0, g_stream>>>(
+            part + (size_t)r * pst, ml + (size_t)r * mst, q + (size_t)r * qrs, out + (size_t)r * ors,
+            nh, hd, stride, n_r, gated, nslast);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 // Rotate a device query for an 8-bit cache: `attn::rotate_q_i8` on the card.
