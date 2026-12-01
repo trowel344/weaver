@@ -7,6 +7,37 @@ what actually passes.
 
 ## [Unreleased]
 
+### Added
+
+- **One-line install.** `install.sh` (`curl -fsSL …/install.sh | sh`) picks the CUDA
+  or CPU build from `nvidia-smi`, checks the archive's SHA-256, and installs `weaver`
+  and `pack_q4` to `~/.local/bin`. A release workflow builds both archives on every
+  version tag.
+- **`weaver pull <org/name>`** downloads a safetensors checkpoint from Hugging Face
+  into `~/.local/share/weaver/models` (or `$WEAVER_PULL_DIR`): only the files the
+  engine reads, resumable, each large file checked against the hub's SHA-256, gated
+  repos through `HF_TOKEN` or the `hf auth login` token. A mixture-of-experts model is
+  packed for the pager afterwards (`--recover` for GPTQ sources) and its source
+  removed unless `--keep-source` is given. It shells out to `curl`; the workspace still
+  has no dependencies. Loading a model never touches the network.
+
+### Changed
+
+- **The CUDA runtime is linked statically** when the toolkit ships
+  `libcudart_static.a`, so a binary needs only the NVIDIA driver.
+  `WEAVER_CUDART=dynamic` restores the shared library.
+- **`WEAVER_CUDA_ARCHS`** builds for several GPU generations (`80,86,89,90`; the last
+  also embeds PTX). The default stays `sm_89`. A GPU older than `sm_80` is now
+  refused at initialisation, so the engine takes the CPU path instead of failing at
+  its first kernel launch.
+
+### Fixed
+
+- Qwen2/3-MoE checkpoints with `decoder_sparse_step > 1` or `mlp_only_layers` treated
+  every layer as sparse; the engine and `pack_q4` now follow the config's schedule.
+  `pack_q4` also no longer panics on the dense layers of DeepSeek-style models
+  (`first_k_dense_replace`): their container blobs are left empty.
+
 ## [0.3.0] — 2026-12-02
 
 ### Added

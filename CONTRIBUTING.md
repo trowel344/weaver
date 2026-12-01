@@ -53,6 +53,15 @@ as a pass. Say in the pull request which gates you could and could not run.
 - Keep the zero-dependency rule unless a speed gate needs the dependency; say which
   one in the description.
 
+## Releases
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`: it builds the CUDA
+(`WEAVER_CUDA_ARCHS=80,86,89,90`, static runtime) and CPU-only Linux archives,
+and publishes them with that version's `CHANGELOG.md` section as the notes.
+`install.sh` downloads from the latest release, so move `[Unreleased]` under a version
+heading before tagging. To try the installer on local archives first:
+`WEAVER_INSTALL_FROM=<dir with the .tar.gz and .sha256> sh install.sh`.
+
 ## Reporting bugs
 
 Use the bug report form. The most useful reports include the hardware, the model and

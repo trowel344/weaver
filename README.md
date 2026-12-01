@@ -14,6 +14,29 @@ cold, from disk.
 It is not portable, and it is not a serving stack: one box, one conversation at a time.
 The engine emits tokens, and `weaver` is a small terminal chat front end for them.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/trowel344/weaver/master/install.sh | sh
+weaver pull Qwen/Qwen3.5-4B     # any safetensors checkpoint on Hugging Face
+weaver
+```
+
+The installer picks the CUDA build when it finds an NVIDIA GPU with compute
+capability 8.0 or newer (RTX 30-series and later) and the CPU build otherwise, checks
+the download against its SHA-256, and puts `weaver` and `pack_q4` in `~/.local/bin`.
+The CUDA build has the CUDA runtime linked in, so it needs only the NVIDIA driver
+for CUDA 12 (525 or newer), not the CUDA toolkit. Prebuilt binaries are Linux x86_64; anywhere
+else, [build from source](#quick-start).
+
+`weaver pull` downloads the files the engine reads into
+`~/.local/share/weaver/models`, resumes if interrupted, and checks each large
+file's SHA-256. A mixture-of-experts model is then packed for the expert pager (it
+needs the original's size again in free disk space while it packs, and the original is
+deleted afterwards unless you pass `--keep-source`). Gated models need `HF_TOKEN` or
+a token from `hf auth login`. `weaver` then lists the model on its setup screen, or
+`weaver --model Qwen/Qwen3.5-4B` starts it directly.
+
 ---
 
 ## Requirements
@@ -21,20 +44,24 @@ The engine emits tokens, and `weaver` is a small terminal chat front end for the
 Weaver is research software tuned for one machine, and every number in this repository
 was measured on it. What it was built and tested on:
 
-- **GPU:** NVIDIA RTX 4060 Laptop, 8 GiB (Ada, `sm_89`). The CUDA build targets `sm_89`
-  only (`crates/weaver-engine/build.rs`); another Ada card should work, other
-  architectures need that flag changed and are untested.
+- **GPU:** NVIDIA RTX 4060 Laptop, 8 GiB (Ada, `sm_89`). The release binary also
+  carries code for `sm_80`/`86`/`90` and PTX for newer cards; those run but are
+  untested. A source build targets `sm_89` unless `WEAVER_CUDA_ARCHS` says otherwise
+  (`WEAVER_CUDA_ARCHS=80,86,89,90 cargo build --release`). Cards older than `sm_80`
+  fall back to the CPU path.
 - **RAM / disk:** 15 GiB of RAM and an NVMe drive. The large MoE models stream experts
   from disk with `O_DIRECT`, so a fast SSD matters more than anything else.
-- **Software:** Linux, a stable Rust toolchain, and the CUDA toolkit (`nvcc` on `PATH`,
-  `libcudart`).
+- **Software:** Linux and the NVIDIA driver for the prebuilt binary. Building from
+  source needs a stable Rust toolchain and the CUDA toolkit (`nvcc` on `PATH`); the
+  runtime is linked statically when the toolkit ships `libcudart_static.a`
+  (`WEAVER_CUDART=dynamic` links `libcudart.so` instead).
 
 **No GPU?** Without `nvcc` the build prints a warning and produces a CPU-only binary;
 every feature still runs, just slowly. That is a design rule (below), checked in CI.
 
-**No weights are included.** Models come from Hugging Face; `bench/MODELS.md` lists
-the ones measured here and the exact command to pack each into the format the pager
-reads. The correctness suite needs small fixtures in `target/hf/`, which
+**No weights are included.** `weaver pull <org/name>` fetches a model from Hugging
+Face and packs it if it is a mixture of experts; `bench/MODELS.md` lists the ones
+measured here and the manual packing commands. The correctness suite needs small fixtures in `target/hf/`, which
 `bench/ref_logits.py` builds (it needs Python with `torch` and `transformers`).
 
 ---
@@ -64,7 +91,7 @@ and the whole CUDA FFI are hand-written.
 | gate | result |
 |---|---|
 | A1 — beat torch bf16 on models that fit | **PASS** — 4.06× / 1.78× |
-| B — agree with HF on 8 families | **PASS** — 294 tests, ~3e-7 on fixtures |
+| B — agree with HF on 8 families | **PASS** — 299 tests, ~3e-7 on fixtures |
 | C — quality within the perplexity bar | **PASS** — 10.0323 vs 9.4014 f32, **+6.7%** against +8% (was +33%) |
 | D — context: 32k without OOM | **PASS** — 0.009% cost for a narrow cache; attention 0.37 ms/layer at 18k |
 | A2 — 30B MoE from disk | **PASS** — 48.0 tok/s at 98.8% disk-free |
@@ -232,7 +259,7 @@ UI. The setup screen has three tabs:
 
 | tab | what it does |
 |---|---|
-| **Models** | local checkpoints found in `target/hf`, `models`, `target/*/dense`, `$WEAVER_MODEL`, `$WEAVER_MODELS`, `~/models`, the HuggingFace cache (`$HF_HUB_CACHE`/`$HF_HOME`/`~/.cache/huggingface/hub`, current revision of each repo), LM Studio/Ollama model dirs, or passed with `--model`/`--dense`; `--model` also takes a directory name or repo id that is already installed (`Qwen/Qwen2.5-0.5B`), and nothing is ever downloaded; shows architecture, context, size, and whether it is a base or instruct checkpoint |
+| **Models** | local checkpoints found in `target/hf`, `models`, `target/*/dense`, `$WEAVER_MODEL`, `$WEAVER_MODELS`, `~/models`, `~/.local/share/weaver/models` (where `weaver pull` puts them), the HuggingFace cache (`$HF_HUB_CACHE`/`$HF_HOME`/`~/.cache/huggingface/hub`, current revision of each repo), LM Studio/Ollama model dirs, `$WEAVER_PULL_DIR`, or passed with `--model`/`--dense`; `--model` also takes a directory name or repo id that is already installed (`Qwen/Qwen2.5-0.5B`), and nothing is downloaded except by `weaver pull`; shows architecture, context, size, and whether it is a base or instruct checkpoint |
 | **Settings** | temperature, top-p, max new tokens, context, and the system prompt |
 | **Advanced** | GPU auto/GPU/CPU, sampling seed, expert cache size, and thinking |
 
@@ -275,8 +302,8 @@ above the answer; `ctrl-t` collapses or expands it. `WEAVER_NO_TUI=1` restores t
 line-oriented loop for scripts.
 
 ```bash
-# Install the CLI once so `weaver` is on PATH
-cargo install --offline --path crates/weaver-engine --bin weaver
+# Install the CLI once so `weaver` is on PATH (pack_q4 is what `weaver pull` packs with)
+cargo install --offline --path crates/weaver-engine --bin weaver --bin pack_q4
 
 # A small resident model (auto-detects target/hf/Qwen2.5-0.5B if --model is omitted)
 weaver
@@ -315,6 +342,8 @@ Most of these exist because a measurement forced one.
 | `WEAVER_GPU=1` | Enable the CUDA path. |
 | `WEAVER_MODELS=<dirs>` | Colon-separated extra roots the model list scans (up to four levels deep). |
 | `WEAVER_MODEL=<dir>` | A checkpoint to list and use when no `--model` is given. |
+| `WEAVER_PULL_DIR=<dir>` | Where `weaver pull` downloads to (default `~/.local/share/weaver/models`); the model list scans it too. |
+| `HF_TOKEN` | Hugging Face token for `weaver pull` of a gated or private model (passed to curl on stdin, never on the command line). |
 | `WEAVER_PROF=1` | Print the per-stage split of a token (where the milliseconds actually go). |
 | `WEAVER_DEBUG_LOAD=1` | Print one line per stage of a model load (payload, embedding, layers, mirror, device decode). |
 | `WEAVER_DENSE_Q4=1` | Store the dense half at 4 bits instead of bf16. Frees ~2 GiB of VRAM, which buys ~900 expert slots: hit rate 81% -> 90%, decode 6.4 -> 10.0 tok/s. Opt-in because it reshuffles a quarter of the top-100 logits. |

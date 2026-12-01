@@ -26,6 +26,7 @@
 #include <mutex>
 #include <cuda_runtime.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,15 @@ int wg_init(int device) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return -1;
     if (device >= n) device = 0;
+    // The kernels use cp.async and int8 mma (sm_80+). An older card would
+    // fail at its first launch; refusing it here sends the engine to the CPU path.
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return -1;
+    if (prop.major < 8) {
+        fprintf(stderr, "weaver: %s is sm_%d%d; the GPU path needs sm_80 or newer, using the CPU\n",
+                prop.name, prop.major, prop.minor);
+        return -1;
+    }
     return (int)cudaSetDevice(device);
 }
 

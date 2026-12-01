@@ -727,6 +727,15 @@ fn pack_experts(
     let mut done = 0u32;
     let c = Container::write_packed(path, layout.blob_bytes(), n_blobs, |idx, dst| {
         let (layer, e) = (idx as usize / n_exp, idx as usize % n_exp);
+        if !cfg.is_moe_layer(layer) {
+            // A dense layer (DeepSeek's first_k_dense_replace, Qwen's
+            // decoder_sparse_step) keeps the container layer-major with empty
+            // blobs; the engine never routes to them.
+            dst.fill(0);
+            layout.write_header(dst);
+            done += 1;
+            return;
+        }
         layout.write_header(dst);
         let base_ptr = dst.as_mut_ptr();
         let gu_name = format!("{}layers.{layer}.mlp.experts.gate_up_proj", sh.prefix());

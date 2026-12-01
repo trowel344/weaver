@@ -1,6 +1,7 @@
 //! Finding checkpoints that are already on this machine.
 //!
-//! The engine never downloads weights. What it can do is look in the places a
+//! Loading a model never downloads anything (`weaver pull`, in [`crate::pull`],
+//! is the one command that does, and only when run). This module looks in the places a
 //! downloaded checkpoint actually lands — a project's `target/hf`, a `models`
 //! directory, the HuggingFace hub cache, LM Studio's library — and let the user
 //! name one the way they know it (`Qwen/Qwen2.5-0.5B`) instead of typing the
@@ -60,8 +61,8 @@ fn resolve_in(roots: &[(PathBuf, usize)], spec: &str) -> Result<Checkpoint, Stri
         .map(|(p, _)| p.display().to_string())
         .collect();
     Err(format!(
-        "no local checkpoint matches {spec:?} (looked in: {}). Weaver does not download \
-         weights; pass the checkpoint directory, or point WEAVER_MODELS at the library it is in.",
+        "no local checkpoint matches {spec:?} (looked in: {}). Download it with \
+         `weaver pull org/name`, pass the checkpoint directory, or point WEAVER_MODELS at the library it is in.",
         if looked.is_empty() { "no model directories found".to_string() } else { looked.join(", ") }
     ))
 }
@@ -81,6 +82,11 @@ pub fn roots() -> Vec<(PathBuf, usize)> {
                 roots.push((path, 4));
             }
         }
+    }
+
+    // Where `weaver pull` puts models when told to use another library.
+    if let Some(path) = std::env::var_os("WEAVER_PULL_DIR") {
+        roots.push((PathBuf::from(path), 4));
     }
 
     if let Some(home) = home_dir() {
@@ -370,7 +376,7 @@ mod tests {
     fn an_unknown_name_reports_where_it_looked() {
         let root = scratch("miss");
         let err = resolve_in(&[(root.clone(), 2)], "not-a-model").unwrap_err();
-        assert!(err.contains("does not download"), "{err}");
+        assert!(err.contains("weaver pull"), "{err}");
         assert!(err.contains(&root.display().to_string()), "{err}");
         let _ = fs::remove_dir_all(&root);
     }

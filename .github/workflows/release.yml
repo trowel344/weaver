@@ -1,0 +1,109 @@
+name: Release
+
+# On a version tag, build the two Linux binaries install.sh downloads and attach
+# them to a GitHub release:
+#
+#   weaver-x86_64-linux-cuda.tar.gz   CUDA runtime linked in statically; needs only
+#                                     the NVIDIA driver. sm_80/86/89/90 + PTX.
+#   weaver-x86_64-linux-cpu.tar.gz    no GPU code at all.
+#
+# Asset names carry no version, so releases/latest/download/<name> always works.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        variant: [cuda, cpu]
+    # 22.04 for an older glibc: the binary then runs on more distributions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustc --version
+
+      - name: CUDA toolkit (compiler and static runtime only)
+        if: matrix.variant == 'cuda'
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6
+          echo /usr/local/cuda-12.6/bin >> "$GITHUB_PATH"
+          echo CUDA_PATH=/usr/local/cuda-12.6 >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          WEAVER_CUDA_ARCHS: "80,86,89,90"
+        run: |
+          if [ "${{ matrix.variant }}" = cpu ]; then
+            # Hide any nvcc so the build cannot pick up CUDA by accident.
+            mkdir -p "$RUNNER_TEMP/nonvcc" && printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/nonvcc/nvcc"
+            chmod +x "$RUNNER_TEMP/nonvcc/nvcc" && export PATH="$RUNNER_TEMP/nonvcc:$PATH"
+          fi
+          cargo build --release --offline -p weaver-engine --bin weaver --bin pack_q4 2>&1 | tee build.log
+          if [ "${{ matrix.variant }}" = cuda ]; then
+            # build.rs falls back to CPU-only quietly; a CUDA release must not.
+            if grep -q "building without CUDA" build.log; then echo "::error::nvcc failed; not a CUDA build"; exit 1; fi
+            if ldd target/release/weaver | grep -q libcudart; then echo "::error::cudart linked dynamically"; exit 1; fi
+          fi
+
+      - name: Smoke test
+        run: |
+          ./target/release/weaver --help
+          ./target/release/weaver pull --help
+
+      - name: Package
+        run: |
+          name=weaver-x86_64-linux-${{ matrix.variant }}
+          mkdir "$name"
+          cp target/release/weaver target/release/pack_q4 LICENSE README.md CHANGELOG.md "$name/"
+          strip "$name/weaver" "$name/pack_q4"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.variant }}
+          path: weaver-x86_64-linux-*.tar.gz*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
+          cat >> notes.md <<'EOF'
+
+          ## Install
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/master/install.sh | sh
+          ```
+          EOF
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Weaver $GITHUB_REF_NAME" --notes-file notes.md \
+            || gh release upload "$GITHUB_REF_NAME" dist/* --clobber

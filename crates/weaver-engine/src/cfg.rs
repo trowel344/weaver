@@ -127,6 +127,11 @@ pub struct ArchConfig {
     /// Layers `< first_dense` are dense; then every `moe_freq`-th layer is MoE.
     pub first_dense: usize,
     pub moe_freq: usize,
+    /// Qwen2/3-MoE's schedule: layer `i` is sparse when `(i + 1) % sparse_step
+    /// == 0` and `i` is not in `mlp_only` (`decoder_sparse_step`,
+    /// `mlp_only_layers`). Released checkpoints use 1 and `[]`.
+    pub sparse_step: usize,
+    pub mlp_only: Vec<usize>,
 
     /// MLA dimensions (unused for GQA).
     pub q_lora: usize,
@@ -254,6 +259,12 @@ impl ArchConfig {
             topk_group: us(j, &["topk_group"]).unwrap_or(0),
             first_dense: us(j, &["first_k_dense_replace"]).unwrap_or(0),
             moe_freq: us(j, &["moe_layer_freq"]).unwrap_or(1).max(1),
+            sparse_step: us(j, &["decoder_sparse_step"]).unwrap_or(1).max(1),
+            mlp_only: j
+                .get("mlp_only_layers")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_usize()).collect())
+                .unwrap_or_default(),
             q_lora: us(j, &["q_lora_rank"]).unwrap_or(0),
             kv_lora,
             qk_nope: us(j, &["qk_nope_head_dim"]).unwrap_or(0),
@@ -287,10 +298,10 @@ impl ArchConfig {
     /// Is layer `i` sparse? DeepSeek-style models put dense layers first, so
     /// this is a schedule, not a boolean.
     pub fn is_moe_layer(&self, i: usize) -> bool {
-        if self.n_experts == 0 || i < self.first_dense {
+        if self.n_experts == 0 || i < self.first_dense || self.mlp_only.contains(&i) {
             return false;
         }
-        (i - self.first_dense) % self.moe_freq == 0
+        (i + 1) % self.sparse_step == 0 && (i - self.first_dense) % self.moe_freq == 0
     }
 
     /// Score multiplier that travels with `rope_scaling` (1.0 without it).
@@ -450,6 +461,15 @@ mod tests {
         c.moe_freq = 2;
         let sched: Vec<bool> = (0..6).map(|i| c.is_moe_layer(i)).collect();
         assert_eq!(sched, vec![false, false, true, false, true, false]);
+    }
+
+    #[test]
+    fn qwen_sparse_step_and_mlp_only_layers() {
+        let c = p(r#"{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":6,
+            "num_experts":4,"num_experts_per_tok":2,"num_attention_heads":4,
+            "decoder_sparse_step":2,"mlp_only_layers":[3]}"#);
+        let sched: Vec<bool> = (0..6).map(|i| c.is_moe_layer(i)).collect();
+        assert_eq!(sched, vec![false, true, false, false, false, true]);
     }
 
     #[test]

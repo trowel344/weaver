@@ -36,6 +36,8 @@ pub(super) fn cfg() -> ArchConfig {
         topk_group: 0,
         first_dense: 0,
         moe_freq: 1,
+        sparse_step: 1,
+        mlp_only: Vec::new(),
         q_lora: 0,
         kv_lora: 0,
         qk_nope: 0,
