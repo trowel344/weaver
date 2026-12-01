@@ -1580,3 +1580,39 @@ therefore needs ~7.2 GB with MTP: tight on the 8 GiB card when anything else hol
 off by default (sampled turns do not use it). Not done: sampled speculation (rejection
 rule; the plain sampler already sorts the 248k vocabulary per token, which would be paid
 per verified row), a multi-query attention kernel, on-device argmax for the draft.
+
+### 2026-12-01: the four changes together, re-measured on one box state
+
+Branch `perf/integrate-2026-12-01` (exclusive RAM tier, chunked GDN scan, opt-in W4A8
+prefill GEMM, dense MTP), release build, one process at a time, GPU otherwise idle
+(bench_a2 still flags `quiet=0`: 1-minute load ~3.4 at the start). `bench/gate.sh` on the
+merged tree: **PASS** — B 294 passed / 0 failed, A1 4.06x / 1.78x, A2 48.02 tok/s, V3-A
+26.17 tok/s, C 10.0323 (+6.7%), D pass. Every pair below is back to back; rounds agree
+within 1%.
+
+**9B prefill** (`bench_dense`, real ids), mean of 2 rounds:
+
+| tokens | old (recurrent GDN, exact GEMM) | + chunked GDN | + chunked GDN + `WEAVER_GEMM_MODE=w4a8` |
+|---|---|---|---|
+| 4,096 | 4.24 s | 3.97 s (-6%) | **2.66 s (-37%)** |
+| 32,768 | 37.8 s | 35.7 s (-6%) | **25.2 s (-33%)** |
+
+**Dense MTP decode** (`bench_mtp_dense`, prose, k=1, output identical to greedy):
+
+| model | ctx | plain | `WEAVER_MTP=1` | tokens/verify |
+|---|---|---|---|---|
+| 9B | 64 | 49.7 | **57.9 (+16%)** | 1.83 |
+| 9B | 32k | 43.9 | **49.8 (+13%)** | 1.90 |
+| 4B | 64 | 79.9 | **89.9 (+13%)** | 1.74 |
+| 4B | 32k | 66.0 | **69.5 (+5%)** | 1.79 |
+
+**35B decode, 99,594 real tokens** (bench_a2, 256 steps, 6 GiB tier):
+
+| tier | decode | VRAM hit | served without the drive | MiB/token | wait ms/token | TTFT |
+|---|---|---|---|---|---|---|
+| none | 12.50 | 82.7% | 82.7% | 88.3 | 62 | 219 s |
+| `WEAVER_RAM_GIB=6 WEAVER_RAM_MODE=exclusive` | **19.51** | 82.6% | **95.2%** | 24.5 | 33 | 228 s |
+
+The 35B at 100k of real text is now 0.5 tok/s from the v3 bar of 20, against the
+"12.2 tok/s quality-neutral ceiling" recorded on 2026-11-28 — that ceiling counted VRAM
+slots only.
