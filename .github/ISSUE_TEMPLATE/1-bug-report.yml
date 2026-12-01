@@ -1,0 +1,43 @@
+name: Bug report
+description: Something crashes, gives wrong output, or is slower than the recorded numbers.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems go through SECURITY.md, not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and environment variables
+      description: The exact command line, including any WEAVER_* variables.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Name and source (Hugging Face repo id), and whether it was packed with pack_q4.
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and software
+      description: GPU and VRAM, RAM, drive, OS, CUDA version, `rustc --version`, and whether the build had CUDA.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log output
+      description: What the engine printed. WEAVER_DEBUG_LOAD=1 and WEAVER_PROF=1 add useful detail.
+      render: text

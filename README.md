@@ -7,11 +7,35 @@ and a Linux/CUDA toolchain.
 The problem it exists to solve: a 4-bit 30B-class MoE is ~15 GB of expert weights
 against 8 GiB of VRAM and 15 GiB of RAM. Weaver keeps the *hot set* of experts in
 VRAM and streams the rest off the drive, then hides the streaming behind the compute.
-A 35B hybrid that needs 34.7 B parameters runs here at ~13 tok/s, and the 30B Qwen3
-MoE at ~10-12 tok/s, cold, from disk.
+A 35B hybrid (34.7 B parameters) decodes here at ~26 tok/s on a short prompt and
+16-19.5 tok/s with 100k tokens of real text in context; the 30B Qwen3 MoE at ~48 tok/s,
+cold, from disk.
 
 It is not portable, and it is not a serving stack: one box, one conversation at a time.
 The engine emits tokens, and `weaver` is a small terminal chat front end for them.
+
+---
+
+## Requirements
+
+Weaver is research software tuned for one machine, and every number in this repository
+was measured on it. What it was built and tested on:
+
+- **GPU:** NVIDIA RTX 4060 Laptop, 8 GiB (Ada, `sm_89`). The CUDA build targets `sm_89`
+  only (`crates/weaver-engine/build.rs`); another Ada card should work, other
+  architectures need that flag changed and are untested.
+- **RAM / disk:** 15 GiB of RAM and an NVMe drive. The large MoE models stream experts
+  from disk with `O_DIRECT`, so a fast SSD matters more than anything else.
+- **Software:** Linux, a stable Rust toolchain, and the CUDA toolkit (`nvcc` on `PATH`,
+  `libcudart`).
+
+**No GPU?** Without `nvcc` the build prints a warning and produces a CPU-only binary;
+every feature still runs, just slowly. That is a design rule (below), checked in CI.
+
+**No weights are included.** Models come from Hugging Face; `bench/MODELS.md` lists
+the ones measured here and the exact command to pack each into the format the pager
+reads. The correctness suite needs small fixtures in `target/hf/`, which
+`bench/ref_logits.py` builds (it needs Python with `torch` and `transformers`).
 
 ---
 
@@ -39,12 +63,12 @@ and the whole CUDA FFI are hand-written.
 
 | gate | result |
 |---|---|
-| A1 — beat torch bf16 on models that fit | **PASS** — 3.87× / 1.78× |
-| B — agree with HF on 8 families | **PASS** — 280 tests, ~3e-7 on fixtures |
+| A1 — beat torch bf16 on models that fit | **PASS** — 4.06× / 1.78× |
+| B — agree with HF on 8 families | **PASS** — 294 tests, ~3e-7 on fixtures |
 | C — quality within the perplexity bar | **PASS** — 10.0323 vs 9.4014 f32, **+6.7%** against +8% (was +33%) |
 | D — context: 32k without OOM | **PASS** — 0.009% cost for a narrow cache; attention 0.37 ms/layer at 18k |
-| A2 — 30B MoE from disk | **PASS** — 47.1 tok/s at 98.8% disk-free |
-| V3-A — 35B hybrid | **PASS** — 27.2 tok/s at 94.3% disk-free |
+| A2 — 30B MoE from disk | **PASS** — 48.0 tok/s at 98.8% disk-free |
+| V3-A — 35B hybrid | **PASS** — 26.2 tok/s at 94.3% disk-free |
 
 The bar is set by GPTQ-class 4-bit (+5.3%). Weaver's dense half is solved with the
 error-compensated quantizer in `crates/weaver-engine/src/gptq_solve.rs`, at group 32
@@ -86,6 +110,7 @@ Measured on the box, one fresh process per run, real prompts, prefill included:
 |---|---|---|---|
 | Qwen2.5-0.5B, dense | 0.5 B | 1.0 G | 97 tok/s |
 | Qwen3.5-4B, dense hybrid | 4.2 B | 8.8 G | 42–46 tok/s |
+| Ornith-1.5-9B, dense hybrid | 9.0 B | 19 G | 46–50 tok/s short, 32–35 at 120k; 58 with `WEAVER_MTP=1` |
 | Qwen3.5-35B-A3B, MoE + GDN | 35 B / 3 B | 25 G | 21 tok/s, 88 % disk-free |
 | Qwen3.5-122B-A10B, MoE | 122 B / 10 B | 79 G packed | see `bench/MODELS.md` |
 
@@ -299,8 +324,11 @@ Most of these exist because a measurement forced one.
 | `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |
 | `WEAVER_CTX=<n>` | The context length the KV cache is sized for. The width is chosen from it and the memory available. |
 | `WEAVER_KV_WIDTH=f32\|f16\|bf16` | Override the KV cache's width. The automatic choice is right on this box; this is for one that is not. |
-| `WEAVER_RAM_GIB=auto\|N` | Host-RAM tier for experts. Off by default. Exclusive: an expert evicted from VRAM moves into RAM and leaves it when promoted back, so the two tiers hold different experts. On the 35B at 99.6k of real text, 6 GiB took decode 12.5 -> 19.5 tok/s (95% of expert requests served without the drive). On the 122B, the older copy-on-read tier at 6 GiB raised the hit rate 37% -> 46%; 8 GiB OOM-kills this 15 GB box. |
+| `WEAVER_RAM_GIB=auto\|N` | Host-RAM tier for experts. Off by default. Exclusive: an expert evicted from VRAM moves into RAM and leaves it when promoted back, so the two tiers hold different experts. Whatever is asked for, it never takes more than available memory minus 3 GiB, and says so when it clamps. On the 35B at 99.6k of real text: 6 GiB took decode 12.5 -> 19.5 tok/s (95% of expert requests served without the drive); with a desktop running, the clamp gave 3.6 GiB and 16.2 tok/s. |
 | `WEAVER_RAM_MODE=inclusive` | The older RAM tier, which keeps a RAM copy of every drive read (19.5 vs 14.3 tok/s for exclusive on the 35B). |
+| `WEAVER_MTP=k` | Multi-token-prediction self-speculation for dense models held on the card, on `--temp 0` turns. Output is identical to plain greedy. `k=1` measured +16% on the 9B and +13% on the 4B at short context, +13% / +5% at 32k; larger `k` loses. |
+| `WEAVER_GEMM_MODE=w4a8` | Prefill matrix multiplies on int8 tensor cores (activations quantized to int8 per 32 columns). 9B prefill 33-37% faster together with the chunked GDN scan; perplexity unchanged on the 0.5B, logits drift up to 0.57. Opt-in until it has a long-context quality check on a larger model. `f16acc` is a milder, smaller win. |
+| `WEAVER_GDN_CHUNK=0` | Use the old token-by-token GatedDeltaNet prefill scan instead of the chunked tensor-core one (on by default, 5-12% faster prefill, matches to fp32 rounding). |
 | `WEAVER_PREFETCH=m` | Speculative expert prefetch. Off by default — it measured *slower* (see `GOALS.md` V2-B). |
 | `WEAVER_ODIRECT=0` | Bypass `O_DIRECT`. Measured slower; the page cache is a tax here. |
 | `WEAVER_THREADS=N` | Host threads for the attention scan and matvecs. |
@@ -314,7 +342,7 @@ Most of these exist because a measurement forced one.
 cargo test --release --offline
 ```
 
-280 tests. The interesting ones are the oracles rather than the unit tests:
+294 tests. They need the fixtures in `target/hf/` (see Requirements). The interesting ones are the oracles rather than the unit tests:
 - **`tests/reference.rs`** compares the engine's logits against HuggingFace
   `transformers` at *every position*, on 8 families, at ≤1e-4 relative error. The
   reference data comes from `bench/ref_logits.py`. A missing dump is a **failure**,
@@ -338,7 +366,8 @@ v1 is closed — both original gates pass. Phase 2 is open and is tracked in
 The interesting part of this repository is not the code, it is the measurement record.
 `GOALS.md` and `DESIGN.md` keep theories that were *killed by measurement* — the
 prefetch predictor that ran at 2% precision and made decode 2.4x slower, the expert
-kernel shapes that lost to the simpler one, the RAM tier that cost more than it saved.
+kernel shapes that lost to the simpler one, the RAM tier that cost more than it saved
+until it stopped duplicating the VRAM cache (then it became the biggest 35B win).
 They are kept rather than deleted, because the mechanism they left behind is what any
 better predictor would plug into, and because a negative result with a number attached
 is worth more than a silence.
@@ -350,6 +379,14 @@ is worth more than a silence.
 - `GOALS.md` — the gates, the bars, the status of each, and what phase 2 still owes.
 - `DESIGN.md` — the mechanics and every measurement behind them.
 - `bench/gate.sh` — the one command that checks the whole thing.
+
+---
+
+## Contributing
+
+Bug reports and measured improvements are welcome; see
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for how a change is measured and gated here.
+Security issues: [`SECURITY.md`](SECURITY.md).
 
 ---
 

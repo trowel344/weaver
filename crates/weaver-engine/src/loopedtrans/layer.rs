@@ -231,6 +231,7 @@ impl Conv {
 
     /// `hist` holds the previous `W - 1` inputs, oldest first, `C` each; it is
     /// advanced by one row. `dynamic` is the generating input for dynamic taps.
+    #[allow(dead_code)] // the one-row reference the batched path is checked against
     fn step(&self, x: &[f32], hist: &mut [f32], width: usize, gen: Option<&[f32]>) -> Vec<f32> {
         let out = self.compute(x, hist, width, gen);
         let (c, h) = (self.channels(), width - 1);

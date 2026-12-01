@@ -1,0 +1,23 @@
+name: Improvement or measurement
+description: A speed, quality or feature idea, ideally with a number behind it.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What should change, and which number in GOALS.md it should move.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Measurements, profiles or prior art. A back-to-back A/B is worth more than a single run.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Fits the design rules
+      options:
+        - label: Works without model-specific code paths (config-driven).
+        - label: Keeps the CPU-only build working.

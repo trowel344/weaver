@@ -408,7 +408,7 @@ fn main() {
     // this is exactly the prefill's split. Printed under WEAVER_PROF below.
     let stage_prefill = weaver_engine::model::stage_prof();
     let after_prefill = experts.stats();
-    let (READ0, COPY0) = weaver_engine::expert::reader_io_ns();
+    let (read0, copy0) = weaver_engine::expert::reader_io_ns();
     // `WEAVER_A2_TRACE=<path>`: record every demand (layer, expert) access from
     // here on — i.e. decode only — for offline cache-policy simulation.
     if let Ok(path) = std::env::var("WEAVER_A2_TRACE") {
@@ -772,7 +772,7 @@ fn main() {
     // Reader-thread I/O split over the decode window: mean `pread` vs mean
     // host->device copy per disk miss. Tells a slow drive from a slow copy.
     {
-        let (r0, c0) = (READ0, COPY0);
+        let (r0, c0) = (read0, copy0);
         let (r1, c1) = weaver_engine::expert::reader_io_ns();
         let m = d.misses.max(1) as f64;
         eprintln!(

@@ -3,10 +3,21 @@
 //!
 //!     bench_gemvn [rows] [cols]
 
+#[cfg(cuda)]
 use std::time::Instant;
 
+#[cfg(cuda)]
 use weaver_engine::gpu::{self, dev};
 
+// A kernel benchmark has nothing to measure without the card, but the CPU-only
+// build must still compile (GOALS.md hard limit 3).
+#[cfg(not(cuda))]
+fn main() {
+    eprintln!("bench_gemvn needs a CUDA build (nvcc was not found at build time)");
+    std::process::exit(1);
+}
+
+#[cfg(cuda)]
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let rows: usize = a.first().and_then(|s| s.parse().ok()).unwrap_or(9216);

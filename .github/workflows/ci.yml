@@ -1,0 +1,28 @@
+name: CI
+
+# GitHub's runners have no GPU and no nvcc, so this checks the CPU-only build: the
+# design rule that every feature compiles and runs without CUDA. It cannot check
+# numerics against Hugging Face (the fixtures in target/hf are not in the repo) or
+# any speed gate; those run on the reference box with bench/gate.sh.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustc --version
+      - name: Build (CPU-only, zero dependencies, offline)
+        run: cargo build --release --offline --all-targets
+      - name: Test
+        # families_present fails by design when target/hf is absent, so that a
+        # local green suite always means the fixtures were there. CI has none.
+        run: cargo test --release --offline -- --skip families_present --test-threads=4
