@@ -1341,3 +1341,43 @@ pass is skipped when the loader already armed the file.
 Correctness: greedy 64-token traces with and without the payload are identical
 on the 4B and the 35B. The payload is the same rounding, measured once and
 reused.
+
+### 2026-12-01: an exclusive host-RAM tier: +51% over no tier, +24% over the inclusive one
+
+The RAM tier (`WEAVER_RAM_GIB`) kept a copy of every blob a disk read brought in, so its
+6 GiB mostly duplicated the VRAM hot set. `WEAVER_RAM_MODE=exclusive` makes a blob live in
+VRAM or in RAM, never both: a VRAM eviction demotes its victim into RAM (D2H on the reader
+thread, in the same job and before the incoming blob overwrites the slot, so the ordering
+is by construction), a RAM->VRAM promotion swaps the victim into the RAM slot the promoted
+blob leaves (no second RAM slot), and a drive read no longer also writes RAM. Distinct
+capacity is VRAM slots + RAM slots. Off by default until a second measurement agrees.
+
+A/B, back to back in one lock hold, bench_a2 on the Ornith 35B, wikitext (real text), 99,594-token
+prompt (`WEAVER_CTX=101376`, i8 KV), 256 decode steps, 3,158 VRAM slots, 3,853 RAM slots
+(6 GiB), box shared with other agents (`quiet=0` throughout, so absolute numbers sit below
+the 2026-11-28 table's; the ordering is what is measured):
+
+| config | decode | VRAM hit | RAM hit | drive | MiB/token from disk | wait ms/token | TTFT |
+|---|---|---|---|---|---|---|---|
+| no tier | **11.76** | 82.7% | - | 17.3% | 88.4 | 66 | 223 s |
+| inclusive, 6 GiB | **14.27** | 82.7% | 6.0% | 11.4% | 58.1 | 50 | 244 s |
+| **exclusive, 6 GiB** | **17.73** | 82.7% | 12.5% | 4.8% | **24.5** | **37** | 221 s |
+
+The VRAM hit rate is identical by construction (the VRAM policy is untouched); the whole gain
+is where the misses go. Exclusive doubles the RAM tier's conversions (10,237 vs 4,875 of
+14,188) because the RAM slots now hold blobs VRAM does not, and it cuts drive bytes 3.6x
+against no tier. Prefill cost is unchanged (221 s vs 223 s; the 244 s inclusive run is the
+copy it pays on every drive read plus box noise). Decode compute is 20 ms/token in all
+three, so the demotion D2H stays off the critical path.
+
+Correctness: `exclusive_ram_tier_demotes_promotes_and_never_duplicates` streams requests
+through a device pager with VRAM + RAM smaller than the model and, after every layer, checks
+by content that each blob in either tier equals its container bytes, that no blob is in both
+tiers, that nothing is busy or in flight; `ram_tier_demote_claim_and_clear` covers the
+never-evict-busy rule on the bare tier. `RamTier::find` now ignores a slot in flight.
+
+Not measured: a serve replay (the A/B above is the bench path). Sizing: a larger tier is
+now worth more than before (each RAM slot adds distinct capacity), but this box had 2.3 GiB
+MemAvailable left with the 6 GiB tier filled and three other processes resident, so `auto`
+(MemAvailable - 3 GiB at start) is already as far as is safe; the process is OOM-killed, not
+the allocation failed.

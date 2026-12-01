@@ -54,6 +54,14 @@ pub struct Pending {
     /// one being copied out of. Released before the expert is consumed, because
     /// after the copy lands the RAM copy is redundant.
     ram: Option<usize>,
+    /// Exclusive mode, a promotion with no victim to swap in: the RAM slot is
+    /// emptied (not just released) when the copy lands, so the blob lives in
+    /// VRAM only.
+    ram_free: bool,
+    /// Exclusive mode: the VRAM victim whose bytes this job moves into RAM
+    /// (`ram`) before overwriting its slot. Checked on arrival so a blob that
+    /// was re-requested in the meantime is not left in both tiers.
+    demoted: Option<(usize, usize)>,
 }
 
 /// Work for a reader thread.
@@ -63,9 +71,17 @@ pub struct Pending {
 enum Job {
     /// Read `idx` off the drive, keep a copy in RAM at `ram` when non-zero, and
     /// copy into VRAM at `dst`.
-    Disk { idx: u32, ram: u64, dst: u64 },
+    ///
+    /// `demote` (exclusive mode) is a RAM address: the victim currently in VRAM
+    /// at `dst` is copied out there *before* the new blob overwrites it. Same
+    /// thread, in order, so the victim's bytes cannot be lost to the overwrite.
+    Disk { idx: u32, ram: u64, dst: u64, demote: u64 },
     /// Copy an already-resident RAM blob at `src` into VRAM at `dst`.
-    Promote { idx: u32, src: u64, dst: u64 },
+    ///
+    /// `swap` (exclusive mode): the victim in VRAM at `dst` takes the RAM slot
+    /// the promoted blob leaves — out to the staging buffer, promoted blob in,
+    /// victim written to `src` — so a promotion costs no second RAM slot.
+    Promote { idx: u32, src: u64, dst: u64, swap: bool },
 }
 
 /// Host-RAM tier between the drive and the VRAM cache.
@@ -107,10 +123,41 @@ impl RamTier {
         self.arena.as_ptr() as u64 + (slot * self.blob) as u64
     }
 
+    /// A settled copy of `(layer, expert)`. A slot in flight is not offered: it
+    /// is being filled or rewritten, so its bytes are not the blob yet.
     fn find(&self, layer: usize, expert: usize) -> Option<usize> {
         self.resident
             .iter()
-            .position(|r| matches!(r, Some((l, e, _)) if *l == layer && *e == expert))
+            .enumerate()
+            .position(|(i, r)| {
+                !self.busy[i] && matches!(r, Some((l, e, _)) if *l == layer && *e == expert)
+            })
+    }
+
+    /// Exclusive mode: claim a slot to receive the VRAM victim `old`
+    /// (`(layer, expert, hits, tick)`), keeping its recency so the tier's LRU
+    /// order is the real one. `None` when there is nothing to keep or every slot
+    /// is in flight (the victim is then simply dropped).
+    fn demote_claim(&mut self, old: Option<(usize, usize, u32, u64)>) -> Option<(usize, u64, (usize, usize))> {
+        let (l, e, _, t) = old?;
+        // One copy only: a stale duplicate is replaced, not kept beside it.
+        if let Some(s) = self.find(l, e) {
+            self.clear(s);
+        }
+        let rs = self.claim(l, e, t)?;
+        Some((rs, self.addr(rs), (l, e)))
+    }
+
+    /// Empty a slot (exclusive mode: the blob moved up to VRAM).
+    fn clear(&mut self, slot: usize) {
+        self.resident[slot] = None;
+        self.busy[slot] = false;
+    }
+
+    /// Slots occupied by settled blobs.
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.resident.iter().filter(|r| r.is_some()).count()
     }
 
     fn touch(&mut self, slot: usize, tick: u64) {
@@ -220,6 +267,11 @@ pub struct Q4Paged {
     host_slots: Vec<AlignedBuf>,
     /// Optional host-RAM tier between the drive and VRAM (`with_ram`).
     ram: Option<RamTier>,
+    /// Exclusive RAM tier (`WEAVER_RAM_MODE=exclusive`): a blob lives in VRAM or
+    /// in RAM, not both. VRAM evictions are demoted into RAM, promotions empty
+    /// the RAM slot, and drive reads no longer also write RAM, so the distinct
+    /// capacity is VRAM slots + RAM slots rather than whichever is larger.
+    exclusive: bool,
     lru: bool,
     pending: HashMap<u32, Pending>,
     scratch: Vec<f32>,
@@ -352,7 +404,7 @@ impl Q4Paged {
                     let _pin = unsafe { gpu::HostPin::new(buf.as_mut_ptr(), blob) };
                     while let Ok(job) = rx.recv() {
                         let (idx, ok) = match job {
-                            Job::Disk { idx, ram, dst } => {
+                            Job::Disk { idx, ram, dst, demote } => {
                                 let t0 = std::time::Instant::now();
                                 let read = c.read_blob(idx, &mut buf).is_ok();
                                 READ_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -369,17 +421,37 @@ impl Q4Paged {
                                     };
                                 }
                                 let t1 = std::time::Instant::now();
-                                let ok = read && gpu::copy_in(dst, buf.as_slice());
+                                let mut ok = read;
+                                if ok && demote != 0 {
+                                    // SAFETY: `demote` is a RAM slot claimed for
+                                    // this victim and marked busy.
+                                    let out = unsafe {
+                                        std::slice::from_raw_parts_mut(demote as *mut u8, blob)
+                                    };
+                                    ok = gpu::copy_out(out, dst);
+                                }
+                                let ok = ok && gpu::copy_in(dst, buf.as_slice());
                                 COPY_NS.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                                 (idx, ok)
                             }
-                            Job::Promote { idx, src, dst } => {
+                            Job::Promote { idx, src, dst, swap } => {
                                 // SAFETY: as above; a promoted slot is busy until
                                 // this reader reports, so its bytes are stable.
                                 let from = unsafe {
-                                    std::slice::from_raw_parts(src as *const u8, blob)
+                                    std::slice::from_raw_parts_mut(src as *mut u8, blob)
                                 };
-                                (idx, gpu::copy_in(dst, from))
+                                if swap {
+                                    // Victim out first, promoted blob in, then
+                                    // the victim takes the RAM slot.
+                                    let ok = gpu::copy_out(buf.as_mut_slice(), dst)
+                                        && gpu::copy_in(dst, from);
+                                    if ok {
+                                        from.copy_from_slice(buf.as_slice());
+                                    }
+                                    (idx, ok)
+                                } else {
+                                    (idx, gpu::copy_in(dst, from))
+                                }
                             }
                         };
                         if out.send((idx, ok)).is_err() {
@@ -418,6 +490,7 @@ impl Q4Paged {
             tier,
             host_slots,
             ram: None,
+            exclusive: false,
             // LRU by default, measured: at 1280 slots the same 16-step decode ran
             // 68.9% hits with LRU and 36.9% with aging-LFU. Frequency pinning keeps
             // the prefill's experts resident and thrashes on the next layer, and
@@ -690,8 +763,19 @@ impl Q4Paged {
     pub fn with_ram(mut self, cap: usize) -> Self {
         if cap > 0 && matches!(self.tier, Tier::Device { .. }) {
             self.ram = Some(RamTier::new(self.layout.blob_bytes(), cap));
+            self.exclusive = std::env::var("WEAVER_RAM_MODE").map(|v| v == "exclusive").unwrap_or(false);
         }
         self
+    }
+
+    /// Switch the RAM tier between inclusive (false) and exclusive (true).
+    /// Only before the first access.
+    pub fn set_ram_exclusive(&mut self, on: bool) {
+        self.exclusive = on && self.ram.is_some();
+    }
+
+    pub fn ram_exclusive(&self) -> bool {
+        self.exclusive
     }
 
     pub fn ram_cap(&self) -> usize {
@@ -700,6 +784,11 @@ impl Q4Paged {
 
     pub fn ram_bytes(&self) -> usize {
         self.ram.as_ref().map(|r| r.bytes()).unwrap_or(0)
+    }
+
+    /// Settled blobs held in the RAM tier.
+    pub fn ram_resident(&self) -> usize {
+        self.ram.as_ref().map(|r| r.resident.iter().flatten().count()).unwrap_or(0)
     }
 
     pub fn blob_index(&self, layer: usize, expert: usize) -> u32 {
@@ -759,6 +848,7 @@ impl Q4Paged {
         let tick = self.tick;
         let blob = self.layout.blob_bytes();
         let slot = self.victim();
+        let old = self.resident[slot];
         let idx = self.blob_index(layer, expert);
 
         if matches!(self.tier, Tier::Host) {
@@ -784,9 +874,30 @@ impl Q4Paged {
             None => None,
         };
         if let Some(src) = promote {
-            // SAFETY: the slot holds this blob and is only read here.
-            let from = unsafe { std::slice::from_raw_parts(src as *const u8, blob) };
-            assert!(gpu::copy_in(self.dev_base(slot), from), "expert h2d failed");
+            // SAFETY: the slot holds this blob; nothing else touches it here.
+            let from = unsafe { std::slice::from_raw_parts_mut(src as *mut u8, blob) };
+            let dev = self.dev_base(slot);
+            if self.exclusive {
+                // Swap: the victim goes out to the staging copy, the promoted
+                // blob in, and the victim takes the RAM slot (or it is emptied
+                // when there was no victim).
+                let rs = self.ram.as_ref().and_then(|r| r.find(layer, expert)).expect("promoted slot");
+                let mut tmp = AlignedBuf::new(blob);
+                if old.is_some() {
+                    assert!(gpu::copy_out(tmp.as_mut_slice(), dev), "expert d2h failed");
+                }
+                assert!(gpu::copy_in(dev, from), "expert h2d failed");
+                if let Some((ol, oe, _, ot)) = old {
+                    from.copy_from_slice(tmp.as_slice());
+                    if let Some(r) = self.ram.as_mut() {
+                        r.resident[rs] = Some((ol, oe, ot));
+                    }
+                } else if let Some(r) = self.ram.as_mut() {
+                    r.clear(rs);
+                }
+            } else {
+                assert!(gpu::copy_in(dev, from), "expert h2d failed");
+            }
             self.stats.ram_hits += 1;
             self.reserved[slot] = false;
             self.resident[slot] = Some((layer, expert, 0, tick));
@@ -800,14 +911,26 @@ impl Q4Paged {
             .unwrap_or_else(|e| {
                 panic!("read expert blob {idx} (layer {layer} expert {expert}): {e}")
             });
+        if self.exclusive {
+            // The victim moves down to RAM before its slot is overwritten.
+            if let Some((rs, addr, _)) = self.ram.as_mut().and_then(|r| r.demote_claim(old)) {
+                // SAFETY: claimed (busy) slot, written in full.
+                let out = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, blob) };
+                assert!(gpu::copy_out(out, self.dev_base(slot)), "expert d2h failed");
+                if let Some(r) = self.ram.as_mut() {
+                    r.release(rs);
+                }
+            }
+        }
         assert!(gpu::copy_in(self.dev_base(slot), stage.as_slice()), "expert h2d failed");
         self.stats.bytes_read += bytes as u64;
         self.stats.misses += 1;
 
         // Keep a copy, so the next request for this blob is a promotion.
+        // (Exclusive mode keeps none: the victim was demoted instead.)
         let claim = match self.ram.as_mut() {
-            Some(r) => r.claim(layer, expert, tick).map(|rs| (rs, r.addr(rs))),
-            None => None,
+            Some(r) if !self.exclusive => r.claim(layer, expert, tick).map(|rs| (rs, r.addr(rs))),
+            _ => None,
         };
         if let Some((rs, dst)) = claim {
             // SAFETY: the slot was just claimed (busy) and is written in full.
@@ -859,20 +982,16 @@ impl Q4Paged {
         if self.orphans.remove(&idx) {
             if let Some(p) = self.pending.remove(&idx) {
                 self.reserved[p.slot] = false;
-                if let Some(rs) = p.ram {
-                    if let Some(r) = self.ram.as_mut() {
-                        r.release(rs);
-                    }
-                }
+                self.ram_landed(idx, p.ram, p.ram_free, p.demoted);
             }
             return;
         }
-        let ram = match self.pending.get_mut(&idx) {
+        let (ram, ram_free, demoted) = match self.pending.get_mut(&idx) {
             Some(p) => {
                 p.ready = true;
-                p.ram
+                (p.ram, p.ram_free, p.demoted)
             }
-            None => None,
+            None => (None, false, None),
         };
         // A staging slot is released the moment its bytes land: it is a cache
         // entry, not a promise to this layer, so the next speculative read may
@@ -885,9 +1004,43 @@ impl Q4Paged {
                 }
             }
         }
-        if let Some(rs) = ram {
-            if let Some(r) = self.ram.as_mut() {
+        self.ram_landed(idx, ram, ram_free, demoted);
+    }
+
+    /// The RAM side of a landed job: release (or, exclusive, empty) its RAM slot,
+    /// and enforce one-copy-only when the two tiers raced.
+    fn ram_landed(&mut self, idx: u32, ram: Option<usize>, free: bool, demoted: Option<(usize, usize)>) {
+        if !self.exclusive || self.ram.is_none() {
+            if let (Some(rs), Some(r)) = (ram, self.ram.as_mut()) {
                 r.release(rs);
+            }
+            return;
+        }
+        if let (Some(rs), Some(r)) = (ram, self.ram.as_mut()) {
+            if free {
+                r.clear(rs);
+            } else {
+                r.release(rs);
+            }
+        }
+        // A demoted blob that was asked for again while its copy was in flight
+        // was read from the drive into VRAM; the RAM copy is now the second one.
+        if let Some((l, e)) = demoted {
+            if self.find(l, e).is_some() || self.pending.contains_key(&self.blob_index(l, e)) {
+                if let Some(r) = self.ram.as_mut() {
+                    if let Some(s) = r.find(l, e) {
+                        r.clear(s);
+                    }
+                }
+            }
+        }
+        // Landed in VRAM from the drive: no RAM copy may remain.
+        if ram.is_none() {
+            let (l, e) = (idx as usize / self.n_experts, idx as usize % self.n_experts);
+            if let Some(r) = self.ram.as_mut() {
+                if let Some(s) = r.find(l, e) {
+                    r.clear(s);
+                }
             }
         }
     }
@@ -940,6 +1093,7 @@ impl Q4Paged {
                 continue;
             }
             let slot = self.victim();
+            let old = self.resident[slot];
             self.reserved[slot] = true;
             self.resident[slot] = Some((layer, e, 0, tick));
             let dst = self.dev_base(slot);
@@ -955,16 +1109,29 @@ impl Q4Paged {
             };
             if let Some((rs, src)) = promote {
                 self.stats.ram_hits += 1;
+                // Exclusive: the victim takes the slot the promoted blob leaves
+                // (a swap); with no victim the slot is emptied on arrival.
+                let (swap, demoted) = match (self.exclusive, old) {
+                    (true, Some((ol, oe, _, ot))) => {
+                        if let Some(r) = self.ram.as_mut() {
+                            r.resident[rs] = Some((ol, oe, ot));
+                        }
+                        (true, Some((ol, oe)))
+                    }
+                    _ => (false, None),
+                };
                 self.pending.insert(
                     idx,
                     Pending {
                         slot,
                         ready: false,
                         ram: Some(rs),
+                        ram_free: self.exclusive && !swap,
+                        demoted,
                     },
                 );
                 if let Tier::Device { pool, .. } = &mut self.tier {
-                    pool.submit(Job::Promote { idx, src, dst });
+                    pool.submit(Job::Promote { idx, src, dst, swap });
                 }
                 continue;
             }
@@ -973,18 +1140,28 @@ impl Q4Paged {
             // Counted here, not when the bytes arrive: a read that was issued is a
             // read the drive is doing, and the gate's MB/token must include it.
             self.stats.bytes_read += blob;
-            let claim = match self.ram.as_mut() {
-                Some(r) => r.claim(layer, e, tick).map(|rs| (rs, r.addr(rs))),
-                None => None,
+            // Inclusive: keep a RAM copy of what the drive returns. Exclusive: the
+            // drive read goes to VRAM only, and the VRAM victim goes to RAM.
+            let (ram_slot, ram_addr, demote_addr, demoted) = if self.exclusive {
+                match self.ram.as_mut().and_then(|r| r.demote_claim(old)) {
+                    Some((rs, a, k)) => (Some(rs), 0, a, Some(k)),
+                    None => (None, 0, 0, None),
+                }
+            } else {
+                let claim = match self.ram.as_mut() {
+                    Some(r) => r.claim(layer, e, tick).map(|rs| (rs, r.addr(rs))),
+                    None => None,
+                };
+                (claim.map(|(rs, _)| rs), claim.map(|(_, a)| a).unwrap_or(0), 0, None)
             };
-            let ram_slot = claim.map(|(rs, _)| rs);
-            let ram_addr = claim.map(|(_, a)| a).unwrap_or(0);
             self.pending.insert(
                 idx,
                 Pending {
                     slot,
                     ready: false,
                     ram: ram_slot,
+                    ram_free: false,
+                    demoted,
                 },
             );
             if let Tier::Device { pool, .. } = &mut self.tier {
@@ -992,6 +1169,7 @@ impl Q4Paged {
                     idx,
                     ram: ram_addr,
                     dst,
+                    demote: demote_addr,
                 });
             }
         }
@@ -1173,6 +1351,9 @@ impl Q4Paged {
             let Some(slot) = self.free_stage() else { return };
             // Whatever was staged here is about to be overwritten. If the model
             // never asked for it, those bytes were a mispredict.
+            // Exclusive mode keeps a *used* staged blob (a real resident) by
+            // demoting it; an unused guess is dropped.
+            let old = self.resident[slot].filter(|_| self.stage_used[slot]);
             if let Some((ol, oe, _, _)) = self.resident[slot] {
                 if !self.stage_used[slot] {
                     self.stats.prefetch_wasted_bytes += blob;
@@ -1202,30 +1383,54 @@ impl Q4Paged {
                         }),
                         None => None,
                     };
+                    // Exclusive: a used staged blob is a real resident and is
+                    // demoted like any victim; an unused guess is dropped.
                     if let Some((rs, src)) = promote {
+                        let (swap, demoted) = match (self.exclusive, old) {
+                            (true, Some((ol, oe, _, ot))) => {
+                                if let Some(r) = self.ram.as_mut() {
+                                    r.resident[rs] = Some((ol, oe, ot));
+                                }
+                                (true, Some((ol, oe)))
+                            }
+                            _ => (false, None),
+                        };
                         self.pending.insert(
                             idx,
                             Pending {
                                 slot,
                                 ready: false,
                                 ram: Some(rs),
+                                ram_free: self.exclusive && !swap,
+                                demoted,
                             },
                         );
-                        pool.submit(Job::Promote { idx, src, dst });
+                        pool.submit(Job::Promote { idx, src, dst, swap });
                     } else {
                         self.stats.bytes_read += blob;
+                        // `ram: 0` on purpose: a guess must not evict a resident
+                        // of the RAM tier, and a promotion it does not need is a
+                        // second copy of the blob to pay for. (Exclusive mode
+                        // does demote the staged blob it overwrites, if used.)
+                        let (ram_slot, demote_addr, demoted) = if self.exclusive {
+                            match self.ram.as_mut().and_then(|r| r.demote_claim(old)) {
+                                Some((rs, a, k)) => (Some(rs), a, Some(k)),
+                                None => (None, 0, None),
+                            }
+                        } else {
+                            (None, 0, None)
+                        };
                         self.pending.insert(
                             idx,
                             Pending {
                                 slot,
                                 ready: false,
-                                ram: None,
+                                ram: ram_slot,
+                                ram_free: false,
+                                demoted,
                             },
                         );
-                        // `ram: 0` on purpose: a guess must not evict a resident
-                        // of the RAM tier, and a promotion it does not need is a
-                        // second copy of the blob to pay for.
-                        pool.submit(Job::Disk { idx, ram: 0, dst });
+                        pool.submit(Job::Disk { idx, ram: 0, dst, demote: demote_addr });
                     }
                 }
                 Tier::Host => {
@@ -1660,6 +1865,117 @@ mod tests {
         assert_eq!(d, b);
         // Everything busy: refuse rather than overwrite a blob mid-copy.
         assert_eq!(r.claim(3, 5, 50), None);
+    }
+
+    /// Exclusive-mode bookkeeping on the bare tier: a slot in flight is neither
+    /// findable nor claimable, a demotion keeps the victim's recency, and a
+    /// duplicate is replaced rather than kept beside the new copy.
+    #[test]
+    fn ram_tier_demote_claim_and_clear() {
+        let mut r = RamTier::new(8, 2);
+        let a = r.demote_claim(Some((0, 1, 5, 100))).unwrap();
+        assert_eq!(a.2, (0, 1));
+        assert_eq!(r.find(0, 1), None, "a slot being filled must not be offered for promotion");
+        r.release(a.0);
+        assert_eq!(r.find(0, 1), Some(a.0));
+        assert_eq!(r.resident[a.0], Some((0, 1, 100)), "demotion keeps the VRAM recency");
+        // A second demotion of the same key replaces, never duplicates.
+        let a2 = r.demote_claim(Some((0, 1, 5, 200))).unwrap();
+        assert_eq!(a2.0, a.0);
+        r.release(a2.0);
+        assert_eq!(r.used(), 1);
+        // Fill up; the oldest is the victim, a busy one is never taken.
+        let b = r.demote_claim(Some((0, 2, 1, 300))).unwrap();
+        assert_ne!(b.0, a.0, "the settled slot is not reused while an empty one exists");
+        r.release(b.0);
+        // Full: the oldest settled blob (tick 200) is the victim.
+        let c = r.demote_claim(Some((0, 3, 1, 400))).unwrap();
+        assert_eq!(c.0, a.0);
+        assert_eq!(r.find(0, 1), None);
+        // Everything in flight or just claimed: refuse rather than overwrite.
+        r.release(b.0);
+        let d = r.demote_claim(Some((0, 4, 1, 500))).unwrap();
+        assert_eq!(d.0, b.0, "the busy slot must not be the victim");
+        assert_eq!(r.demote_claim(Some((0, 5, 1, 600))), None, "both slots in flight");
+        r.release(c.0);
+        r.release(d.0);
+        r.clear(c.0);
+        assert_eq!(r.used(), 1);
+        assert_eq!(r.demote_claim(None), None);
+    }
+
+    /// Exclusive RAM tier on the device: after a stream of requests far larger
+    /// than VRAM + RAM, no blob is in both tiers, every blob in either tier holds
+    /// exactly its own bytes (demotion D2H, swap-promotion and the overwrite
+    /// ordering are all checked by content), RAM serves promotions, and nothing
+    /// is left in flight or busy.
+    #[test]
+    fn exclusive_ram_tier_demotes_promotes_and_never_duplicates() {
+        if !gpu::init() {
+            return;
+        }
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-exclusive-{}.bin", std::process::id()));
+        let (hidden, inter, ne, nl) = (32usize, 32usize, 8usize, 6usize);
+        let layout = Layout::new(hidden, inter, 32);
+        write_q4_container(&tmp, &fixture(hidden, inter, ne, nl), 32).unwrap();
+        let blob = layout.blob_bytes();
+        let mut paged = Q4Paged::new(Container::open(&tmp, blob).unwrap(), layout, ne, 10, true).with_ram(14);
+        assert!(paged.on_gpu(), "device tier expected");
+        paged.set_ram_exclusive(true);
+        assert!(paged.ram_exclusive());
+        let reference = Container::open(&tmp, blob).unwrap();
+        let mut want = AlignedBuf::new(blob);
+        let mut got = vec![0u8; blob];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let check = |paged: &Q4Paged, want: &mut AlignedBuf, got: &mut Vec<u8>| {
+            let ram = paged.ram.as_ref().unwrap();
+            for (rs, r) in ram.resident.iter().enumerate() {
+                let Some((l, e, _)) = *r else { continue };
+                assert!(!ram.busy[rs], "a RAM slot is still in flight");
+                assert!(paged.find(l, e).is_none(), "({l},{e}) is in both VRAM and RAM");
+                reference.read_blob(paged.blob_index(l, e), want).unwrap();
+                let have = unsafe { std::slice::from_raw_parts(ram.addr(rs) as *const u8, blob) };
+                assert_eq!(have, want.as_slice(), "RAM slot {rs} ({l},{e}) holds the wrong bytes");
+            }
+            for (s, r) in paged.resident.iter().enumerate() {
+                let Some((l, e, _, _)) = *r else { continue };
+                reference.read_blob(paged.blob_index(l, e), want).unwrap();
+                assert!(gpu::copy_out(got, paged.dev_base(s)));
+                assert_eq!(got.as_slice(), want.as_slice(), "VRAM slot {s} ({l},{e}) holds the wrong bytes");
+            }
+        };
+        for step in 0..60 {
+            let l = step % nl;
+            let mut es: Vec<u32> = Vec::new();
+            while es.len() < 3 {
+                let e = rnd(ne) as u32;
+                if !es.contains(&e) {
+                    es.push(e);
+                }
+            }
+            paged.begin_layer(l, &es);
+            let mut rem = es.clone();
+            while let Some(e) = paged.next_ready(l, &mut rem) {
+                let _ = paged.expert(l, e as usize);
+            }
+            assert!(paged.pending.is_empty() && paged.reserved.iter().all(|r| !r));
+            check(&paged, &mut want, &mut got);
+        }
+        let st = paged.stats();
+        assert!(st.ram_hits > 0, "no promotion ever came from the RAM tier");
+        assert!(paged.ram_resident() > 0, "nothing was demoted into the RAM tier");
+        // Distinct capacity: VRAM + RAM together hold more than VRAM alone could.
+        let distinct = paged.resident.iter().flatten().count() + paged.ram_resident();
+        assert!(distinct > paged.cap(), "exclusive tiers should add up ({distinct})");
+        drop(paged);
+        std::fs::remove_file(&tmp).ok();
     }
 
     /// V2-B guardrail: the staging window sits outside the eviction pool, so a
