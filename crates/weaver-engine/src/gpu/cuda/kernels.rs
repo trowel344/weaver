@@ -601,6 +601,41 @@ pub fn q4_gemm_selftest(rows: usize, cols: usize, n: usize, group: usize, iters:
     (rc == 0).then_some((a, b, m))
 }
 
+/// The exact second form against a faster, less precise one (`mode` 1 = fp16
+/// accumulate per 32-column group, 2 = int8 weights x int8 activations) on the
+/// same random data: `(ms exact, ms new, [exact max err, exact mean err, ref rms,
+/// new max err, new mean err, max |diff|, mean |diff|])` with errors against an
+/// f64 reference on sampled outputs, normalised by the reference's rms.
+pub fn q4_gemm_selftest_mode(
+    rows: usize,
+    cols: usize,
+    n: usize,
+    group: usize,
+    iters: usize,
+    mode: i32,
+    outliers: bool,
+) -> Option<(f32, f32, [f64; 7])> {
+    if !super::init() || !group.is_power_of_two() {
+        return None;
+    }
+    let (mut a, mut b, mut e) = (0f32, 0f32, [0f64; 7]);
+    let rc = unsafe {
+        super::ffi::wg_gemm_q4_selftest_mode(
+            rows as i32,
+            cols as i32,
+            n as i32,
+            group.trailing_zeros() as i32,
+            iters as i32,
+            mode,
+            outliers as i32,
+            &mut a,
+            &mut b,
+            e.as_mut_ptr(),
+        )
+    };
+    (rc == 0).then_some((a, b, e))
+}
+
 /// Release every 4-bit dense tensor the device holds.
 pub(super) fn release_q4() {
     for (_, d) in q4_map().lock().expect("q4 lock").drain() {
