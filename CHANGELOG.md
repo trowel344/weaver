@@ -23,7 +23,10 @@ what actually passes.
   token, a batched verify checks it, and the output is identical to plain greedy.
   Ornith-1.5-9B 49.7 -> 57.9 tok/s short and 43.9 -> 49.8 at 32k; Qwen3.5-4B 79.9 ->
   89.9 and 66.0 -> 69.5. A multi-vector 4-bit GEMV reads each weight once for 2-4
-  rows. Larger `k` measured slower, so `k=1` is the recommendation.
+  rows. The rows of a verify block share one pass over the KV cache
+  (`WEAVER_VERIFY_MQA=0` turns this off), which keeps MTP ahead at long context: 9B
+  43.5 -> 52.5 tok/s at 32k and 37.3 -> 42.9 at 90k. Larger `k` measured slower, so
+  `k=1` is the recommendation.
 - **An int8 tensor-core prefill GEMM** (`WEAVER_GEMM_MODE=w4a8`, opt-in): 4-bit
   weights unpacked exactly to int8, activations quantized per 32 columns. With the
   chunked scan below, 9B prefill 4k 4.24 -> 2.66 s and 32k 37.8 -> 25.2 s. Perplexity
