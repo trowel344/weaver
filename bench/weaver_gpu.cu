@@ -1121,6 +1121,7 @@ int wg_gemv_q4_many(int n, const void *qb, const void *sb, const int *rows, int 
 // noise, and the test checks that bound.
 
 #include <cuda_fp16.h>
+#include <mma.h>
 
 #define GM_BM 64
 #define GM_BN 64
@@ -3622,6 +3623,329 @@ static int wg_gdn_scan_cfg(int dk, int dv, int *cw, int *ks, int *threads, size_
     return 0;
 }
 
+// --- GatedDeltaNet, chunkwise-parallel (the WY / UT form) -----------------------
+//
+// The recurrence S_t = a_t (I - b_t k_t k_t^T) S_{t-1} + b_t k_t v_t^T, o_t = S_t^T q_t,
+// cut into chunks of 64 tokens. With cum_i the in-chunk running sum of log a and
+// D the chunk's "delta" rows (d_i = b_i (v_i - a_i S_{i-1}^T k_i)):
+//   (I + A) D = b v - diag(b e^cum) K S_0,   A_ij = b_i e^(cum_i - cum_j) k_i.k_j  (j < i)
+//   o_i = e^cum_i q_i S_0 + sum_(l<=i) e^(cum_i - cum_l) (q_i.k_l) d_l
+//   S_end = e^cum_C S_0 + sum_l e^(cum_C - cum_l) k_l d_l^T
+// Only decay *differences* ever appear (every exponent is <= 0), so nothing
+// overflows however long the chunk or small the gate.
+// Stage 1 (wg_gdn_chunk_prep) is independent of the state, so it runs over every
+// (chunk, head) at once: A, P = e^(cum_i - cum_l) q_i.k_l, and the triangular solves
+// U = (I+A)^-1 b v, W = (I+A)^-1 b e^cum K. Stage 2 (wg_gdn_chunk_scan) is the only
+// serial part: per chunk, three small matmuls against the state. All fp32.
+
+#define GC_C 64
+#define GC_D 128
+#define GC_LD 129
+#define GC_LA 65
+// Per (head, chunk) workspace, in floats: U, W, P, then e^cum q, the (zero-padded) k rows, cum.
+#define GC_WS_Q (GC_C * GC_D * 2 + GC_C * GC_C)
+#define GC_WS_K (GC_WS_Q + GC_C * GC_D)
+#define GC_WS_CUM (GC_WS_K + GC_C * GC_D)
+#define GC_WS (GC_WS_CUM + GC_C)
+#define GC_SEG 1024
+#define GC_PREP_SMEM ((size_t)(2 * GC_C * GC_LD + 2 * GC_C * GC_LA + 2 * GC_C) * sizeof(float))
+#define GC_SCAN_SMEM ((size_t)(GC_D * 32 + 3 * GC_C * 32) * sizeof(float))
+
+// bb <- beta = sigmoid(b), aa <- log decay = -exp(a_log) softplus(a + dt).
+__global__ void wg_gdn_gates_log_k(float *__restrict__ bb, float *__restrict__ aa,
+                                   const float *__restrict__ a_log,
+                                   const float *__restrict__ dt_bias, int n, int nvh) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)n * nvh) return;
+    const int h = (int)(i % nvh);
+    bb[i] = 1.0f / (1.0f + expf(-bb[i]));
+    aa[i] = -expf(a_log[h]) * wg_softplus(aa[i] + dt_bias[h]);
+}
+
+__global__ __launch_bounds__(256) void wg_gdn_chunk_prep(
+    const float *__restrict__ cbuf, const float *__restrict__ beta,
+    const float *__restrict__ glog, float *__restrict__ ws, int nseg, int cd, int nkh, int nvh) {
+    extern __shared__ float sm[];
+    float *Ks = sm, *Qs = Ks + GC_C * GC_LD, *As = Qs + GC_C * GC_LD, *Ps = As + GC_C * GC_LA;
+    float *cum = Ps + GC_C * GC_LA, *bt = cum + GC_C;
+    const int c = blockIdx.x, h = blockIdx.y, hi = h * nkh / nvh, kd = nkh * GC_D;
+    const int tid = threadIdx.x, t0 = c * GC_C;
+    float *blk = ws + ((size_t)h * gridDim.x + c) * GC_WS;
+    for (int e = tid; e < GC_C * GC_D / 4; e += 256) {
+        const int i = e / (GC_D / 4), d4 = (e % (GC_D / 4)) * 4;
+        float4 kq = make_float4(0, 0, 0, 0), qq = kq;
+        if (t0 + i < nseg) {
+            const float *row = cbuf + (long)(t0 + i) * cd;
+            qq = *(const float4 *)(row + hi * GC_D + d4);
+            kq = *(const float4 *)(row + kd + hi * GC_D + d4);
+        }
+        float *kp = Ks + i * GC_LD + d4, *qp = Qs + i * GC_LD + d4;
+        kp[0] = kq.x; kp[1] = kq.y; kp[2] = kq.z; kp[3] = kq.w;
+        qp[0] = qq.x; qp[1] = qq.y; qp[2] = qq.z; qp[3] = qq.w;
+    }
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < GC_C; ++i) {
+            const bool ok = t0 + i < nseg;
+            s += ok ? glog[(long)(t0 + i) * nvh + h] : 0.0f;
+            cum[i] = s;
+            bt[i] = ok ? beta[(long)(t0 + i) * nvh + h] : 0.0f;
+        }
+    }
+    __syncthreads();
+    {
+        const int ti = tid >> 4, tj = tid & 15;
+        float a[4][4], p[4][4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) a[r][q] = p[r][q] = 0.0f;
+        for (int d = 0; d < GC_D; ++d) {
+            float ki[4], qi[4], kj[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                ki[r] = Ks[(ti * 4 + r) * GC_LD + d];
+                qi[r] = Qs[(ti * 4 + r) * GC_LD + d];
+                kj[r] = Ks[(tj * 4 + r) * GC_LD + d];
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    a[r][q] += ki[r] * kj[q];
+                    p[r][q] += qi[r] * kj[q];
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int i = ti * 4 + r, j = tj * 4 + q;
+                const float e = (j <= i) ? expf(cum[i] - cum[j]) : 0.0f;
+                As[i * GC_LA + j] = (j < i) ? bt[i] * e * a[r][q] : 0.0f;
+                Ps[i * GC_LA + j] = (j <= i) ? e * p[r][q] : 0.0f;
+            }
+    }
+    __syncthreads();
+    for (int e = tid; e < GC_C * GC_C; e += 256)
+        blk[2 * GC_C * GC_D + e] = Ps[(e >> 6) * GC_LA + (e & 63)];
+    if (tid < GC_C) blk[GC_WS_CUM + tid] = cum[tid];
+    for (int e = tid; e < GC_C * GC_D; e += 256) {
+        const int i = e >> 7, d = e & 127;
+        blk[GC_WS_Q + e] = Qs[i * GC_LD + d] * expf(cum[i]);
+        blk[GC_WS_K + e] = Ks[i * GC_LD + d];
+    }
+    // right-hand sides: b v (into Qs) and b e^cum K (in place in Ks)
+    for (int e = tid; e < GC_C * GC_D; e += 256) {
+        const int i = e >> 7, d = e & 127;
+        const float v = (t0 + i < nseg) ? cbuf[(long)(t0 + i) * cd + 2 * kd + h * GC_D + d] : 0.0f;
+        Qs[i * GC_LD + d] = bt[i] * v;
+        Ks[i * GC_LD + d] *= bt[i] * expf(cum[i]);
+    }
+    __syncthreads();
+    {
+        const bool isW = tid >= 128;
+        const int d = tid & 127;
+        float *X = isW ? Ks : Qs;
+        float *out = blk + (isW ? GC_C * GC_D : 0);
+        for (int ib = 0; ib < GC_C / 4; ++ib) {
+            const int i0 = ib * 4;
+            float acc[4] = {0, 0, 0, 0}, xq[4];
+            for (int j = 0; j < i0; ++j) {
+                const float x = X[j * GC_LD + d];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) acc[r] += As[(i0 + r) * GC_LA + j] * x;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float v = X[(i0 + r) * GC_LD + d] - acc[r];
+#pragma unroll
+                for (int q = 0; q < r; ++q) v -= As[(i0 + r) * GC_LA + i0 + q] * xq[q];
+                xq[r] = v;
+                X[(i0 + r) * GC_LD + d] = v;
+                out[(i0 + r) * GC_D + d] = v;
+            }
+        }
+    }
+}
+
+using namespace nvcuda;
+// c += a * b with both operands split into a TF32 high part and the TF32 rounding
+// of the remainder: three tensor-core products give an fp32-class result (one TF32
+// product alone is ~5e-4 relative, like the fp16 activations; this keeps the chunked
+// scan at the recurrent kernel's accuracy).
+template <typename FA, typename FB, typename FC>
+__device__ __forceinline__ void wg_mma3x(FC &c, const FA &a, const FB &b) {
+    FA ah, al;
+    FB bh, bl;
+#pragma unroll
+    for (int i = 0; i < FA::num_elements; ++i) {
+        const float h = wmma::__float_to_tf32(a.x[i]);
+        ah.x[i] = h;
+        al.x[i] = wmma::__float_to_tf32(a.x[i] - h);
+    }
+#pragma unroll
+    for (int i = 0; i < FB::num_elements; ++i) {
+        const float h = wmma::__float_to_tf32(b.x[i]);
+        bh.x[i] = h;
+        bl.x[i] = wmma::__float_to_tf32(b.x[i] - h);
+    }
+    wmma::mma_sync(c, al, bh, c);
+    wmma::mma_sync(c, ah, bl, c);
+    wmma::mma_sync(c, ah, bh, c);
+}
+
+// One block per (head, 32 value columns); the columns never interact. The three
+// matmuls against the state and the P*D product run on the tensor cores (TF32
+// inputs, fp32 accumulate); the state itself stays fp32 in shared memory.
+__global__ __launch_bounds__(256) void wg_gdn_chunk_scan(
+    const float *__restrict__ ws, float *__restrict__ obuf, float *__restrict__ state, int nseg,
+    int nvh, int nch) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) float sm[];
+    float *S = sm, *Dm = S + GC_D * 32, *D2 = Dm + GC_C * 32, *Tq = D2 + GC_C * 32;
+    const int h = blockIdx.x >> 2, c0 = (blockIdx.x & 3) * 32;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float *st = state + (size_t)h * GC_D * GC_D + c0;
+    for (int e = tid; e < GC_D * 32; e += 256) S[e] = st[(size_t)(e >> 5) * GC_D + (e & 31)];
+    __syncthreads();
+    const int mt = warp & 3, nt = warp >> 2;  // this warp's 16 x 16 tile of a 64 x 32 product
+    for (int c = 0; c < nch; ++c) {
+        const float *blk = ws + ((size_t)h * nch + c) * GC_WS;
+        const float *U = blk, *W = blk + GC_C * GC_D, *P = blk + 2 * GC_C * GC_D;
+        const float *Qp = blk + GC_WS_Q, *Kt = blk + GC_WS_K, *cum = blk + GC_WS_CUM;
+        const int t0 = c * GC_C;
+        const float cumC = cum[GC_C - 1];
+        {   // W S and Q' S for this tile
+            wmma::fragment<wmma::accumulator, 16, 16, 8, float> aw, aq;
+            wmma::fill_fragment(aw, 0.0f);
+            wmma::fill_fragment(aq, 0.0f);
+            for (int k = 0; k < GC_D; k += 8) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> a1, a2;
+                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> b;
+                wmma::load_matrix_sync(a1, W + mt * 16 * GC_D + k, GC_D);
+                wmma::load_matrix_sync(a2, Qp + mt * 16 * GC_D + k, GC_D);
+                wmma::load_matrix_sync(b, S + k * 32 + nt * 16, 32);
+                wg_mma3x(aw, a1, b);
+                wg_mma3x(aq, a2, b);
+            }
+            wmma::store_matrix_sync(Dm + mt * 16 * 32 + nt * 16, aw, 32, wmma::mem_row_major);
+            wmma::store_matrix_sync(Tq + mt * 16 * 32 + nt * 16, aq, 32, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int r = mt * 16 + (e >> 4), cc = nt * 16 + (e & 15);
+                const float d = U[r * GC_D + c0 + cc] - Dm[r * 32 + cc];
+                Dm[r * 32 + cc] = d;
+                D2[r * 32 + cc] = d * expf(cumC - cum[r]);
+            }
+        }
+        __syncthreads();
+        {   // O = Q' S + P D
+            wmma::fragment<wmma::accumulator, 16, 16, 8, float> o;
+            wmma::load_matrix_sync(o, Tq + mt * 16 * 32 + nt * 16, 32, wmma::mem_row_major);
+            for (int l = 0; l < (mt + 1) * 16; l += 8) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> a;
+                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> b;
+                wmma::load_matrix_sync(a, P + mt * 16 * GC_C + l, GC_C);
+                wmma::load_matrix_sync(b, Dm + l * 32 + nt * 16, 32);
+                wg_mma3x(o, a, b);
+            }
+            wmma::store_matrix_sync(Tq + mt * 16 * 32 + nt * 16, o, 32, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int r = mt * 16 + (e >> 4), cc = nt * 16 + (e & 15);
+                if (t0 + r < nseg)
+                    obuf[(size_t)(t0 + r) * nvh * GC_D + (size_t)h * GC_D + c0 + cc] = Tq[r * 32 + cc];
+            }
+        }
+        {   // S = e^cumC S + K'^T D2: 8 x 2 tiles, two per warp
+            const float eC = expf(cumC);
+            for (int tile = warp; tile < 16; tile += 8) {
+                const int km = tile >> 1, kn = tile & 1;
+                wmma::fragment<wmma::accumulator, 16, 16, 8, float> acc;
+                wmma::load_matrix_sync(acc, S + km * 16 * 32 + kn * 16, 32, wmma::mem_row_major);
+#pragma unroll
+                for (int i = 0; i < acc.num_elements; ++i) acc.x[i] *= eC;
+                for (int l = 0; l < GC_C; l += 8) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::col_major> a;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> b;
+                    wmma::load_matrix_sync(a, Kt + l * GC_D + km * 16, GC_D);
+                    wmma::load_matrix_sync(b, D2 + l * 32 + kn * 16, 32);
+                    wg_mma3x(acc, a, b);
+                }
+                wmma::store_matrix_sync(S + km * 16 * 32 + kn * 16, acc, 32, wmma::mem_row_major);
+            }
+        }
+        __syncthreads();
+    }
+    for (int e = tid; e < GC_D * 32; e += 256) st[(size_t)(e >> 5) * GC_D + (e & 31)] = S[e];
+}
+
+static float *g_gc_ws = NULL;
+static size_t g_gc_wscap = 0;
+
+// Whether the chunked scan takes this shape (and the card has its workspace).
+// WEAVER_GDN_CHUNK=0 turns it off.
+static bool wg_gdn_chunk_ok(int dk, int dv, int cd, int nkh, int nvh) {
+    const char *env = getenv("WEAVER_GDN_CHUNK");  // read per call: tests flip it
+    const bool on = !(env && env[0] == '0');
+    if (!on || dk != GC_D || dv != GC_D || (cd & 3) || nkh <= 0 || nvh % nkh) return false;
+    static bool attr = false;
+    if (!attr) {
+        if (cudaFuncSetAttribute(wg_gdn_chunk_prep, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)GC_PREP_SMEM) != cudaSuccess) {
+            return false;
+        }
+        attr = true;
+    }
+    const size_t need = (size_t)nvh * (GC_SEG / GC_C) * GC_WS * sizeof(float);
+    if (g_gc_wscap < need) {
+        if (g_gc_ws) cudaFree(g_gc_ws);
+        g_gc_ws = NULL;
+        g_gc_wscap = 0;
+        if (cudaMalloc(&g_gc_ws, need) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        g_gc_wscap = need;
+    }
+    return true;
+}
+
+// Raw S^T q for n tokens into obuf, `state` advanced. `glog` is the log decay.
+static void wg_gdn_chunk_run(const float *cbuf, const float *beta, const float *glog, float *obuf,
+                             float *state, int n, int cd, int nkh, int nvh, cudaStream_t st) {
+    const bool timing = getenv("WEAVER_GDN_TIMING") != NULL;
+    cudaEvent_t e[3];
+    if (timing) {
+        for (int i = 0; i < 3; ++i) cudaEventCreate(&e[i]);
+    }
+    float tp = 0, ts = 0;
+    for (int t = 0; t < n; t += GC_SEG) {
+        const int ns = min(GC_SEG, n - t), nch = (ns + GC_C - 1) / GC_C;
+        if (timing) cudaEventRecord(e[0], st);
+        wg_gdn_chunk_prep<<<dim3((unsigned)nch, (unsigned)nvh), 256, GC_PREP_SMEM, st>>>(
+            cbuf + (size_t)t * cd, beta + (size_t)t * nvh, glog + (size_t)t * nvh, g_gc_ws, ns, cd,
+            nkh, nvh);
+        if (timing) cudaEventRecord(e[1], st);
+        wg_gdn_chunk_scan<<<(unsigned)(nvh * 4), 256, GC_SCAN_SMEM, st>>>(
+            g_gc_ws, obuf + (size_t)t * nvh * GC_D, state, ns, nvh, nch);
+        if (timing) {
+            cudaEventRecord(e[2], st);
+            cudaEventSynchronize(e[2]);
+            float a, b;
+            cudaEventElapsedTime(&a, e[0], e[1]);
+            cudaEventElapsedTime(&b, e[1], e[2]);
+            tp += a;
+            ts += b;
+        }
+    }
+    if (timing) {
+        fprintf(stderr, "GDNCHUNK n %d prep %.3f scan %.3f ms\n", n, tp, ts);
+        for (int i = 0; i < 3; ++i) cudaEventDestroy(e[i]);
+    }
+}
+
 // zo = rmsnorm(o) * norm * silu(z), one warp per (t, value head).
 __global__ void wg_gdn_out_k(const float *__restrict__ obuf, float *__restrict__ zo,
                              const float *__restrict__ norm, int n, int nvh, int dv, float eps) {
@@ -4208,12 +4532,21 @@ int wg_gdn_prefill(const float *mixed, const float *histb, const float *conv, fl
         d_mixed, d_hist, d_conv, g_pf_c, n, cd, taps);
     const long nw = (long)n * nkh;
     wg_gdn_norm_k<<<(unsigned)((nw * 32 + 255) / 256), 256, 0, g_stream>>>(g_pf_c, n, cd, nkh, dk);
-    wg_gdn_gates_k<<<(unsigned)((sz_ba + 255) / 256), 256, 0, g_stream>>>(d_b, d_a, d_alog, d_dtb,
-                                                                          n, nvh);
+    const bool chunk = wg_gdn_chunk_ok(dk, dv, cd, nkh, nvh);
+    if (chunk) {
+        wg_gdn_gates_log_k<<<(unsigned)((sz_ba + 255) / 256), 256, 0, g_stream>>>(d_b, d_a, d_alog,
+                                                                                  d_dtb, n, nvh);
+    } else {
+        wg_gdn_gates_k<<<(unsigned)((sz_ba + 255) / 256), 256, 0, g_stream>>>(d_b, d_a, d_alog,
+                                                                              d_dtb, n, nvh);
+    }
     if (timing) cudaEventRecord(ev[2], g_stream);
-    wg_gdn_scan<<<(unsigned)(nvh * (dv / cw)), (unsigned)threads, smem, g_stream>>>(g_pf_c, d_b, d_a, g_pf_d,
-                                                                     d_state, n, cd, nkh, nvh, dk,
-                                                                     dv, cw, ks);
+    if (chunk) {
+        wg_gdn_chunk_run(g_pf_c, d_b, d_a, g_pf_d, d_state, n, cd, nkh, nvh, g_stream);
+    } else {
+        wg_gdn_scan<<<(unsigned)(nvh * (dv / cw)), (unsigned)threads, smem, g_stream>>>(
+            g_pf_c, d_b, d_a, g_pf_d, d_state, n, cd, nkh, nvh, dk, dv, cw, ks);
+    }
     if (timing) cudaEventRecord(ev[3], g_stream);
     const long no = (long)n * nvh;
     wg_gdn_out_k<<<(unsigned)((no * 32 + 255) / 256), 256, 0, g_stream>>>(g_pf_d, g_pf_b, d_norm,
@@ -5258,6 +5591,13 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
         wg_sgemm_kernel<<<gb, 256, 0, g_stream>>>(g_gl_w, xin, d_b, nvh, hidden, n);
         wg_sgemm_kernel<<<gb, 256, 0, g_stream>>>(g_gl_w + wn, xin, d_a, nvh, hidden, n);
     }
+    static int timing = -1;
+    if (timing < 0) timing = getenv("WEAVER_GDN_TIMING") != NULL;
+    cudaEvent_t ev[6];
+    if (timing) {
+        for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]);
+        cudaEventRecord(ev[0], g_stream);
+    }
     // In-projections, straight into the scan's buffers.
     wg_x_to_half<<<(unsigned)n, 256, 0, g_stream>>>(xin, g_gl_xh, g_gl_xs, hidden);
     // Each projection has its own group size: the registry picks 128 when
@@ -5270,16 +5610,28 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     dim3 gz((unsigned)((vd + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
     wg_q4_gemm_launch(zq, zs, g_gl_xh, g_gl_xs, g_pf_b, NULL, vd, hidden,
                                                n, ngr(hidden, lg_z), lg_z);
+    if (timing) cudaEventRecord(ev[1], g_stream);
     // The scan, as `wg_gdn_prefill` runs it.
     wg_gdn_conv_k<<<(unsigned)((sz_mixed + 255) / 256), 256, 0, g_stream>>>(
         d_mixed, d_hist, d_conv, g_pf_c, n, cd, taps);
     const long nw = (long)n * nkh;
     wg_gdn_norm_k<<<(unsigned)((nw * 32 + 255) / 256), 256, 0, g_stream>>>(g_pf_c, n, cd, nkh, dk);
-    wg_gdn_gates_k<<<(unsigned)((sz_ba + 255) / 256), 256, 0, g_stream>>>(d_b, d_a, d_alog, d_dtb,
-                                                                          n, nvh);
-    wg_gdn_scan<<<(unsigned)(nvh * (dv / cw)), (unsigned)threads, smem, g_stream>>>(g_pf_c, d_b, d_a, g_pf_d,
-                                                                     d_state, n, cd, nkh, nvh, dk,
-                                                                     dv, cw, ks);
+    const bool chunk = wg_gdn_chunk_ok(dk, dv, cd, nkh, nvh);
+    if (chunk) {
+        wg_gdn_gates_log_k<<<(unsigned)((sz_ba + 255) / 256), 256, 0, g_stream>>>(d_b, d_a, d_alog,
+                                                                                  d_dtb, n, nvh);
+    } else {
+        wg_gdn_gates_k<<<(unsigned)((sz_ba + 255) / 256), 256, 0, g_stream>>>(d_b, d_a, d_alog,
+                                                                              d_dtb, n, nvh);
+    }
+    if (timing) cudaEventRecord(ev[2], g_stream);
+    if (chunk) {
+        wg_gdn_chunk_run(g_pf_c, d_b, d_a, g_pf_d, d_state, n, cd, nkh, nvh, g_stream);
+    } else {
+        wg_gdn_scan<<<(unsigned)(nvh * (dv / cw)), (unsigned)threads, smem, g_stream>>>(
+            g_pf_c, d_b, d_a, g_pf_d, d_state, n, cd, nkh, nvh, dk, dv, cw, ks);
+    }
+    if (timing) cudaEventRecord(ev[3], g_stream);
     const long no = (long)n * nvh;
     wg_gdn_out_k<<<(unsigned)((no * 32 + 255) / 256), 256, 0, g_stream>>>(g_pf_d, g_pf_b, d_norm,
                                                                          n, nvh, dv, eps);
@@ -5288,6 +5640,17 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     dim3 go((unsigned)((hidden + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
     wg_q4_gemm_launch(oq, os, g_gl_xh, g_gl_xs, g_gl_res, NULL, hidden,
                                                vd, n, ngr(vd, lg_o), lg_o);
+    if (timing) {
+        cudaEventRecord(ev[4], g_stream);
+        cudaStreamSynchronize(g_stream);
+        float t01, t12, t23, t34;
+        cudaEventElapsedTime(&t01, ev[0], ev[1]);
+        cudaEventElapsedTime(&t12, ev[1], ev[2]);
+        cudaEventElapsedTime(&t23, ev[2], ev[3]);
+        cudaEventElapsedTime(&t34, ev[3], ev[4]);
+        fprintf(stderr, "GDNLAYER n %d inproj %.2f pre %.2f scan %.2f out+proj %.2f ms\n", n, t01, t12, t23, t34);
+        for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
+    }
     const int tail = n < hist ? n : hist;
     if (cudaMemcpyAsync(state, d_state, sz_state * sizeof(float), cudaMemcpyDeviceToHost,
                         g_stream) != cudaSuccess ||

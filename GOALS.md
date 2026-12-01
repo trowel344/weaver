@@ -1341,3 +1341,52 @@ pass is skipped when the loader already armed the file.
 Correctness: greedy 64-token traces with and without the payload are identical
 on the 4B and the 35B. The payload is the same rounding, measured once and
 reused.
+
+### 2026-12-01: a chunkwise-parallel GatedDeltaNet scan (prefill 4-11% faster)
+
+Measured first (`bench_dense`, Ornith-1.5-9B, 32,768 real tokens, `WEAVER_PF_TRACE=1`):
+the trace's `gdn_scan` bucket is 11.1 s of 39-40 s, but it wraps the whole GDN layer
+(4-bit projections included). Per-kernel events (`WEAVER_GDN_TIMING=1`, 768 layer calls
+of 1,024 rows): in-projections 3.4 s, conv/norm/gates 0.3 s, **the token-sequential
+`wg_gdn_scan` 4.4 s (6.04 ms per 1,024 rows)**, out-gate + out-projection 1.3 s. The rest
+is the 4-bit GEMM (~20 s) and full attention (7.0-7.4 s, 18%; 44 s of 135 s at 90k).
+
+`wg_gdn_chunk_prep` + `wg_gdn_chunk_scan` (bench/weaver_gpu.cu) replace the scan with
+the WY/UT chunked gated delta rule, 64-token chunks. Stage 1 runs over every
+(chunk, head) at once: the in-chunk `k.k` and `q.k` products with log-space cumulative
+gates (only decay *differences* appear, all exponents <= 0), and the triangular solve
+`(I+A)^-1 [b v | b e^cum k]` by substitution in fp32. Stage 2 is the only serial part:
+per chunk `W S`, `Q' S`, `P D` and `K'^T D` as TF32 tensor-core matmuls split three ways
+(hi*hi + hi*lo + lo*hi, fp32 accumulate), with the state held in fp32 shared memory.
+`WEAVER_GDN_CHUNK=0` keeps the old kernel; the chunk path takes dk = dv = 128 only and
+falls back (workspace 76 MB at 32 value heads, refused alloc or another shape) to the recurrent kernel.
+Plain one-term TF32 was tried: 3-4e-4 relative error, and 1.13 vs 1.33 ms per 1,024
+rows, so the three-term form is kept for fp32-class accuracy.
+
+Kernel time per 1,024-row call: recurrent 6.04 ms -> chunked 2.0 ms (prep 0.7 + scan
+1.3). Whole prefill, back-to-back, interleaved, same session, quiet card:
+
+| model | tokens | recurrent | chunked | gain |
+|---|---|---|---|---|
+| 9B | 4,096 | 4.39 s | 4.09 s | 6.9% |
+| 9B | 32,768 | 39.6 s | 37.4 s | 5.6% |
+| 9B | 90,000 | 135.2 s | 129.1 s | 4.5% |
+| 4B | 4,096 | 2.72 s | 2.41 s | 11.5% |
+| 4B | 32,768 | 26.3 s | 23.9 s | 9.1% |
+
+Accuracy: chunked vs recurrent kernel on the 35B/9B head shape, n = 2,500 (not a
+multiple of 64, crosses the 1,024-row workspace segment), random start state: max
+relative error **8.6e-7 outputs, 2.1e-7 state** (`gdn_chunked_scan_matches_the_recurrent_kernel`).
+Device-vs-stepwise-host parity tests pass at their old 1e-4 bars. End to end the last
+position's logits differ by max |dlogit| 0.03-0.11 (range ~27-33, same top token on the
+9B and 4B at 4k and 32k): the same size as the device-vs-host-path spread in cea2349,
+i.e. the fp16-activation noise floor, not a kernel error. 9B perplexity on 2,048 real
+tokens (`WEAVER_NLL=1 bench_dense`): 10.6992 recurrent, 10.6998 chunked (+0.006%).
+Gate C itself scores Qwen2.5-0.5B, which has no GDN layers, so it cannot see this change.
+
+Where the time is now (9B, 32k, 37.4 s): 4-bit GEMM ~20 s, full attention 7.0 s,
+GDN scan stage 2.0 ms x 768 = 1.5 s. At 90k attention is 44 s of 129 s and grows
+quadratically: it, not the scan, is the next prefill lever at long context. Prep (0.7 ms)
+is now a third of the chunked cost and runs one block per SM (96 KB of shared memory).
+`device_gdn_sub_batches_are_exact` is exact only for the recurrent kernel (chunks restart
+at a cut); for the chunked kernel it asserts 1e-5. Recommended default: on.

@@ -597,10 +597,66 @@ mod tests {
             assert!(ok, "device gdn refused: {}", crate::gpu::last_error());
             (zo, state)
         };
+        // The recurrent kernel carries nothing across a cut but the state,
+        // so cutting is exact; the chunked kernel's chunks start at the cut,
+        // so it agrees to float rounding of a different summation order.
+        std::env::set_var("WEAVER_GDN_CHUNK", "0");
         let whole = run(1000);
         let cut = run(37);
         assert_eq!(whole.0, cut.0, "outputs");
         assert_eq!(whole.1, cut.1, "state");
+        std::env::remove_var("WEAVER_GDN_CHUNK");
+        let (cw, cc) = (run(1000), run(37));
+        let rel = |x: &[f32], y: &[f32]| {
+            let sc = y.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+            x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) / sc
+        };
+        assert!(rel(&cw.0, &cc.0) < 1e-5, "chunked outputs across a cut: {}", rel(&cw.0, &cc.0));
+        assert!(rel(&cw.1, &cc.1) < 1e-5, "chunked state across a cut: {}", rel(&cw.1, &cc.1));
+    }
+
+    /// The chunkwise-parallel scan against the token-sequential kernel on the
+    /// same inputs at the 35B/9B head shape, a length that is not a multiple of
+    /// the chunk and crosses a workspace segment, and a nonzero starting state.
+    /// Prints the worst relative error of the outputs and of the state.
+    #[test]
+    fn gdn_chunked_scan_matches_the_recurrent_kernel() {
+        if !crate::gpu::init() {
+            return;
+        }
+        let (nkh, dk, nvh, dv, taps) = (4usize, 128usize, 8usize, 128usize, 4usize);
+        let cd = 2 * nkh * dk + nvh * dv;
+        let n = 2500;
+        let mixed = basis(n * cd, 141);
+        let hist = basis((taps - 1) * cd, 143);
+        let conv = basis(cd * taps, 147);
+        let z = basis(n * nvh * dv, 153);
+        let (b, a) = (basis(n * nvh, 159), basis(n * nvh, 161));
+        let (a_log, dt_bias, norm) = (basis(nvh, 167), basis(nvh, 171), basis(dv, 173));
+        let run = |chunk: bool| {
+            if chunk {
+                std::env::remove_var("WEAVER_GDN_CHUNK");
+            } else {
+                std::env::set_var("WEAVER_GDN_CHUNK", "0");
+            }
+            let mut zo = z.clone();
+            let mut state = basis(nvh * dk * dv, 179);
+            let ok = crate::gpu::gdn_prefill_with(
+                &mixed, &hist, &conv, &mut zo, &b, &a, &a_log, &dt_bias, &norm, &mut state, n, cd,
+                taps, nkh, nvh, dk, dv, 1e-6, 2500,
+            );
+            std::env::remove_var("WEAVER_GDN_CHUNK");
+            assert!(ok, "device gdn refused: {}", crate::gpu::last_error());
+            (zo, state)
+        };
+        let (rec, chk) = (run(false), run(true));
+        let rel = |x: &[f32], y: &[f32]| {
+            let sc = y.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+            x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) / sc
+        };
+        let (eo, es) = (rel(&chk.0, &rec.0), rel(&chk.1, &rec.1));
+        eprintln!("GDNCHUNK n {n}: max rel err outputs {eo:.3e} state {es:.3e}");
+        assert!(eo < 1e-4 && es < 1e-4, "chunked scan drifted: outputs {eo}, state {es}");
     }
 
     /// `forward(&[t0,t1,t2])` must equal three single-token calls. That is the

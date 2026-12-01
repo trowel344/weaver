@@ -62,6 +62,21 @@ fn main() {
     );
 
     let mut ex = NoExperts;
+    if std::env::var_os("WEAVER_NLL").is_some() {
+        // Score the ids themselves: row i's logits predict ids[i + 1]. Every
+        // row's logits are kept, so keep n small (1024 rows is ~1 GB).
+        let rows = model.forward_all(&ids[..n], &mut ex);
+        let (mut nll, mut cnt) = (0.0f64, 0usize);
+        for i in 0..n - 1 {
+            let l = &rows[i];
+            let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let z: f64 = l.iter().map(|&v| (v as f64 - m).exp()).sum();
+            nll += m + z.ln() - l[ids[i + 1] as usize] as f64;
+            cnt += 1;
+        }
+        println!("NLL n={n} mean_nll={:.6} ppl={:.4}", nll / cnt as f64, (nll / cnt as f64).exp());
+        return;
+    }
     let t = Instant::now();
     let logits = model.forward(&ids[..n], &mut ex);
     let ms = t.elapsed().as_secs_f64() * 1e3;
