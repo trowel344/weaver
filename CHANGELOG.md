@@ -9,6 +9,16 @@ what actually passes.
 
 ### Changed
 
+- **A big checkpoint loads in 2-3.4 s instead of 14-33 s.** The packed dense
+  halves are F32 on disk (9.2 GB for the 35B, 22.9 GB for the 122B), so every
+  start read and re-quantized them. `pack_q4 --payload-only --rtn-payload` now
+  caches that rounding in `dense_payload.wvq4`, and the loader arms it before
+  the layers, so the F32 tensors are never read. Large reads are split across
+  cores, BF16 tensors are copied as their stored words, and F32 is copied
+  rather than decoded element by element. Measured hot, release build: 4B 25.7
+  to 2.2 s, 35B 14.0 to 1.9 s, 122B 32.7 to 3.4 s, 30B 2.0 s; the 0.5B keeps
+  its 1.3 s load. Greedy 64-token traces with and without the payload are
+  identical on the 4B and the 35B.
 - **A 100B-class dense half is shed as it loads.** `WEAVER_SHED_ON_LOAD=1` —
   set by `weaver chat`/`serve` for a packed GPU run whose dense half has no
   `dense_payload.wvq4` — registers each layer's projections at 4 bits and

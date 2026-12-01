@@ -169,6 +169,13 @@ payload **bit for bit** without re-quantizing, instead of paying a second roundi
 29 B of expert weights. Dequantization is fused into the dot product — f32 weights are
 never materialized.
 
+The dense half is cached the same way. When `dense_payload.wvq4` is beside the
+checkpoint, the loader arms its projections from that file **before the layers**
+load and never reads the F32 tensors it replaces: the 122B reads 2.7 GB at start
+instead of 23 GB. A GPTQ directory's payload is its own rounding; for a float
+dense half, `pack_q4 --payload-only --rtn-payload` writes the same round-to-nearest
+payload the loader would compute, so the cached bytes are identical.
+
 ---
 
 ## Running it
@@ -177,6 +184,10 @@ never materialized.
 # Pack a checkpoint into what the pager reads
 cargo run --release --offline -p weaver-engine --bin pack_q4 -- \
     --src <hf-dir> --dense target/qwen30b/dense --container target/qwen30b/experts.q4
+
+# Cache the dense half's 4-bit rounding (later loads skip the F32 tensors)
+cargo run --release --offline -p weaver-engine --bin pack_q4 -- \
+    --src <dir> --dense <dir> --dense-only --payload-only --rtn-payload
 
 # Decode a 30B-class MoE from disk, cold
 WEAVER_GPU=1 ./target/release/bench_a2 target/qwen30b/dense target/qwen30b/experts.q4 auto 64 32
@@ -280,8 +291,9 @@ Most of these exist because a measurement forced one.
 | `WEAVER_MODELS=<dirs>` | Colon-separated extra roots the model list scans (up to four levels deep). |
 | `WEAVER_MODEL=<dir>` | A checkpoint to list and use when no `--model` is given. |
 | `WEAVER_PROF=1` | Print the per-stage split of a token (where the milliseconds actually go). |
+| `WEAVER_DEBUG_LOAD=1` | Print one line per stage of a model load (payload, embedding, layers, mirror, device decode). |
 | `WEAVER_DENSE_Q4=1` | Store the dense half at 4 bits instead of bf16. Frees ~2 GiB of VRAM, which buys ~900 expert slots: hit rate 81% -> 90%, decode 6.4 -> 10.0 tok/s. Opt-in because it reshuffles a quarter of the top-100 logits. |
-| `WEAVER_SHED_ON_LOAD=1` | Register a packed model's dense projections at 4 bits layer by layer while loading, and release their host pages. Default for a packed GPU run with no dense payload; this is what lets the 122B's 5.3 B-parameter dense half fit in 15 GB. A checkpoint whose f32 copy fits is loaded whole, even when the switch is exported. |
+| `WEAVER_SHED_ON_LOAD=1` | Register a packed model's dense projections at 4 bits layer by layer while loading, and release their host pages. Default for a packed GPU run with no dense payload; this is what lets the 122B's 5.3 B-parameter dense half fit in 15 GB. With a `dense_payload.wvq4`, the loader arms that instead and the F32 tensors are never read. A checkpoint whose f32 copy fits is loaded whole, even when the switch is exported. |
 | `WEAVER_HOST_BF16=1` | Narrow host weights to bf16 (lossless for a bf16 checkpoint). |
 | `WEAVER_ATTN_GPU=0` | Force the host attention scan, so the two paths stay comparable inside one binary. |
 | `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |

@@ -33,6 +33,10 @@ of where things came from.
 | `target/hf/tiny-inkling2/` | 0.2 G | tiny-random/inkling-2 fixture + `ref_inkling.f32` / `tok_ref.json` dumps | `tiny-random/inkling-2` | keep — test fixture |
 | `target/hf/tiny-inkling2-loop/` | 0.2 G | looped variant built by `bench/make_inkling_loop_fixture.py` + `ref_inkling.f32` | derived | keep — test fixture |
 | `target/qwen30b/dense/dense_payload.wvq4` | 460 M | the 30B's own GPTQ rounding, recovered | recovered from `dense/` | **keep** — this is the 30B's quality |
+| `target/qwen35-35b/dense/dense_payload.wvq4` | 970 M | the 35B dense half at RTN 4 bits | `pack_q4 --src target/qwen35-35b/dense --dense target/qwen35-35b/dense --dense-only --payload-only --rtn-payload --roots-bf16` | **keep** — load 1.9 s instead of 14 s |
+| `target/ornith35b/dense/dense_payload.wvq4` | 970 M | the same for Ornith-1.5-35B | same command, `--src target/ornith35b/dense` | **keep** — load 1.9 s instead of 14 s |
+| `target/qwen35-122b/dense/dense_payload.wvq4` | 2.7 G | the 122B dense half at RTN 4 bits (includes `lm_head`) | same command, `--src target/qwen35-122b/dense` | **keep** — load 3.4 s instead of 33 s |
+| `target/qwen35-4b/dense_payload.wvq4` | 1.8 G | the 4B's dense half at RTN 4 bits, beside the plain checkpoint | `pack_q4 --src target/qwen35-4b --dense target/qwen35-4b --dense-only --payload-only --rtn-payload` | **keep** — load 2.2 s instead of 11 s |
 | `target/hf/` | 1.3 G | test fixtures | see below | **keep** — the test suite needs them |
 | `target/hf/Qwen2.5-0.5B/` | 954 M | the quality fixture | `Qwen/Qwen2.5-0.5B` | **keep** |
 | `target/hf/SmolLM2-135M/` | 260 M | the second real fixture | `HuggingFaceTB/SmolLM2-135M` | **keep** |
@@ -44,9 +48,10 @@ shards and no index — so it could never load. It was deleted on 2026-11-29. Th
 100B-class row is now the Q4 checkpoint (`Qwen/Qwen3.5-122B-A10B-GPTQ-Int4`,
 79 G upstream), packed with `pack_q4 --recover`; only the routed experts are
 GPTQ in that checkpoint, so the dense half is plain bf16 and the packer writes
-no `dense_payload.wvq4`. The engine sheds that half layer by layer as it loads
-(`WEAVER_SHED_ON_LOAD`), which is why the 5.3 B-parameter dense half fits on a
-15 GB box.
+no payload from the source. `pack_q4 --payload-only --rtn-payload` derives one
+from that float half using the loader's own round-to-nearest; it is not a
+checkpoint rounding, and can be regenerated. The engine arms it before the
+layers, so the 5.3 B-parameter dense half's F32 tensors are never read.
 
 ### The 35B source
 

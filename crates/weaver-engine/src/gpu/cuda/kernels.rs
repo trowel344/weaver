@@ -343,7 +343,7 @@ fn register_q4_rows(
     rows: usize,
     cols: usize,
     len: usize,
-    mut row_of: impl FnMut(usize, &mut [f32]),
+    row_of: impl Fn(usize, &mut [f32]) + Sync,
 ) -> Option<Q4Dev> {
     if !super::init() || rows == 0 || cols == 0 || rows * cols != len {
         return None;
@@ -358,15 +358,48 @@ fn register_q4_rows(
     let ng = cols.div_ceil(group);
     let mut q = vec![0u8; rows * cols / 2];
     let mut s = vec![0f32; rows * ng];
-    let mut row = vec![0f32; cols];
-    for r in 0..rows {
+    // Rows are independent, and registering a large checkpoint is the one place
+    // the whole model is touched on the CPU: the 4B's 4.2 B weights took ~24 s
+    // serially against 1.3 s to read the shards. Split them across the cores.
+    // Every row still goes through the same `quantize_row`, so the nibbles and
+    // scales are identical to the serial path; only which thread writes them
+    // changes. Small tensors stay serial, where spawning costs more than it saves.
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows.max(1));
+    let threads = if rows * cols >= (1 << 20) { threads } else { 1 };
+    let chunk = rows.div_ceil(threads);
+    let quantize = |r: usize, q_row: &mut [u8], s_row: &mut [f32]| {
+        let mut row = vec![0f32; cols];
         row_of(r, &mut row);
-        weaver_pager::q4::quantize_row(
-            &row,
-            group,
-            &mut q[r * (cols / 2)..(r + 1) * (cols / 2)],
-            &mut s[r * ng..(r + 1) * ng],
-        );
+        weaver_pager::q4::quantize_row(&row, group, q_row, s_row);
+    };
+    if threads > 1 {
+        std::thread::scope(|scope| {
+            for (i, (qc, sc)) in q
+                .chunks_mut(chunk * (cols / 2))
+                .zip(s.chunks_mut(chunk * ng))
+                .enumerate()
+            {
+                let quantize = &quantize;
+                scope.spawn(move || {
+                    for (j, (q_row, s_row)) in
+                        qc.chunks_mut(cols / 2).zip(sc.chunks_mut(ng)).enumerate()
+                    {
+                        quantize(i * chunk + j, q_row, s_row);
+                    }
+                });
+            }
+        });
+    } else {
+        for r in 0..rows {
+            quantize(
+                r,
+                &mut q[r * (cols / 2)..(r + 1) * (cols / 2)],
+                &mut s[r * ng..(r + 1) * ng],
+            );
+        }
     }
     let qd = super::alloc(q.len())?;
     let sd = match super::alloc(s.len() * 4) {
@@ -395,17 +428,49 @@ fn register_q4_rows(
         super::free_ptr(sd);
         return None;
     }
+    // The same check over every row, split the same way: this is a full CPU
+    // pass over the matrix, and serial it was a second or more per large tensor.
     let (mut worst, mut scale) = (0.0f32, 0.0f32);
-    for r in 0..rows {
-        let want = weaver_pager::q4::row_dot(
-            &q[r * (cols / 2)..(r + 1) * (cols / 2)],
-            &s[r * ng..(r + 1) * ng],
-            cols,
-            group,
-            &x,
-        );
-        worst = worst.max((want - got[r]).abs());
-        scale = scale.max(want.abs());
+    if threads > 1 {
+        let parts: Vec<(f32, f32)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (i, g) in got.chunks(chunk).enumerate() {
+                let (q, s, x) = (&q, &s, &x);
+                handles.push(scope.spawn(move || {
+                    let (mut worst, mut scale) = (0.0f32, 0.0f32);
+                    for (j, &gv) in g.iter().enumerate() {
+                        let r = i * chunk + j;
+                        let want = weaver_pager::q4::row_dot(
+                            &q[r * (cols / 2)..(r + 1) * (cols / 2)],
+                            &s[r * ng..(r + 1) * ng],
+                            cols,
+                            group,
+                            x,
+                        );
+                        worst = worst.max((want - gv).abs());
+                        scale = scale.max(want.abs());
+                    }
+                    (worst, scale)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("q4 verify thread")).collect()
+        });
+        for (w, sc) in parts {
+            worst = worst.max(w);
+            scale = scale.max(sc);
+        }
+    } else {
+        for r in 0..rows {
+            let want = weaver_pager::q4::row_dot(
+                &q[r * (cols / 2)..(r + 1) * (cols / 2)],
+                &s[r * ng..(r + 1) * ng],
+                cols,
+                group,
+                &x,
+            );
+            worst = worst.max((want - got[r]).abs());
+            scale = scale.max(want.abs());
+        }
     }
     if worst > 1e-4 * scale.max(1.0) {
         super::free_ptr(qd);

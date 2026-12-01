@@ -195,13 +195,147 @@ impl SafeTensors {
         }
         let n = ((info.end - info.begin) / 2) as usize;
         let mut out = vec![0u16; n];
-        // SAFETY: u16 has no invalid bit patterns; the slice covers exactly `out`.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 2) };
-        self.file.read_exact_at(bytes, self.data_start + info.begin)?;
+        // Large bf16 tensors (the packed embedding is 1-1.5 GB) are read in
+        // parallel slices: one pread of that size is limited to one stream.
+        let threads = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .min(n / (1 << 20));
+        if threads > 1 {
+            let per = n.div_ceil(threads);
+            let res: io::Result<()> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (i, dst) in out.chunks_mut(per).enumerate() {
+                    let file = &self.file;
+                    let base = self.data_start + info.begin + (i * per * 2) as u64;
+                    handles.push(scope.spawn(move || -> io::Result<()> {
+                        // SAFETY: u16 has no invalid bit patterns, and the byte
+                        // view covers exactly this chunk.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len() * 2)
+                        };
+                        file.read_exact_at(bytes, base)
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("bf16 raw read thread")?;
+                }
+                Ok(())
+            });
+            res?;
+        } else {
+            // SAFETY: u16 has no invalid bit patterns; the slice covers exactly `out`.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 2) };
+            self.file.read_exact_at(bytes, self.data_start + info.begin)?;
+        }
         if cfg!(target_endian = "big") {
             for w in out.iter_mut() {
                 *w = u16::from_le(*w);
             }
+        }
+        Ok(out)
+    }
+
+    /// Read a tensor as bf16, converting as it streams.
+    ///
+    /// The F32 case is the packed dense half's embedding and head, and those
+    /// are the largest tensors in a model. Materializing f32 first meant a 1.9 GB
+    /// allocation and write just to convert it to a 0.97 GB table; this converts
+    /// 256 KiB at a time and never holds the wider copy.
+    pub fn read_bf16(&self, name: &str) -> io::Result<Vec<u16>> {
+        const CHUNK: usize = 1 << 16;
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor '{name}'")))?;
+        if info.dtype == DType::Bf16 {
+            return self.read_bf16_raw(name);
+        }
+        let width = match info.dtype {
+            DType::F32 => 4,
+            DType::F16 => 2,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("dtype {other:?} not convertible to bf16"),
+                ))
+            }
+        };
+        let n = (info.end - info.begin) as usize / width;
+        // Large tensors: split the range across cores. `pread` is stateless, so
+        // each thread reads its own slice and narrows it in place; the
+        // embedding's 1.9 GB was a serial read and conversion before.
+        let threads = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .min(n / (1 << 20));
+        if threads > 1 {
+            let mut out = vec![0u16; n];
+            let per = n.div_ceil(threads);
+            let res: io::Result<()> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (i, dst) in out.chunks_mut(per).enumerate() {
+                    let file = &self.file;
+                    let base = self.data_start + info.begin + (i * per * width) as u64;
+                    let dtype = info.dtype;
+                    handles.push(scope.spawn(move || -> io::Result<()> {
+                        let mut raw = vec![0u8; CHUNK * width];
+                        let mut done = 0usize;
+                        while done < dst.len() {
+                            let take = CHUNK.min(dst.len() - done);
+                            let buf = &mut raw[..take * width];
+                            file.read_exact_at(buf, base + (done * width) as u64)?;
+                            let d = &mut dst[done..done + take];
+                            match dtype {
+                                DType::F32 => {
+                                    for (o, c) in d.iter_mut().zip(buf.chunks_exact(4)) {
+                                        *o = f32_to_bf16(f32::from_le_bytes([
+                                            c[0], c[1], c[2], c[3],
+                                        ]));
+                                    }
+                                }
+                                DType::F16 => {
+                                    for (o, c) in d.iter_mut().zip(buf.chunks_exact(2)) {
+                                        *o = f32_to_bf16(f16_to_f32(u16::from_le_bytes([
+                                            c[0], c[1],
+                                        ])));
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                            done += take;
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("bf16 read thread")?;
+                }
+                Ok(())
+            });
+            res?;
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut raw = vec![0u8; CHUNK * width];
+        let mut done = 0usize;
+        while done < n {
+            let take = CHUNK.min(n - done);
+            let buf = &mut raw[..take * width];
+            self.file.read_exact_at(
+                buf,
+                self.data_start + info.begin + (done * width) as u64,
+            )?;
+            match info.dtype {
+                DType::F32 => out.extend(buf.chunks_exact(4).map(|c| {
+                    f32_to_bf16(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                })),
+                DType::F16 => out.extend(buf.chunks_exact(2).map(|c| {
+                    f32_to_bf16(f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                })),
+                _ => unreachable!(),
+            }
+            done += take;
         }
         Ok(out)
     }
@@ -255,6 +389,29 @@ impl SafeTensors {
         };
         let n = (info.end - info.begin) as usize / width;
         let mut out = Vec::with_capacity(n);
+        // F32 is the common case for a packed dense half's embedding and head,
+        // and its bytes are already the output. Copying them straight into the
+        // f32 buffer is a memcpy; decoding four bytes at a time was ~2 s for a
+        // 1.9 GB table on the 35B.
+        if info.dtype == DType::F32 && cfg!(target_endian = "little") {
+            let mut raw = vec![0f32; CHUNK];
+            let mut done = 0usize;
+            while done < n {
+                let take = CHUNK.min(n - done);
+                // SAFETY: the slice covers exactly `take` f32 values of `raw`,
+                // and a byte view may alias f32 data.
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, take * 4)
+                };
+                self.file.read_exact_at(
+                    buf,
+                    self.data_start + info.begin + (done * 4) as u64,
+                )?;
+                out.extend_from_slice(&raw[..take]);
+                done += take;
+            }
+            return Ok(out);
+        }
         let mut raw = vec![0u8; CHUNK * width];
         let mut done = 0usize;
         while done < n {
@@ -325,11 +482,66 @@ impl SafeTensors {
         f.sync_all()?;
         Ok(())
     }
+
+    /// Write a BF16 safetensors file.
+    ///
+    /// The packed root tensors — the 1.9–2.9 GB embedding, mostly — are stored
+    /// this way: half the bytes to read at every load, and the loader can copy
+    /// the 16-bit words straight out.
+    pub fn write_bf16(
+        path: impl AsRef<Path>,
+        tensors: &[(String, Vec<usize>, Vec<u16>)],
+    ) -> io::Result<()> {
+        let mut header = String::from("{");
+        let mut offset = 0u64;
+        for (i, (name, shape, data)) in tensors.iter().enumerate() {
+            if i > 0 {
+                header.push(',');
+            }
+            let bytes = (data.len() * 2) as u64;
+            let dims: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"BF16\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
+                dims.join(","),
+                offset + bytes
+            ));
+            offset += bytes;
+        }
+        header.push('}');
+
+        let mut header_bytes = header.into_bytes();
+        while header_bytes.len() % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+
+        let mut f = File::create(path.as_ref())?;
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
+        f.write_all(&header_bytes)?;
+        for (_, _, data) in tensors {
+            let mut buf = Vec::with_capacity(data.len() * 2);
+            for v in data {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            f.write_all(&buf)?;
+        }
+        f.sync_all()?;
+        Ok(())
+    }
 }
 
 /// IEEE-754 binary16 → binary32.
 ///
 /// Hand-rolled because the crate has no dependencies and `f16` is not in std.
+/// IEEE-754 f32 → bfloat16, rounded to nearest with ties to even. NaN stays NaN.
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return (b >> 16) as u16 | 0x0040;
+    }
+    let rounded = b.wrapping_add(0x7fff + ((b >> 16) & 1));
+    (rounded >> 16) as u16
+}
+
 /// Subnormals are the only interesting case: normalize the mantissa and adjust
 /// the exponent (f16 subnormals have value `mant * 2^-24`).
 pub fn f16_to_f32(h: u16) -> f32 {

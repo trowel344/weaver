@@ -44,6 +44,8 @@ fn main() {
     let mut recover = false;
     let mut dense_only = false;
     let mut payload_only = false;
+    let mut rtn = false;
+    let mut roots_bf16 = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -54,6 +56,8 @@ fn main() {
             "--recover" => recover = true,
             "--dense-only" => dense_only = true,
             "--payload-only" => payload_only = true,
+            "--rtn-payload" => rtn = true,
+            "--roots-bf16" => roots_bf16 = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -73,7 +77,7 @@ fn main() {
     }
     let (Some(src), Some(dense)) = (src, dense) else {
         eprintln!(
-            "usage: weaver pack-q4 --src DIR --dense DIR [--container FILE] [--group 128] [--recover] [--dense-only] [--payload-only]"
+            "usage: weaver pack-q4 --src DIR --dense DIR [--container FILE] [--group 128] [--recover] [--dense-only] [--payload-only] [--rtn-payload] [--roots-bf16]"
         );
         std::process::exit(2);
     };
@@ -85,7 +89,7 @@ fn main() {
     }
     let container = container.unwrap_or_else(|| PathBuf::from("/dev/null"));
 
-    if let Err(e) = run(&src, &dense, &container, group, recover, dense_only, payload_only) {
+    if let Err(e) = run(&src, &dense, &container, group, recover, dense_only, payload_only, rtn, roots_bf16) {
         eprintln!("pack-q4: {e}");
         std::process::exit(1);
     }
@@ -99,17 +103,20 @@ fn run(
     recover: bool,
     dense_only: bool,
     payload_only: bool,
+    rtn: bool,
+    roots_bf16: bool,
 ) -> io::Result<()> {
     let cfg = ArchConfig::from_dir(src)?;
     cfg.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if cfg.n_experts == 0 {
+    let has_experts = cfg.n_experts > 0 && cfg.moe_intermediate > 0;
+    if !has_experts && !payload_only {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "this checkpoint has no routed experts; nothing to page",
+            "this checkpoint has no routed experts; pass --payload-only to write its dense payload",
         ));
     }
     let sh = Shards::open_dir(src)?;
-    let layout = Layout::new(cfg.hidden, cfg.moe_intermediate, group);
+    let layout = has_experts.then(|| Layout::new(cfg.hidden, cfg.moe_intermediate, group));
     let n_exp = cfg.n_experts;
     let quantized =
         sh.has(&format!("{}layers.0.mlp.experts.0.{}.qweight", sh.prefix(), PROJ[0]));
@@ -123,21 +130,25 @@ fn run(
         group,
         if quantized { "GPTQ int4 (repacked losslessly)" } else { "float (quantized here)" }
     );
-    println!(
-        "  blob {:.2} MiB x {} = {:.2} GiB",
-        layout.blob_bytes() as f64 / (1 << 20) as f64,
-        n_exp * cfg.n_layers,
-        (layout.blob_bytes() * n_exp * cfg.n_layers) as f64 / (1u64 << 30) as f64
-    );
+    if let Some(layout) = &layout {
+        println!(
+            "  blob {:.2} MiB x {} = {:.2} GiB",
+            layout.blob_bytes() as f64 / (1 << 20) as f64,
+            n_exp * cfg.n_layers,
+            (layout.blob_bytes() * n_exp * cfg.n_layers) as f64 / (1u64 << 30) as f64
+        );
+    }
 
-    pack_dense(&sh, &cfg, src, dense, quantized, recover, group, payload_only)?;
+    pack_dense(&sh, &cfg, src, dense, quantized, recover, group, payload_only, rtn, roots_bf16)?;
     // `--dense-only` is for recovering the dense payload out of a directory
     // whose expert container is already packed and does not need rewriting.
     // Without it, a recovery run would want a second full copy of the expert
     // container -- 14 GiB for the 30B -- which is a lot of disk to ask for a
     // file that is about the attention projections.
     if !dense_only {
-        pack_experts(&sh, &cfg, &layout, container, quantized)?;
+        if let Some(layout) = &layout {
+            pack_experts(&sh, &cfg, layout, container, quantized)?;
+        }
     }
 
     let unused = sh.unused();
@@ -165,39 +176,105 @@ fn pack_dense(
     recover: bool,
     group: usize,
     payload_only: bool,
+    rtn: bool,
+    roots_bf16: bool,
 ) -> io::Result<()> {
     std::fs::create_dir_all(out)?;
-    std::fs::copy(src.join("config.json"), out.join("config.json"))?;
+    if src != out {
+        std::fs::copy(src.join("config.json"), out.join("config.json"))?;
+    }
     let names = dense_names(sh, quantized);
 
     // `--payload-only` writes just the payload, next to a directory the f32
     // tensors are already in. The alternative is a second copy of the whole
     // dense half -- 5.8 GB for the 30B -- and on a disk that is already full
     // that is not a small thing to ask for a file that is about 460 MB.
+    if roots_bf16 {
+        // The head is in the payload (it is a projection the engine quantizes),
+        // so rewriting it would cost a 2.9 GB read for a file that is no longer
+        // opened. The embedding is a row lookup and has to stay here.
+        for n in &names {
+            if n.contains(".layers.") || n.ends_with("lm_head.weight") {
+                continue;
+            }
+            let t = load_any(sh, n, quantized)?;
+            let b: Vec<u16> = t.iter().map(|&v| weaver_engine::math::f32_to_bf16(v)).collect();
+            let file = out.join(format!("{}.safetensors", n.replace('.', "_")));
+            let tmp = file.with_extension("safetensors.tmp");
+            SafeTensors::write_bf16(&tmp, &[(n.clone(), vec![t.len()], b)])?;
+            std::fs::rename(&tmp, &file)?;
+            println!("  roots: {n} as bf16 ({:.1} GiB)", (t.len() * 4) as f64 / (1u64 << 30) as f64);
+        }
+        // Without a payload request this is a roots-only rewrite: rewriting the
+        // layer files too would be a second full copy of the model.
+        if !payload_only {
+            return Ok(());
+        }
+    }
     if payload_only {
+        if rtn && quantized {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a GPTQ source already carries its own rounding; --rtn-payload is for a float dense half",
+            ));
+        }
         let t0 = Instant::now();
         let mut payload: Vec<weaver_engine::q4file::Record> = Vec::new();
+        let mut push = |name: &str, t: &[f32], rows: usize, cols: usize| {
+            let got = if rtn {
+                rtn_payload(t, rows, cols)
+            } else {
+                recover_payload(t, rows, cols, group).map(|(q, s)| (q, s, group))
+            };
+            let Some((nibbles, scales, group)) = got else { return };
+            payload.push(weaver_engine::q4file::Record {
+                name: name.strip_suffix(".weight").unwrap_or(name).to_string(),
+                rows,
+                cols,
+                group,
+                perm: Vec::new(),
+                scales,
+                nibbles,
+            });
+        };
         for l in 0..cfg.n_layers {
             let pre = format!("{}layers.{l}.", sh.prefix());
             for n in names.iter().filter(|n| n.starts_with(&pre)) {
-                let stem = n.strip_suffix(".weight").unwrap_or(n);
-                let shape = dense_shape(sh, n, sh.get(n).map(|v| v.len()).unwrap_or(0));
+                // Only the projections the engine registers at 4 bits. A
+                // payload for a tensor it leaves at full width (the router,
+                // GDN's `in_b`/`in_a`, MLA's low-rank pair) would silently
+                // lower that tensor's precision.
+                if !projection_for_payload(n) {
+                    continue;
+                }
+                let Ok(t) = sh.get(n) else { continue };
+                let shape = dense_shape(sh, n, t.len());
                 if shape.len() != 2 {
                     continue;
                 }
-                let (rows, cols) = (shape[0], shape[1]);
-                let Ok(t) = sh.get(n) else { continue };
-                if let Some((nibbles, scales)) = recover_payload(&t, rows, cols, group) {
-                    payload.push(weaver_engine::q4file::Record {
-                        name: stem.to_string(),
-                        rows,
-                        cols,
-                        group,
-                        perm: Vec::new(),
-                        scales,
-                        nibbles,
-                    });
+                push(n, &t, shape[0], shape[1]);
+            }
+        }
+        // The head is a projection the engine quantizes too; keeping it in the
+        // payload skips a 2.9 GB F32 read on the 122B. The embedding is a row
+        // lookup and stays at full width, so it is not included.
+        if rtn {
+            for n in names.iter().filter(|n| !n.contains(".layers.")) {
+                if !n.ends_with("lm_head.weight") {
+                    continue;
                 }
+                let Ok(t) = sh.get(n) else { continue };
+                let shape = dense_shape(sh, n, t.len());
+                let (rows, cols) = if shape.len() == 2 {
+                    (shape[0], shape[1])
+                } else if cfg.hidden > 0 && t.len() % cfg.hidden == 0 {
+                    // The packed root files store the embedding and head flat;
+                    // the model's hidden width is the only way back to 2-D.
+                    (t.len() / cfg.hidden, cfg.hidden)
+                } else {
+                    continue;
+                };
+                push(n, &t, rows, cols);
             }
         }
         let file = out.join("dense_payload.wvq4");
@@ -504,6 +581,98 @@ fn dense_shape(sh: &Shards, name: &str, len: usize) -> Vec<usize> {
         }
     }
     vec![len]
+}
+
+/// Whether `shed_dense_to_q4`/`shed_layer_to_q4` register this projection at
+/// 4 bits. Mirrored here so a payload never lowers a tensor the engine leaves at
+/// full width: the router, GDN's `in_b`/`in_a`, and MLA's low-rank pair.
+fn projection_for_payload(name: &str) -> bool {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    if stem == "lm_head" {
+        return true;
+    }
+    [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.out_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj",
+        "mlp.shared_experts.gate_proj",
+        "mlp.shared_experts.up_proj",
+        "mlp.shared_experts.down_proj",
+    ]
+    .iter()
+    .any(|s| stem.ends_with(s))
+}
+
+/// The round-to-nearest payload of a float tensor.
+///
+/// Exactly what `q4_register_bf16` computes for the same tensor at load time:
+/// BF16 storage, one max-magnitude scale per group, the pager's nibbles. The
+/// group follows the runtime's choice (128, else 32); a width that fits neither
+/// is left at full width, as registration leaves it.
+fn rtn_payload(w: &[f32], rows: usize, cols: usize) -> Option<(Vec<u8>, Vec<f32>, usize)> {
+    if rows == 0 || cols == 0 || w.len() != rows * cols {
+        return None;
+    }
+    let group = if cols % 128 == 0 {
+        128
+    } else if cols % 32 == 0 {
+        32
+    } else {
+        return None;
+    };
+    let ng = cols.div_ceil(group);
+    let mut q = vec![0u8; rows * cols / 2];
+    let mut s = vec![0f32; rows * ng];
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows.max(1));
+    let threads = if rows * cols >= (1 << 20) { threads } else { 1 };
+    let chunk = rows.div_ceil(threads);
+    let quantize = |r: usize, q_row: &mut [u8], s_row: &mut [f32]| {
+        let mut row = vec![0f32; cols];
+        for (o, &v) in row.iter_mut().zip(&w[r * cols..(r + 1) * cols]) {
+            *o = weaver_engine::math::bf16_to_f32(weaver_engine::math::f32_to_bf16(v));
+        }
+        q4::quantize_row(&row, group, q_row, s_row);
+    };
+    if threads > 1 {
+        std::thread::scope(|scope| {
+            for (i, (qc, sc)) in q
+                .chunks_mut(chunk * (cols / 2))
+                .zip(s.chunks_mut(chunk * ng))
+                .enumerate()
+            {
+                let quantize = &quantize;
+                scope.spawn(move || {
+                    for (j, (q_row, s_row)) in
+                        qc.chunks_mut(cols / 2).zip(sc.chunks_mut(ng)).enumerate()
+                    {
+                        quantize(i * chunk + j, q_row, s_row);
+                    }
+                });
+            }
+        });
+    } else {
+        for r in 0..rows {
+            quantize(
+                r,
+                &mut q[r * (cols / 2)..(r + 1) * (cols / 2)],
+                &mut s[r * ng..(r + 1) * ng],
+            );
+        }
+    }
+    Some((q, s, group))
 }
 
 /// One dense tensor as f32, dequantizing a GPTQ projection if that is what it is.

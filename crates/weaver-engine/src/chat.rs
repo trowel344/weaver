@@ -632,12 +632,16 @@ impl Session {
                     }
                 }
                 note!("loading {}…", dense.display());
+                let phase = Instant::now();
                 let loaded = Model::load_dense(dense)
                     .map_err(|e| format!("load {}: {e}", dense.display()))?;
+                load_phase("weights", phase);
                 let mut model = loaded.model;
                 let c = model.cfg.clone();
                 if use_gpu {
+                    let phase = Instant::now();
                     let n = model.upload_to_gpu();
+                    load_phase("mirror", phase);
                     note!("  uploaded {n} tensors to the GPU");
                 }
                 if env_flag("WEAVER_DENSE_Q4") {
@@ -669,7 +673,9 @@ impl Session {
                     // The device decode's buffers, then the planned context's KV
                     // mirror, both before the expert cache is sized: neither may
                     // be the allocation that finds the card full.
+                    let phase = Instant::now();
                     let ready = model.prepare_device_decode();
+                    load_phase("devdec", phase);
                     if ready {
                         note!("  device decode: engine ready");
                     } else if env_flag("WEAVER_SHED_ON_LOAD") {
@@ -679,7 +685,9 @@ impl Session {
                                 .into(),
                         );
                     }
+                    let phase = Instant::now();
                     let r = model.reserve_kv_mirrors();
+                    load_phase("kv mirror", phase);
                     if r > 0 {
                         note!("  kv mirror reserved: {:.0} MiB", r as f64 / (1u64 << 20) as f64);
                     }
@@ -805,17 +813,31 @@ impl Session {
                                 .into(),
                         );
                     }
-                    default_on("WEAVER_SHED_ON_LOAD");
                     default_on("WEAVER_HOST_BF16");
                     default_on("WEAVER_DENSE_Q4");
+                    // A checkpoint with a payload is armed from the payload, not
+                    // quantized from its tensors, so it does not need the
+                    // shed-as-it-loads path (which also releases the host copy).
+                    let has_payload = dir.join("dense_payload.wvq4").is_file();
+                    if !has_payload {
+                        default_on("WEAVER_SHED_ON_LOAD");
+                    }
                     if std::env::var_os("WEAVER_KV_WIDTH").is_none() {
                         std::env::set_var("WEAVER_KV_WIDTH", "i8");
                     }
-                    note!(
-                        "  {:.1} GB of weights against {:.1} GB of free RAM: loading at 4 bits, layer by layer",
-                        weights as f64 / 1e9,
-                        avail as f64 / 1e9
-                    );
+                    if has_payload {
+                        note!(
+                            "  {:.1} GB of weights against {:.1} GB of free RAM: loading from the 4-bit payload",
+                            weights as f64 / 1e9,
+                            avail as f64 / 1e9
+                        );
+                    } else {
+                        note!(
+                            "  {:.1} GB of weights against {:.1} GB of free RAM: loading at 4 bits, layer by layer",
+                            weights as f64 / 1e9,
+                            avail as f64 / 1e9
+                        );
+                    }
                 } else if use_gpu && std::env::var_os("WEAVER_SHED_ON_LOAD").is_some() {
                     // Exported by hand but this checkpoint fits whole. Shedding
                     // would release its pages and then require the device
@@ -1484,6 +1506,14 @@ pub(crate) fn sheds_on_load(dir: &std::path::Path) -> (bool, u64, u64) {
 fn default_on(name: &str) {
     if std::env::var_os(name).is_none() {
         std::env::set_var(name, "1");
+    }
+}
+
+/// `WEAVER_DEBUG_LOAD=1`: one line per stage of a model load, so a slow load
+/// can be answered with numbers rather than a stopwatch on the whole process.
+fn load_phase(name: &str, t0: Instant) {
+    if std::env::var_os("WEAVER_DEBUG_LOAD").is_some() {
+        eprintln!("  load: {name} {:.2}s", t0.elapsed().as_secs_f64());
     }
 }
 

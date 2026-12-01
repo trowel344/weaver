@@ -382,10 +382,31 @@ impl Model {
         let dir = dir.as_ref();
         let mut cfg = ArchConfig::from_dir(dir)?;
         cfg.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let dbg_load = std::env::var_os("WEAVER_DEBUG_LOAD").is_some();
+        let phase = std::time::Instant::now();
         let sh = Shards::open_dir(dir)?;
+        // A packed dense half carries the 4-bit rounding it would otherwise be
+        // given at load time. Use it, and the F32 layer files are never read:
+        // 3.4 GB instead of 23 GB on the 122B. `WEAVER_DENSE_Q4=0` still asks
+        // for the full-width tensors.
+        let mut payload_armed = false;
+        if std::env::var("WEAVER_DENSE_Q4").map(|v| v == "1").unwrap_or(false) {
+            let payload = dir.join("dense_payload.wvq4");
+            if payload.is_file() {
+                let n = sh.use_payload(&payload)?;
+                payload_armed = true;
+                if dbg_load {
+                    eprintln!("  dense payload: {n} projections from {}", payload.display());
+                }
+            }
+        }
+        if dbg_load {
+            eprintln!("  load: shards {:.2}s", phase.elapsed().as_secs_f64());
+        }
+        let phase = std::time::Instant::now();
 
         let prefix = sh.prefix().to_string();
-        let embed = sh.require(
+        let embed = sh.require_proj(
             &[
                 format!("{prefix}embed_tokens.weight"),
                 "model.embed_tokens.weight".to_string(),
@@ -393,7 +414,6 @@ impl Model {
             ],
             "token embeddings",
         )?;
-        let embed = W::load(embed);
         let vocab = embed.len() / cfg.hidden;
         if vocab == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "embedding smaller than hidden size"));
@@ -401,14 +421,14 @@ impl Model {
         cfg.vocab = vocab;
         let tied = !sh.has("lm_head.weight");
         let mut lm_head = if !tied {
-            let w = sh.get("lm_head.weight")?;
+            let w = sh.get_proj("lm_head.weight")?;
             if w.len() != vocab * cfg.hidden {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("lm_head {} elements vs vocab*hidden {}", w.len(), vocab * cfg.hidden),
                 ));
             }
-            W::load(w)
+            w
         } else {
             // A tied checkpoint's head *is* the embedding table. Cloning it cost
             // 1.24 GB of RAM on Qwen3-30B — exactly the memory an expert cache in
@@ -426,6 +446,10 @@ impl Model {
         } else if let Some(w) = load_payload(&sh, "lm_head", vocab, cfg.hidden) {
             lm_head = w;
         }
+        if dbg_load {
+            eprintln!("  load: embed {:.2}s", phase.elapsed().as_secs_f64());
+        }
+        let phase = std::time::Instant::now();
         let mut norm = sh.require(
             &[format!("{prefix}norm.weight"), "model.norm.weight".to_string()],
             "final norm",
@@ -486,8 +510,11 @@ impl Model {
         // A packed directory may carry the dense half's payload: the
         // checkpoint's own 4-bit rounding, copied bit for bit. It replaces the
         // dequantized weights as soon as it is read.
+        // Only when the loader did not already arm it. Arming replaces each
+        // projection from the file as it loads, so reading the file again here
+        // was a second 2.7 GB read and a slower load for nothing.
         let payload_file = dir.join("dense_payload.wvq4");
-        if payload_file.exists() {
+        if !payload_armed && payload_file.exists() {
             let records = crate::q4file::read(&payload_file)?;
             let mut n = 0;
             for r in records {
@@ -508,6 +535,13 @@ impl Model {
             }
         }
 
+        if dbg_load {
+            eprintln!(
+                "  load: layers {:.2}s ({} MiB from shards)",
+                phase.elapsed().as_secs_f64(),
+                sh.read_bytes() >> 20
+            );
+        }
         let experts = if any_moe {
             Some(ResidentExperts::new(cfg.hidden, cfg.moe_intermediate, cfg.n_experts, expert_layers))
         } else {

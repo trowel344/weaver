@@ -520,7 +520,7 @@ pub enum W {
     Q4(Q4Weight),
 }
 
-fn host_bf16() -> bool {
+pub fn host_bf16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WEAVER_HOST_BF16").map(|v| v == "1").unwrap_or(false))
 }
@@ -673,19 +673,44 @@ pub fn f32_to_f16(x: f32) -> u16 {
 /// rounds and the CPU-only stub truncates, and a KV cache must not depend on
 /// which backend the box was built with.
 pub fn f32_to_bf16(x: f32) -> u16 {
-    let b = x.to_bits();
-    if x.is_nan() {
-        return (b >> 16) as u16 | 0x0040;
+    weaver_model::safetensors::f32_to_bf16(x)
+}
+
+/// f32 → bf16 for a whole tensor, split across cores when it is large.
+///
+/// The embedding table is the one tensor that is always read at full width, and
+/// on the 122B it is 763 M values: a serial conversion spent seconds here.
+fn to_bf16_values(v: &[f32]) -> Vec<u16> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(v.len().max(1));
+    let threads = if v.len() >= (1 << 20) { threads } else { 1 };
+    let mut out = vec![0u16; v.len()];
+    if threads > 1 {
+        let chunk = v.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (src, dst) in v.chunks(chunk).zip(out.chunks_mut(chunk)) {
+                scope.spawn(move || {
+                    for (o, &x) in dst.iter_mut().zip(src) {
+                        *o = crate::gpu::to_bf16(x);
+                    }
+                });
+            }
+        });
+    } else {
+        for (o, &x) in out.iter_mut().zip(v) {
+            *o = crate::gpu::to_bf16(x);
+        }
     }
-    let rounded = b.wrapping_add(0x7fff + ((b >> 16) & 1));
-    (rounded >> 16) as u16
+    out
 }
 
 impl W {
     /// Host storage for a freshly read matrix.
     pub fn load(v: Vec<f32>) -> W {
         if host_bf16() {
-            W::Bf16(v.iter().map(|x| crate::gpu::to_bf16(*x)).collect())
+            W::Bf16(to_bf16_values(&v))
         } else {
             W::F32(v)
         }

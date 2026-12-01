@@ -23,13 +23,19 @@ use weaver_model::safetensors::SafeTensors;
 use crate::attn::{Attn, Gdn, Gqa, Mla};
 use crate::cfg::{ArchConfig, AttnKind, LayerKind};
 use crate::moe::{DenseMlp, Mlp, MoEParams};
-use crate::math::W;
+use crate::math::{Q4Weight, W};
 use crate::model::Layer;
 
 pub struct Shards {
     list: Vec<SafeTensors>,
     index: HashMap<String, usize>,
     used: RefCell<HashSet<String>>,
+    /// Projections carried by `dense_payload.wvq4`, keyed by stem. A payload is
+    /// consumed instead of reading the F32 tensor it replaces: the dense half of
+    /// the 122B is 23 GB on disk and 3.4 GB as a payload.
+    payload: RefCell<HashMap<String, crate::q4file::Record>>,
+    /// Bytes read from the shard files since open, for `WEAVER_DEBUG_LOAD`.
+    read_bytes: std::cell::Cell<u64>,
     /// `model.` for a plain checkpoint, `model.language_model.` for a multimodal
     /// one whose text stack is nested. Detected once, in `open_dir`.
     prefix: String,
@@ -68,6 +74,8 @@ impl Shards {
             list,
             index,
             used: RefCell::new(HashSet::new()),
+            payload: RefCell::new(HashMap::new()),
+            read_bytes: std::cell::Cell::new(0),
             prefix: prefix.to_string(),
         })
     }
@@ -100,11 +108,74 @@ impl Shards {
             .get(name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor '{name}'")))?;
         self.used.borrow_mut().insert(name.to_string());
-        self.list[i].read_f32(name)
+        let v = self.list[i].read_f32(name)?;
+        self.read_bytes.set(self.read_bytes.get() + (v.len() * 4) as u64);
+        Ok(v)
+    }
+
+    /// Bytes read from the shard files, for the load report.
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes.get()
     }
 
     pub fn opt(&self, cands: &[String]) -> Option<Vec<f32>> {
         self.find(cands).and_then(|n| self.get(&n).ok())
+    }
+
+    /// Arm the projections carried by a `dense_payload.wvq4` file.
+    ///
+    /// The payload is the same 4-bit rounding the loader would compute from the
+    /// dense tensors, saved once. Reading it instead of those tensors is the
+    /// difference between a 23 GB and a 3.4 GB load on the 122B.
+    pub fn use_payload(&self, path: &Path) -> io::Result<usize> {
+        let records = crate::q4file::read(path)?;
+        let mut p = self.payload.borrow_mut();
+        for r in records {
+            let name = r.name.clone();
+            p.insert(name, r);
+        }
+        Ok(p.len())
+    }
+
+    /// A projection at host storage width, straight from the checkpoint.
+    ///
+    /// A payload record, when present, replaces the tensor outright. Otherwise,
+    /// with `WEAVER_HOST_BF16=1`, a BF16 tensor is copied out as the 16-bit words
+    /// it is stored as, instead of widening every value to f32 and narrowing it
+    /// back in `W::load`. The round trip is exact, and it was the single largest
+    /// cost of loading a large dense half: the 4B spent ~11 s on 9.3 GB of it.
+    pub fn get_proj(&self, name: &str) -> io::Result<W> {
+        self.used.borrow_mut().insert(name.to_string());
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        if let Some(r) = self.payload.borrow_mut().remove(stem) {
+            return Ok(W::Q4(Q4Weight::with_perm(
+                r.nibbles, r.scales, r.rows, r.cols, r.group, r.perm,
+            )));
+        }
+        let i = *self
+            .index
+            .get(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no tensor '{name}'")))?;
+        let st = &self.list[i];
+        if crate::math::host_bf16() {
+            if let Ok(v) = st.read_bf16(name) {
+                self.read_bytes.set(self.read_bytes.get() + (v.len() * 2) as u64);
+                return Ok(W::Bf16(v));
+            }
+        }
+        let v = st.read_f32(name)?;
+        self.read_bytes.set(self.read_bytes.get() + (v.len() * 4) as u64);
+        Ok(W::load(v))
+    }
+
+    pub fn require_proj(&self, cands: &[String], what: &str) -> io::Result<W> {
+        match self.find(cands) {
+            Some(n) => self.get_proj(&n),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing {what}; tried {cands:?}"),
+            )),
+        }
     }
 
     pub fn require(&self, cands: &[String], what: &str) -> io::Result<Vec<f32>> {
@@ -187,9 +258,9 @@ fn shared_mlp(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Option<Dens
     let g = sh.find(&names(sh, i, &["mlp.shared_expert.gate_proj.weight", "mlp.shared_experts.gate_proj.weight"]));
     let Some(g) = g else { return Ok(None) };
     let stem = if g.contains("shared_experts") { "mlp.shared_experts" } else { "mlp.shared_expert" };
-    let gate = W::load(sh.get(&g)?);
-    let up = W::load(sh.require(&names(sh, i, &[&format!("{stem}.up_proj.weight")]), "shared up_proj")?);
-    let down = W::load(sh.require(&names(sh, i, &[&format!("{stem}.down_proj.weight")]), "shared down_proj")?);
+    let gate = sh.get_proj(&g)?;
+    let up = sh.require_proj(&names(sh, i, &[&format!("{stem}.up_proj.weight")]), "shared up_proj")?;
+    let down = sh.require_proj(&names(sh, i, &[&format!("{stem}.down_proj.weight")]), "shared down_proj")?;
     expect("shared gate", gate.len(), cfg.shared_intermediate * cfg.hidden)?;
     Ok(Some(DenseMlp { gate, up, down }))
 }
@@ -200,16 +271,16 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
 
     let attn = match cfg.layer_kind(i) {
         LayerKind::Linear => {
-            let in_qkv = W::load(sh.require(&names(sh, i, &["linear_attn.in_proj_qkv.weight"]), "in_proj_qkv")?);
-            let in_z = W::load(sh.require(&names(sh, i, &["linear_attn.in_proj_z.weight"]), "in_proj_z")?);
-            let in_b = W::load(sh.require(&names(sh, i, &["linear_attn.in_proj_b.weight"]), "in_proj_b")?);
-            let in_a = W::load(sh.require(&names(sh, i, &["linear_attn.in_proj_a.weight"]), "in_proj_a")?);
+            let in_qkv = sh.require_proj(&names(sh, i, &["linear_attn.in_proj_qkv.weight"]), "in_proj_qkv")?;
+            let in_z = sh.require_proj(&names(sh, i, &["linear_attn.in_proj_z.weight"]), "in_proj_z")?;
+            let in_b = sh.require_proj(&names(sh, i, &["linear_attn.in_proj_b.weight"]), "in_proj_b")?;
+            let in_a = sh.require_proj(&names(sh, i, &["linear_attn.in_proj_a.weight"]), "in_proj_a")?;
             let conv = sh.require(&names(sh, i, &["linear_attn.conv1d.weight"]), "conv1d")?;
             let dt_bias = sh.require(&names(sh, i, &["linear_attn.dt_bias"]), "dt_bias")?;
             let a_log = sh.require(&names(sh, i, &["linear_attn.A_log"]), "A_log")?;
             let norm = sh.require(&names(sh, i, &["linear_attn.norm.weight"]), "linear norm")?;
             let out_proj =
-                W::load(sh.require(&names(sh, i, &["linear_attn.out_proj.weight"]), "linear out_proj")?);
+                sh.require_proj(&names(sh, i, &["linear_attn.out_proj.weight"]), "linear out_proj")?;
             let kd = cfg.lin_k_heads * cfg.lin_k_dim;
             let vd = cfg.lin_v_heads * cfg.lin_v_dim;
             expect("in_proj_qkv", in_qkv.len(), (2 * kd + vd) * cfg.hidden)?;
@@ -225,13 +296,13 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
         }
         LayerKind::Full => match cfg.kind {
         AttnKind::Mla => {
-            let q_a = W::load(sh.require(&names(sh, i, &["self_attn.q_a_proj.weight"]), "q_a_proj")?);
+            let q_a = sh.require_proj(&names(sh, i, &["self_attn.q_a_proj.weight"]), "q_a_proj")?;
             let q_a_norm = sh.require(&names(sh, i, &["self_attn.q_a_layernorm.weight"]), "q_a_layernorm")?;
-            let q_b = W::load(sh.require(&names(sh, i, &["self_attn.q_b_proj.weight"]), "q_b_proj")?);
-            let kv_a = W::load(sh.require(&names(sh, i, &["self_attn.kv_a_proj_with_mqa.weight"]), "kv_a_proj_with_mqa")?);
+            let q_b = sh.require_proj(&names(sh, i, &["self_attn.q_b_proj.weight"]), "q_b_proj")?;
+            let kv_a = sh.require_proj(&names(sh, i, &["self_attn.kv_a_proj_with_mqa.weight"]), "kv_a_proj_with_mqa")?;
             let kv_a_norm = sh.require(&names(sh, i, &["self_attn.kv_a_layernorm.weight"]), "kv_a_layernorm")?;
-            let kv_b = W::load(sh.require(&names(sh, i, &["self_attn.kv_b_proj.weight"]), "kv_b_proj")?);
-            let o = W::load(sh.require(&names(sh, i, &["self_attn.o_proj.weight"]), "o_proj")?);
+            let kv_b = sh.require_proj(&names(sh, i, &["self_attn.kv_b_proj.weight"]), "kv_b_proj")?;
+            let o = sh.require_proj(&names(sh, i, &["self_attn.o_proj.weight"]), "o_proj")?;
             expect("q_a_proj", q_a.len(), cfg.q_lora * cfg.hidden)?;
             expect("q_b_proj", q_b.len(), cfg.n_heads * (cfg.qk_nope + cfg.qk_rope) * cfg.q_lora)?;
             expect("kv_a_proj_with_mqa", kv_a.len(), (cfg.kv_lora + cfg.qk_rope) * cfg.hidden)?;
@@ -240,10 +311,10 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
             Attn::Mla(Mla { q_a, q_a_norm, q_b, kv_a, kv_a_norm, kv_b, o })
         }
         AttnKind::Gqa => {
-            let q = W::load(sh.require(&names(sh, i, &["self_attn.q_proj.weight"]), "q_proj")?);
-            let k = W::load(sh.require(&names(sh, i, &["self_attn.k_proj.weight"]), "k_proj")?);
-            let v = W::load(sh.require(&names(sh, i, &["self_attn.v_proj.weight"]), "v_proj")?);
-            let o = W::load(sh.require(&names(sh, i, &["self_attn.o_proj.weight"]), "o_proj")?);
+            let q = sh.require_proj(&names(sh, i, &["self_attn.q_proj.weight"]), "q_proj")?;
+            let k = sh.require_proj(&names(sh, i, &["self_attn.k_proj.weight"]), "k_proj")?;
+            let v = sh.require_proj(&names(sh, i, &["self_attn.v_proj.weight"]), "v_proj")?;
+            let o = sh.require_proj(&names(sh, i, &["self_attn.o_proj.weight"]), "o_proj")?;
             let qw = if cfg.attn_output_gate { 2 * cfg.q_dim() } else { cfg.q_dim() };
             expect("q_proj", q.len(), qw * cfg.hidden)?;
             expect("k_proj", k.len(), cfg.kv_dim() * cfg.hidden)?;
@@ -283,9 +354,9 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
             shared_gate: sh.opt(&names(sh, i, &["mlp.shared_expert_gate.weight"])),
         })
     } else {
-        let gate = W::load(sh.require(&names(sh, i, &["mlp.gate_proj.weight"]), "mlp.gate_proj")?);
-        let up = W::load(sh.require(&names(sh, i, &["mlp.up_proj.weight"]), "mlp.up_proj")?);
-        let down = W::load(sh.require(&names(sh, i, &["mlp.down_proj.weight"]), "mlp.down_proj")?);
+        let gate = sh.require_proj(&names(sh, i, &["mlp.gate_proj.weight"]), "mlp.gate_proj")?;
+        let up = sh.require_proj(&names(sh, i, &["mlp.up_proj.weight"]), "mlp.up_proj")?;
+        let down = sh.require_proj(&names(sh, i, &["mlp.down_proj.weight"]), "mlp.down_proj")?;
         Mlp::Dense(DenseMlp { gate, up, down })
     };
 

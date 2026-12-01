@@ -1308,3 +1308,36 @@ needed). The 20 tok/s observed earlier was a repeat over an *identical* context,
 not an agent loop. **20 tok/s on the 35B in agent mode needs the expert set in RAM
 or VRAM (32 GB RAM or 24 GB VRAM), not code.** On this box the agent model that
 clears 20 at 100k+ is Ornith-1.5-9B (32-35 tok/s, above).
+
+### 2026-11-30: every model on this box loads in at most 3.4 s
+
+**The goal: a local model is ready in 5 s or less. Every model on this box, not
+just the small ones.** Measured with the chat loop and `/quit`, release build,
+one process at a time, page cache warm (the first load after boot still reads
+the payload and embedding from disk):
+
+| model | before | after |
+|---|---|---|
+| 0.5B | 1.3 s | 1.3 s |
+| 4B (plain, 9.3 GB bf16) | 25.7 s | **2.2 s** |
+| 30B (packed, GPTQ payload) | — | **2.0 s** |
+| 35B (`qwen35-35b` and `ornith35b`) | 14.0 s | **1.9 s** |
+| 122B (packed, 23 GB F32 dense half) | 32.7 s | **3.4 s** |
+
+Why it was slow: the packed dense halves are F32 on disk (9.2 GB for the 35B,
+22.9 GB for the 122B), so every start read and re-quantized the whole dense
+half; the embedding was widened to f32 and narrowed again, and 4-bit
+registration was single-threaded.
+
+What changed: `pack_q4 --payload-only --rtn-payload` caches the dense half's
+4-bit rounding in `dense_payload.wvq4`, and the loader arms it before the
+layers, so the F32 tensors are never read (the 122B now reads 2.7 GB at start
+instead of 23 GB). A payload from a GPTQ checkpoint is its own rounding; from a
+float half it is the same round-to-nearest the loader would compute. Large
+reads split across cores, BF16 tensors are copied as their stored words, and
+F32 is copied instead of decoded element by element. The post-load payload
+pass is skipped when the loader already armed the file.
+
+Correctness: greedy 64-token traces with and without the payload are identical
+on the 4B and the 35B. The payload is the same rounding, measured once and
+reused.
