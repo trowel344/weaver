@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod dispatch;
+pub mod gguf;
 pub mod json;
 pub mod router;
 pub mod safetensors;
