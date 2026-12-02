@@ -47,6 +47,7 @@ pub mod gguf;
 mod kv;
 mod layer;
 mod model;
+mod spec;
 #[cfg(test)]
 mod native_tests;
 
@@ -54,6 +55,7 @@ pub use config::{LoopCfg, LoopConfig};
 pub use experts::e4m3_to_f32;
 pub use kv::{AppState, LoopState};
 pub use layer::{Conv, Controller, ExpertFmt, Experts, Lin, NativeSpec};
+pub use spec::{spec_env, SpecDecoder, SpecStats};
 pub use model::{prefill_chunk, LoopLayer, LoopModel};
 
 pub(crate) use cache::{nat_store, q3_autoload, q3_store, read_blob, slot_layout, GpuExperts, Prefetch};

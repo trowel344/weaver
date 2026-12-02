@@ -620,6 +620,13 @@ impl LoopModel {
     }
 
     fn forward_chunk(&self, st: &mut LoopState, ids: &[u32], all: bool, want: bool) -> io::Result<Vec<Vec<f32>>> {
+        self.forward_chunk_p(st, ids, all, want, usize::MAX)
+    }
+
+    /// [`forward_chunk`](Self::forward_chunk) with at most `passes` loop passes: the
+    /// early-exit draft of self-speculation (`spec.rs`). The skipped passes' applications
+    /// are left untouched, the tail layers run on the shallower state.
+    pub(super) fn forward_chunk_p(&self, st: &mut LoopState, ids: &[u32], all: bool, want: bool, passes: usize) -> io::Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         let n = ids.len();
         let d = c.hidden;
@@ -633,14 +640,14 @@ impl LoopModel {
         {
             if n == 1 && self.has_devstep() {
                 if let Some(dd) = &self.devstep {
-                    if let Some(r) = dd.step(self, st, ids[0], want)? {
+                    if let Some(r) = dd.step(self, st, ids[0], want, passes)? {
                         return Ok(r.into_iter().collect());
                     }
                 }
             }
             devstep::hists_to_host(st);
         }
-        if n > 1 && self.dev_ok() {
+        if n > 1 && passes == usize::MAX && self.dev_ok() {
             return self.forward_chunk_dev(st, ids, all, want);
         }
         let p0 = st.pos;
@@ -676,7 +683,7 @@ impl LoopModel {
                     run(&mut state, i, None, None, &mut app)?;
                 }
                 let prelude = state.clone();
-                for pass in 0..l.passes {
+                for pass in 0..l.passes.min(passes) {
                     let bank = if pass > 0 {
                         let b = Depth { blocks: state.blocks[prelude.blocks.len() + 1..].to_vec(), partial: state.partial.clone() };
                         state = prelude.clone();
@@ -697,6 +704,7 @@ impl LoopModel {
                         run(&mut state, i, bank.as_ref(), mq, &mut app)?;
                     }
                 }
+                app = l.start + l.passes * (l.end - l.start);
                 for i in l.end..c.n_layers {
                     run(&mut state, i, None, None, &mut app)?;
                 }

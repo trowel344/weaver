@@ -485,7 +485,7 @@ impl DevDecode {
     }
 
     /// Run one token. `Ok(None)`: not handled, nothing touched; use the host path.
-    pub(crate) fn step(&self, m: &LoopModel, st: &mut LoopState, id: u32, want: bool) -> io::Result<Option<Option<Vec<f32>>>> {
+    pub(crate) fn step(&self, m: &LoopModel, st: &mut LoopState, id: u32, want: bool, passes: usize) -> io::Result<Option<Option<Vec<f32>>>> {
         let c = &m.cfg;
         let d = c.hidden;
         if st.pos + 1 > st.ctx {
@@ -528,7 +528,7 @@ impl DevDecode {
                 }
                 pre_nb = nb;
                 ck(dev::copy(b.pre, at(b.dep, nb * d), d), "prelude copy")?;
-                for pass in 0..l.passes {
+                for pass in 0..l.passes.min(passes) {
                     let mut bank = None;
                     if pass > 0 {
                         // The previous pass's blocks and partial are the message
@@ -544,6 +544,7 @@ impl DevDecode {
                         run(&mut nb, i, bank, mq, &mut app, &mut pins)?;
                     }
                 }
+                app = l.start + l.passes * (l.end - l.start);
                 for i in l.end..c.n_layers {
                     run(&mut nb, i, None, None, &mut app, &mut pins)?;
                 }
