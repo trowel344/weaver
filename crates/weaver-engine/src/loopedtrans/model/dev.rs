@@ -315,14 +315,17 @@ impl LoopModel {
     fn layer_dev(&self, cx: &Cx, i: usize, app: &mut AppState, hist: &mut [B; 4], state: &mut DDepth, bank: Option<&DDepth>, mq: Option<[u64; 4]>, p0: usize, next: [Option<usize>; 2]) -> io::Result<()> {
         // Read the next application's experts while this one computes: a chunk
         // this size routes to nearly all of them.
-        if let (Some(pf), Some(g), Some(j)) = (&self.prefetch, &self.gpu_experts, next[0]) {
-            super::super::cache::prefetch_cap(self.cfg.n_experts + 32);
-            let want: Vec<usize> = {
-                let g = g.lock().expect("expert cache");
-                (0..self.cfg.n_experts).filter(|&e| !g.map.contains_key(&(j, e))).collect()
-            };
-            for e in want {
-                pf.request(j, e);
+        if let (Some(pf), Some(g)) = (&self.prefetch, &self.gpu_experts) {
+            let ahead = std::env::var("WEAVER_LOOP_PF_AHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).min(1); // 2 measured slower: its reads queue behind the first
+            super::super::cache::prefetch_cap((self.cfg.n_experts + 32) * ahead.max(1));
+            for j in next.into_iter().flatten().take(ahead) {
+                let want: Vec<usize> = {
+                    let g = g.lock().expect("expert cache");
+                    (0..self.cfg.n_experts).filter(|&e| !g.map.contains_key(&(j, e))).collect()
+                };
+                for e in want {
+                    pf.request(j, e);
+                }
             }
         }
         let c = &self.cfg;

@@ -1079,7 +1079,8 @@ impl Prefetch {
         let rx = Arc::new(std::sync::Mutex::new(rx));
         let shared = Arc::new(PfShared::default());
         let specs = Arc::new(specs);
-        let workers = (0..4)
+        let nw = std::env::var("WEAVER_LOOP_PF_WORKERS").ok().and_then(|v| v.parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(8);
+        let workers = (0..nw)
             .map(|_| {
                 let (rx, shared, st, specs) = (rx.clone(), shared.clone(), st.clone(), specs.clone());
                 std::thread::spawn(move || loop {

@@ -8234,6 +8234,204 @@ __global__ void pf_kv_put_q4_kernel(const float *k, const float *v, unsigned cha
     pf_q4_pack(v + (long)t * kv + b * 32, dv + off);
 }
 
+
+// --- Prefill attention on the tensor cores ---------------------------------------
+//
+// One block per (32 query rows, KV head), one warp per (16 rows, head of the
+// group): scores `S = Q K^T` and the value product `P V` are `mma.sync
+// m16n8k16` (fp16 in, f32 accumulate) over 64-key tiles staged in shared
+// memory, with the online softmax of `loop_attn_kernel` (the sink is the
+// initial zero-valued logit) and the relative bias added to every visible
+// score from the 16-wide table. Same function as the scalar kernels; Q, P, K, V
+// meet the tensor cores as fp16 (K and V are fp16 in the ring already).
+// f16 rings only, group 3, d_rel 16, head_dim 128.
+#define AM_QR 32
+#define AM_KT 64
+#define AM_LD 136
+
+__device__ __forceinline__ void pf_mma(float *c, const unsigned *a, unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ unsigned pf_pack(float lo, float hi) {
+    __half2 v = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<unsigned *>(&v);
+}
+
+__global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const float *r, const float *sink,
+                                                          const __half *kc, const __half *vc, const float *table, int n,
+                                                          int h, int kvh, int dr, int ext, int window, int cap,
+                                                          int pos0, int first_kept, float scale, float *ctx) {
+    __shared__ __align__(16) __half sK[AM_KT][AM_LD];
+    __shared__ __align__(16) __half sV[AM_KT][AM_LD];
+    __shared__ __align__(16) float sR[AM_QR][3][16];
+    const int grp = 3;
+    const int kh = blockIdx.y, t0 = blockIdx.x * AM_QR;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tig = lane & 3;
+    const int rt = warp / grp, gi = warp % grp;
+    const int hh = kh * grp + gi;
+    const int rowA = t0 + rt * 16 + g, rowB = rowA + 8;
+    const size_t kv = (size_t)kvh * 128;
+    for (int i = tid; i < AM_QR * 3 * 16; i += blockDim.x) {
+        int rr = i / 48, rem = i % 48, gg = rem >> 4, k = rem & 15;
+        int t = t0 + rr;
+        sR[rr][gg][k] = t < n ? r[((size_t)t * h + kh * grp + gg) * dr + k] : 0.0f;
+    }
+    unsigned qa[8][4];
+#pragma unroll
+    for (int ks = 0; ks < 8; ks++) {
+        const int c0 = ks * 16 + tig * 2;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int row = (j & 1) ? rowB : rowA, col = c0 + (j >> 1) * 8;
+            float2 v = row < n ? *reinterpret_cast<const float2 *>(&q[((size_t)row * h + hh) * 128 + col]) : make_float2(0.f, 0.f);
+            qa[ks][j] = pf_pack(v.x * scale, v.y * scale);
+        }
+    }
+    float m[2], l[2];
+    m[0] = rowA < n ? sink[(size_t)rowA * h + hh] : 0.f;
+    m[1] = rowB < n ? sink[(size_t)rowB * h + hh] : 0.f;
+    l[0] = l[1] = tig == 0 ? 1.0f : 0.0f;  // the sink's term, counted once per quad
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    const int rows_here = n - t0 < AM_QR ? n - t0 : AM_QR;
+    const int pos_first = pos0 + t0, pos_last = pos0 + t0 + rows_here - 1;
+    int klo = window > 0 ? pos_first + 1 - window : 0;
+    if (klo < first_kept) klo = first_kept;
+    if (klo < 0) klo = 0;
+    for (int k0 = klo; k0 <= pos_last; k0 += AM_KT) {
+        __syncthreads();
+        for (int i = tid; i < AM_KT * 16; i += blockDim.x) {
+            int key = i >> 4, c = i & 15;
+            int p = k0 + key;
+            uint4 kz = make_uint4(0, 0, 0, 0), vz = kz;
+            if (p <= pos_last) {
+                size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + c * 8;
+                kz = *reinterpret_cast<const uint4 *>(kc + row);
+                vz = *reinterpret_cast<const uint4 *>(vc + row);
+            }
+            *reinterpret_cast<uint4 *>(&sK[key][c * 8]) = kz;
+            *reinterpret_cast<uint4 *>(&sV[key][c * 8]) = vz;
+        }
+        __syncthreads();
+        float s[8][4];
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+#pragma unroll
+            for (int nt = 0; nt < 8; nt++) {
+                unsigned b0 = *reinterpret_cast<const unsigned *>(&sK[nt * 8 + g][ks * 16 + tig * 2]);
+                unsigned b1 = *reinterpret_cast<const unsigned *>(&sK[nt * 8 + g][ks * 16 + tig * 2 + 8]);
+                pf_mma(s[nt], qa[ks], b0, b1);
+            }
+        }
+        float tmax[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int row = (e < 2) ? rowA : rowB;
+                const int key = k0 + nt * 8 + tig * 2 + (e & 1);
+                const int pos = pos0 + row;
+                float v = -INFINITY;
+                int lo = window > 0 ? pos + 1 - window : 0;
+                if (lo < klo) lo = klo;
+                if (row < n && key <= pos && key >= lo) {
+                    v = s[nt][e];
+                    const int dist = pos - key;
+                    if (dist < ext) {
+                        const float4 *tb = reinterpret_cast<const float4 *>(table + (size_t)dist * dr);
+                        const float4 *rb = reinterpret_cast<const float4 *>(&sR[row - t0][gi][0]);
+                        float b = 0.f;
+#pragma unroll
+                        for (int k4 = 0; k4 < 4; k4++) {
+                            float4 tv = tb[k4], rv = rb[k4];
+                            b += rv.x * tv.x + rv.y * tv.y + rv.z * tv.z + rv.w * tv.w;
+                        }
+                        v += b;
+                    }
+                }
+                s[nt][e] = v;
+                tmax[e >> 1] = fmaxf(tmax[e >> 1], v);
+            }
+        }
+        float cfac[2];
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            tmax[j] = fmaxf(tmax[j], __shfl_xor_sync(0xffffffffu, tmax[j], 1));
+            tmax[j] = fmaxf(tmax[j], __shfl_xor_sync(0xffffffffu, tmax[j], 2));
+            const float mn = fmaxf(m[j], tmax[j]);
+            cfac[j] = __expf(m[j] - mn);
+            m[j] = mn;
+            l[j] *= cfac[j];
+        }
+#pragma unroll
+        for (int nd = 0; nd < 16; nd++) {
+            o[nd][0] *= cfac[0];
+            o[nd][1] *= cfac[0];
+            o[nd][2] *= cfac[1];
+            o[nd][3] *= cfac[1];
+        }
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const float v = s[nt][e];
+                const float pv = v == -INFINITY ? 0.0f : __expf(v - m[e >> 1]);
+                s[nt][e] = pv;
+                l[e >> 1] += pv;
+            }
+        }
+#pragma unroll
+        for (int kk = 0; kk < 4; kk++) {
+            unsigned pa[4];
+            pa[0] = pf_pack(s[2 * kk][0], s[2 * kk][1]);
+            pa[1] = pf_pack(s[2 * kk][2], s[2 * kk][3]);
+            pa[2] = pf_pack(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+            pa[3] = pf_pack(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+            const int key = kk * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
+#pragma unroll
+            for (int nd = 0; nd < 16; nd += 2) {
+                const int dcol = nd * 8 + (lane >> 4) * 8;
+                unsigned r0, r1, r2, r3;
+                const unsigned addr = (unsigned)__cvta_generic_to_shared(&sV[key][dcol]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                             : "r"(addr));
+                pf_mma(o[nd], pa, r0, r1);
+                pf_mma(o[nd + 1], pa, r2, r3);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        l[j] += __shfl_xor_sync(0xffffffffu, l[j], 1);
+        l[j] += __shfl_xor_sync(0xffffffffu, l[j], 2);
+    }
+    const float inv0 = 1.0f / l[0], inv1 = 1.0f / l[1];
+#pragma unroll
+    for (int nd = 0; nd < 16; nd++) {
+        const int col = nd * 8 + tig * 2;
+        if (rowA < n) *reinterpret_cast<float2 *>(&ctx[((size_t)rowA * h + hh) * 128 + col]) = make_float2(o[nd][0] * inv0, o[nd][1] * inv0);
+        if (rowB < n) *reinterpret_cast<float2 *>(&ctx[((size_t)rowB * h + hh) * 128 + col]) = make_float2(o[nd][2] * inv1, o[nd][3] * inv1);
+    }
+}
+
+static int pf_attn_mma_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WEAVER_LOOP_ATTN_MMA");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 static __half *g_pf_xh = NULL;
 static size_t c_pf_xh = 0;
 static float *g_pf_xs = NULL;
@@ -8336,6 +8534,12 @@ int wg_pf_attn(const float *q, const float *r, const float *sink, const void *kc
                float scale, float *ctx, int q4) {
     if (hd != 128 || ext > LT_PROF || n <= 0 || h % kvh != 0) return -2;
     if (wg_streams() != 0) return -6;
+    if (pf_attn_mma_on() && !q4 && h / kvh == 3 && dr == 16 && n > 8) {
+        dim3 grid((n + AM_QR - 1) / AM_QR, kvh);
+        pf_attn_mma_kernel<<<grid, 192, 0, g_stream>>>(q, r, sink, (const __half *)kc, (const __half *)vc, table, n, h,
+                                                       kvh, dr, ext, window, cap, pos0, first_kept, scale, ctx);
+        return pf_rc();
+    }
     if (g_loop_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_loop_attn_tiled == 1 || window > 0 || n <= 8)) {
         dim3 grid((n + LT_T_QR - 1) / LT_T_QR, kvh);
         loop_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(q, r, sink, (const __half *)kc, (const __half *)vc, table, n,
