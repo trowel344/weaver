@@ -5,6 +5,7 @@
 //! weaver --prompt TEXT [--max 128]
 //! weaver serve [--model DIR] [--port 8080]   # OpenAI-compatible endpoint
 //! weaver pull <org/name>                # download from Hugging Face, pack if MoE
+//! weaver import FILE.gguf [DIR]        # GGUF -> checkpoint directory (weights not copied)
 //! weaver inspect <checkpoint-dir>
 //! weaver generate <checkpoint-dir> [--ids 1,2,3] [--max 16] [--temp 0.8] [--paged SLOTS]
 //!   `WEAVER_GPU=1` and `WEAVER_DENSE_Q4=1` give it the same 4-bit dense path as
@@ -40,6 +41,7 @@ fn main() {
         Some("serve") => weaver_engine::chat::serve(args[1..].to_vec()),
         Some("pull") => weaver_engine::pull::run(&args[1..]),
         Some(a) if a.starts_with('-') => weaver_engine::chat::run(args.clone()),
+        Some("import") => import_cmd(&args[1..]),
         Some("inspect") => args
             .get(1)
             .map(|d| inspect(Path::new(d)).map_err(|e| e.to_string()))
@@ -63,6 +65,7 @@ fn print_usage() {
          weaver --prompt TEXT [OPTIONS]      one answer, then exit\n  \
          weaver serve [OPTIONS]              OpenAI-compatible HTTP endpoint\n  \
          weaver pull <org/name>              download a model from Hugging Face (packs MoE models)\n  \
+         weaver import FILE.gguf [DIR]       make a checkpoint directory from a GGUF (weights stay in the file)\n  \
          weaver inspect <dir|name>\n  \
          weaver generate <dir|name> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n                    [--dense-payload FILE]   (WEAVER_GPU=1 WEAVER_DENSE_Q4=1 for 4-bit dense)\n\n\
          chat options: weaver chat --help\n  \
@@ -78,6 +81,27 @@ fn help() -> ! {
 fn usage() -> Result<(), String> {
     print_usage();
     std::process::exit(2)
+}
+
+/// `weaver import FILE.gguf [OUT_DIR]`: write a checkpoint directory (config,
+/// tokenizer, a symlink to the GGUF) that every other command accepts.
+fn import_cmd(args: &[String]) -> Result<(), String> {
+    let Some(file) = args.first() else { return usage() };
+    let file = Path::new(file);
+    let out = match args.get(1) {
+        Some(o) => PathBuf::from(o),
+        None => file.with_extension(""),
+    };
+    let rep = weaver_engine::gguf_import::import(file, &out)?;
+    if rep.up_to_date {
+        println!("{} is up to date", out.display());
+    } else {
+        println!("{} ({}): wrote {}", out.display(), rep.arch, rep.written.join(", "));
+    }
+    for w in &rep.warnings {
+        eprintln!("warning: {w}");
+    }
+    Ok(())
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
