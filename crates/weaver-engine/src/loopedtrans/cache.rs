@@ -568,9 +568,10 @@ impl GpuExperts {
             if slot_by[k] > 0 {
                 let share = (budget as f64 * bytes_by[k] as f64 / total as f64) as usize;
                 let want = (share / slot_by[k]).min(count_by[k]);
-                // Native slots are carved 16 to an allocation; the others keep
-                // one allocation a slot (as measured before this tier existed).
-                p.grow(want, if k >= 3 { 16 } else { 1 });
+                // Slots are carved 16 to an allocation: cudaMalloc rounds each
+                // request up to 2 MiB granules, so a 3.5 MB int3 slot alone took
+                // 4 MiB and a 2.1 MiB native one took 4.
+                p.grow(want, 16);
             }
             pools.push(p);
         }
