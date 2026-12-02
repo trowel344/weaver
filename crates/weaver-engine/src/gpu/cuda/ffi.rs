@@ -85,6 +85,25 @@ extern "C" {
         x: *const f32,
         out: *mut f32,
     ) -> i32;
+    // Inkling 2 device-resident decode (see the `ink` section of weaver_gpu.cu).
+    pub(crate) fn wg_ink_mix(src: *const f32, nsrc: i32, d: i32, queries: *const f32, nq: i32, normv: i32, nw: *const f32, eps: f32, out: *mut f32) -> i32;
+    pub(crate) fn wg_ink_rmsw(x: *const f32, w: *const f32, d: i32, nv: i32, eps: f32, out: *mut f32) -> i32;
+    pub(crate) fn wg_ink_cat(dest: *const f32, msg: *const f32, d: i32, cat: *mut f32) -> i32;
+    pub(crate) fn wg_ink_ctrl_comb(dest: *const f32, msg: *const f32, g: *const f32, f: *const f32, d: i32, nw: *const f32, eps: f32, out: *mut f32) -> i32;
+    pub(crate) fn wg_ink_conv_static(x: *const f32, hist: *mut f32, w: *const f32, c: i32, width: i32, mode: i32, out: *mut f32) -> i32;
+    pub(crate) fn wg_ink_qkv(
+        h: i32, kvh: i32, hd: i32, dr: i32, width: i32, dynamic: i32, q4: i32, value_norm: i32, qk_clip: f32, rel_clip: f32, tau: f32, eps: f32,
+        slot: i32, cap: i32, q: *mut f32, qscale: *const f32, r: *mut f32, rscale: *const f32, kraw: *const f32, vraw: *const f32,
+        genk: *const f32, genv: *const f32, kw: *const f32, vw: *const f32, khist: *mut f32, vhist: *mut f32, kring: *mut u8, vring: *mut u8,
+    ) -> i32;
+    pub(crate) fn wg_ink_attn(
+        q: *const f32, r: *const f32, sink: *const f32, kc: *const u8, vc: *const u8, table: *const f32, h: i32, kvh: i32, hd: i32, dr: i32,
+        ext: i32, window: i32, cap: i32, pos0: i32, first_kept: i32, scale: f32, ctx: *mut f32, q4: i32,
+    ) -> i32;
+    pub(crate) fn wg_ink_gate(ctx: *mut f32, gate: *const f32, n: i32) -> i32;
+    pub(crate) fn wg_ink_route(scores: *const f32, b0: *const f32, b1: *const f32, b2: *const f32, nvec: i32, ne: i32, k: i32, scale: f32, use_bias: i32, out: *mut u32) -> i32;
+    pub(crate) fn wg_ink_softcap(x: *mut f32, n: i32, unpadded: i32, cap: f32) -> i32;
+    pub(crate) fn wg_ink_moe(fmt: i32, tab: *const LoopExpertDev, n: i32, d: i32, inter: i32, gc: f32, uc: f32, x: *const f32, out: *mut f32) -> i32;
     pub(crate) fn wg_copy_in(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_copy_in_async(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_copy_wait() -> i32;

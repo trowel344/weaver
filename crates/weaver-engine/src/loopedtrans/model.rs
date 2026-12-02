@@ -7,6 +7,10 @@ use weaver_model::safetensors::{DType, SafeTensors};
 
 use crate::math::{bf16_to_f32, dot, threads};
 
+#[cfg(cuda)]
+#[path = "devstep.rs"]
+pub(crate) mod devstep;
+
 pub struct LoopLayer {
     local: bool,
     boundary: bool,
@@ -62,6 +66,11 @@ pub struct LoopModel {
     gpu_experts: Option<std::sync::Mutex<GpuExperts>>,
     /// Decode read-ahead of the next layer's predicted experts.
     prefetch: Option<Prefetch>,
+    /// The device-resident decode step, when the card holds everything it needs.
+    #[cfg(cuda)]
+    devstep: Option<devstep::DevDecode>,
+    /// Cleared by tests (and `set_devstep`) to run the host-glue path for A/B.
+    devstep_on: std::sync::atomic::AtomicBool,
 }
 
 /// The checkpoint's tensors, across shards.
@@ -183,6 +192,9 @@ impl LoopModel {
             kv_q4: false,
             gpu_experts: None,
             prefetch: None,
+            #[cfg(cuda)]
+            devstep: None,
+            devstep_on: std::sync::atomic::AtomicBool::new(true),
         };
         if gpu {
             m.kv_q4 = std::env::var("WEAVER_LOOP_KV_Q4").map_or(false, |v| v != "0");
@@ -202,9 +214,16 @@ impl LoopModel {
                     m.shed_dense_to_q4(head);
                 }
                 let kv = if m.gpu_attention() { Self::device_kv_bytes(&m.cfg, ctx, m.kv_q4) } else { 0 };
+                // The device-resident step's scratch and histories come out of the pool.
+                #[cfg(cuda)]
+                let kv = kv + if devstep::enabled() { devstep::reserve_bytes(&m.cfg) } else { 0 };
                 m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers, kv).map(std::sync::Mutex::new);
                 if m.gpu_experts.is_some() && std::env::var("WEAVER_LOOP_PREFETCH").map_or(true, |v| v != "0") {
                     m.prefetch = Some(Prefetch::new(m.st.clone(), m.layers.iter().map(|l| l.experts.spec()).collect()));
+                }
+                #[cfg(cuda)]
+                {
+                    m.devstep = devstep::DevDecode::build(&m);
                 }
             }
         }
@@ -388,6 +407,21 @@ impl LoopModel {
         self.on_gpu
     }
 
+    /// Whether single-token decode runs as the device-resident step.
+    pub fn has_devstep(&self) -> bool {
+        #[cfg(cuda)]
+        {
+            return self.devstep.is_some() && self.devstep_on.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+
+    /// Turn the device-resident decode step on or off at run time (A/B, tests).
+    pub fn set_devstep(&self, on: bool) {
+        self.devstep_on.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Replace the card's bf16 copy of every dense projection with the engine's
     /// 4-bit one (`q4_register_bf16`: groups of 128 columns, verified against
     /// the host before the bf16 copy is freed), as the 35B's dense half does.
@@ -516,7 +550,7 @@ impl LoopModel {
                 }
             })
             .collect();
-        LoopState { pos: 0, apps, ctx }
+        LoopState { pos: 0, apps, ctx, dev: Vec::new() }
     }
 
     fn embed_row(&self, id: u32) -> io::Result<Vec<f32>> {
@@ -567,6 +601,17 @@ impl LoopModel {
         if st.pos + n > st.ctx {
             return Err(bad(format!("context full ({} tokens)", st.ctx)));
         }
+        #[cfg(cuda)]
+        {
+            if n == 1 && self.has_devstep() {
+                if let Some(dd) = &self.devstep {
+                    if let Some(r) = dd.step(self, st, ids[0], want)? {
+                        return Ok(r.into_iter().collect());
+                    }
+                }
+            }
+            devstep::hists_to_host(st);
+        }
         let p0 = st.pos;
         let mut x = Vec::with_capacity(n * d);
         for &id in ids {
@@ -579,6 +624,12 @@ impl LoopModel {
             let tl = std::time::Instant::now();
             let next = [sched.get(*app + 1).map(|&(j, _)| j), sched.get(*app + 2).map(|&(j, _)| j)];
             let r = self.layer(i, &mut st.apps[*app], state, bank, mq, p0, n, next);
+            #[cfg(all(test, cuda))]
+            devstep::TRACE.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut() {
+                    t.push(state.partial.clone());
+                }
+            });
             prof_add(2, tl);
             *app += 1;
             r
@@ -807,6 +858,14 @@ impl LoopModel {
                 picked.push(e);
                 weights.push(s[e] / total * c.route_scale);
             }
+        }
+        #[cfg(all(test, cuda))]
+        if n == 1 {
+            devstep::ROUTES.with(|r| {
+                let mut p = picked.clone();
+                p.sort_unstable();
+                r.borrow_mut().push(p);
+            });
         }
         // Two applications ahead: the second gets a whole extra layer of
         // compute to hide its reads behind.

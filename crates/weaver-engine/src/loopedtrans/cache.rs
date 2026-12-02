@@ -525,6 +525,37 @@ impl GpuExperts {
     }
 }
 
+impl GpuExperts {
+    /// [`run`](Self::run) with the input and the output on the card (the
+    /// device-resident decode step): loads the picked experts, queues the MoE on
+    /// the compute stream and returns without waiting. `Ok(false)` sends the
+    /// application to the host path.
+    #[cfg(cuda)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_dev(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x_dev: u64, out_dev: u64, pf: Option<&Prefetch>) -> io::Result<bool> {
+        self.clock += 1;
+        let tl = std::time::Instant::now();
+        self.load_many(st, layer, ex, picked, pf)?;
+        prof_add(3, tl);
+        let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
+        let mut tab = Vec::with_capacity(picked.len());
+        for (&e, &w) in picked.iter().zip(weights) {
+            let Some(a) = self.fetch(st, layer, ex, e)? else { return Ok(false) };
+            let nv = ex.fmt == ExpertFmt::Nvfp4;
+            tab.push(crate::gpu::LoopExpertDev {
+                p13: a,
+                s13: a + o_s13 as u64,
+                p2: a + o_p2 as u64,
+                s2: a + o_s2 as u64,
+                o13: if nv { ex.outer13[e] } else { 1.0 },
+                o2: if nv { ex.outer2[e] } else { 1.0 },
+                w,
+            });
+        }
+        Ok(crate::gpu::dev::ink_moe(fmt_index(ex.fmt) as i32, &tab, c.hidden, c.inter, c.gate_cap, c.up_cap, x_dev, out_dev))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
