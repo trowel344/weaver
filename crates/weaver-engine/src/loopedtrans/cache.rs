@@ -15,6 +15,42 @@ pub(crate) struct Pool {
     pub(crate) slots: Vec<u64>,
     owner: Vec<Option<(usize, usize)>>,
     last_use: Vec<u64>,
+    /// Which allocation each slot sits in. `cudaMalloc` hands out 2 MiB
+    /// granules (a 2.1 MiB request takes 4), so slots that are not near a
+    /// multiple of that are carved from larger allocations; the others are one
+    /// allocation each.
+    slot_arena: Vec<usize>,
+    /// `(device base, live slots)`; a freed allocation keeps its place with base 0.
+    pub(crate) arenas: Vec<(u64, usize)>,
+}
+
+impl Pool {
+    /// Add up to `want` slots, `per` to an allocation (1: a slot is an allocation).
+    fn grow(&mut self, want: usize, per: usize) {
+        let mut left = want;
+        while left > 0 {
+            let n = left.min(per);
+            let Some(base) = crate::gpu::alloc(n * self.slot_bytes) else { break };
+            let a = self.arenas.len();
+            self.arenas.push((base, n));
+            for i in 0..n {
+                self.slots.push(base + (i * self.slot_bytes) as u64);
+                self.slot_arena.push(a);
+            }
+            left -= n;
+        }
+        self.owner = vec![None; self.slots.len()];
+        self.last_use = vec![0; self.slots.len()];
+    }
+
+    pub(crate) fn free_all(&mut self) {
+        for a in self.arenas.drain(..) {
+            if a.0 != 0 {
+                crate::gpu::free_ptr(a.0);
+            }
+        }
+        self.slots.clear();
+    }
 }
 
 /// Experts resident on the card in their stored encoding, LRU over
@@ -362,14 +398,9 @@ impl GpuExperts {
             if slot_by[k] > 0 {
                 let share = (budget as f64 * bytes_by[k] as f64 / total as f64) as usize;
                 let want = (share / slot_by[k]).min(count_by[k]);
-                for _ in 0..want {
-                    match crate::gpu::alloc(slot_by[k]) {
-                        Some(a) => p.slots.push(a),
-                        None => break,
-                    }
-                }
-                p.owner = vec![None; p.slots.len()];
-                p.last_use = vec![0; p.slots.len()];
+                // Native slots are carved 16 to an allocation; the others keep
+                // one allocation a slot (as measured before this tier existed).
+                p.grow(want, if k >= 3 { 16 } else { 1 });
             }
             pools.push(p);
         }
@@ -386,20 +417,36 @@ impl GpuExperts {
         while freed < bytes {
             let Some(k) = (0..self.pools.len()).filter(|&k| !self.pools[k].slots.is_empty()).max_by_key(|&k| self.pools[k].slots.len()) else { break };
             let pool = &mut self.pools[k];
-            let Some(s) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
-            if let Some(old) = pool.owner[s].take() {
-                self.map.remove(&old);
+            // The allocation, none of whose slots serve the call in progress,
+            // that was used least recently.
+            let mut score = vec![0u64; pool.arenas.len()];
+            let mut busy = vec![false; pool.arenas.len()];
+            for s in 0..pool.slots.len() {
+                let a = pool.slot_arena[s];
+                busy[a] |= pool.last_use[s] >= self.clock;
+                score[a] = score[a].max(pool.last_use[s]);
             }
-            crate::gpu::free_ptr(pool.slots.swap_remove(s));
-            pool.owner.swap_remove(s);
-            pool.last_use.swap_remove(s);
-            // swap_remove moved the last slot into `s`: repoint its map entry.
-            if s < pool.slots.len() {
-                if let Some(o) = pool.owner[s] {
-                    self.map.insert(o, (k, s));
+            let Some(a) = (0..pool.arenas.len()).filter(|&a| !busy[a] && pool.arenas[a].0 != 0).min_by_key(|&a| score[a]) else { break };
+            let mut members: Vec<usize> = (0..pool.slots.len()).filter(|&s| pool.slot_arena[s] == a).collect();
+            members.sort_unstable_by(|x, y| y.cmp(x));
+            for s in members {
+                if let Some(old) = pool.owner[s].take() {
+                    self.map.remove(&old);
                 }
+                pool.slots.swap_remove(s);
+                pool.owner.swap_remove(s);
+                pool.last_use.swap_remove(s);
+                pool.slot_arena.swap_remove(s);
+                // swap_remove moved the last slot into `s`: repoint its map entry.
+                if s < pool.slots.len() {
+                    if let Some(o) = pool.owner[s] {
+                        self.map.insert(o, (k, s));
+                    }
+                }
+                freed += pool.slot_bytes;
             }
-            freed += pool.slot_bytes;
+            crate::gpu::free_ptr(pool.arenas[a].0);
+            pool.arenas[a] = (0, 0);
         }
         freed
     }

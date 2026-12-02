@@ -973,10 +973,8 @@ impl Drop for LoopModel {
             crate::gpu::free_ptr(l.table_dev);
         }
         if let Some(g) = self.gpu_experts.take() {
-            for p in g.into_inner().map(|g| g.pools).unwrap_or_default() {
-                for a in p.slots {
-                    crate::gpu::free_ptr(a);
-                }
+            for mut p in g.into_inner().map(|g| g.pools).unwrap_or_default() {
+                p.free_all();
             }
         }
         if !self.on_gpu {

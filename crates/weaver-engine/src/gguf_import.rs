@@ -493,8 +493,8 @@ pub fn install_with(gguf: &Path, library: &Path, quiet: bool) -> Result<PathBuf,
 
     if arch == "inkling2_loop" {
         let packer = sibling_tool("loopedtrans_pack")?;
-        eprintln!("weaver: packing {stem} (Inkling, experts to 3 bits; this takes a few minutes)");
-        run(Command::new(&packer).arg("--gguf").arg(gguf).arg("--out").arg(&dest))?;
+        eprintln!("weaver: packing {stem} (Inkling, the GGUF's own expert blocks, or 3 bits if a type has no kernel; this takes a few minutes)");
+        run(Command::new(&packer).arg("--gguf").arg(gguf).arg("--out").arg(&dest).arg("--native"))?;
         return Ok(dest);
     }
     if experts == 0 {
