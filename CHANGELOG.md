@@ -26,6 +26,16 @@ what actually passes.
   Q1_0 and Q2_0. Checked tensor by tensor against the checkpoints the GGUFs were made
   from, with identical greedy tokens on the small models; Inkling-2-Mini UD-IQ2_XXS
   reaches perplexity 4.39 against 3.98 for its original weights.
+- **Inkling-2-Mini and looped models, much faster.** On an 8 GB RTX 4060 with the
+  UD-IQ2_XXS GGUF: decode 10.4 -> 28.6 tok/s at short context, 6.0 -> 19.3 at 4k, 4.9 ->
+  16.3 at 16k; prefill 58-62 -> ~395 tok/s (a 16k prompt: 283 s -> 42 s). Four changes:
+  the GGUF's own IQ1/IQ2/IQ3/Q2_0/NVFP4 expert blocks run on the GPU instead of being
+  repacked to 3 bits (2.25 vs 3.5 MB an expert, 2386 vs 1620 resident); expert reads use
+  O_DIRECT (3.2 GB/s, was 1.1 through the page cache) and an exclusive pinned host-RAM
+  tier serves VRAM evictions; the decode step keeps the residual stream, conv histories,
+  controllers and routing on the card (one small readback a layer); prefill runs the
+  chunk on the card with tensor-core attention. Measured interleaved against the
+  previous build; quality level (NLL 2.0458 vs 2.0459).
 - `weaver --version` prints the build (commit, `+dirty`, time).
 - README: a measured comparison against llama.cpp at short, 32k and 98k context.
 

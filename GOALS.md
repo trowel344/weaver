@@ -809,6 +809,26 @@ processes that load more than one model; one-model runs were not exposed.
 
 ### Inkling-2-Mini (third family, opened 2026-11-22)
 
+**All four levers together (measured 2026-12-02, interleaved, one session).** The
+user's `unsloth/Inkling-2-Mini-GGUF` UD-IQ2_XXS, imported; real text
+(`ppl_corpus.txt`), 64 decode tokens, `--ctx N+512`. "Before" is the morning's build
+(e74b1bf: int3 repack of the GGUF's experts, buffered reads, host-glue decode, host
+prefill); "after" is perf/inkling (native GGUF expert blocks on the GPU, O_DIRECT
+reads + exclusive pinned RAM tier, device-resident decode step, device-resident
+prefill chunk). Two rounds each, alternating:
+
+| context | decode before | decode after | prefill before | prefill after |
+|---|---|---|---|---|
+| 96 | 10.45 / 10.38 | **28.63 / 28.52** | 16.9 / 15.8 | 42.4 / 42.9 |
+| 4096 | 6.02 / 5.97 | **18.86 / 19.64** | 62.5 / 62.2 (66 s) | **403 / 391** (10 s) |
+| 16384 | 4.82 / 4.90 | **16.30 / 16.31** | 58.0 / 57.9 (283 s) | **395 / 391** (42 s) |
+
+Each build's text is stable across rounds; the two builds differ from each other because
+"before" runs the int3 repack and "after" the GGUF's own blocks (NLL over 511 tokens:
+2.0458 int3 repack vs 2.0459 native, level). The per-lever entries below have the
+details and A/Bs.
+
+
 Runs text-only from the released checkpoint (NVFP4/MXFP8 experts carried as
 stored), exact against an independent f32 reference (`bench/ref_inkling2.py`).
 Measured with another program holding 1.8 GB of the card: 8k prompt 47.6 tok/s
