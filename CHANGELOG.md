@@ -9,6 +9,13 @@ what actually passes.
 
 ### Added
 
+- **Q4-class Inkling GGUFs run natively.** `weaver import` accepts the `inkling2` architecture (the same
+  stored network as `inkling2_loop` under other key and tensor names; verified against the HF release: NVFP4
+  experts cosine 1.0000, dense tensors exact or at their quantization error) and the native expert kernels
+  cover Q4_0, Q5_0, Q8_0, IQ4_NL, Q4_K, Q5_K, Q6_K and IQ4_XS (relative error against the host decoders about 1e-6 on real
+  blocks), so Inkling-2-Mini UD-IQ4_XS imports in 30 s to a 14 GB native container and runs with no int3 step:
+  9.7 tok/s at 96 tokens, 6.3 at 16k on the 8 GB card (UD-IQ2_XXS: 30, 17), NLL 1.936 against 2.046. See GOALS.md, 2026-12-02.
+
 - **Inkling experts run as the GGUF's own blocks.** `weaver import` of an `inkling2_loop` GGUF whose experts are IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q2_0 / NVFP4 no longer re-packs them to int3: `loopedtrans_pack --native` copies the quantized rows (7.25 GB against 10.7 GB) and new CUDA kernels decode them in the dot product (relative error against the host decoders about 1e-6). Decode on the 8 GB card: 10.5 -> 17.0 tok/s at 96 tokens, 6.5 -> 13.3 at 4k; NLL 2.0458 -> 2.0446. See GOALS.md, 2026-12-02.
 
 - **GGUF models.** `weaver pull org/name-GGUF:QUANT` downloads one GGUF file (without
