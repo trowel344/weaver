@@ -245,18 +245,46 @@ fn fade_starts_at_the_backdrop_and_keeps_bold() {
 }
 
 #[test]
-fn input_window_stays_within_the_input_row() {
-    let input: Vec<char> = "a😊bc".chars().collect();
-    for cursor in 0..=input.len() {
-        for max in 4..8 {
-            let (start, end) = input_window(&input, cursor, max);
-            let text: String = input[start..end].iter().collect();
-            let cursor_cell = usize::from(cursor >= input.len());
-            assert!(
-                width(&text) + cursor_cell <= max,
-                "{text:?} at cursor {cursor} exceeds {max} cells"
-            );
-        }
+fn the_composer_wraps_at_words_and_leaves_room_for_the_cursor() {
+    let text: Vec<char> = "the quick brown fox jumps over the lazy dog".chars().collect();
+    let lines = wrap_input(&text, 12);
+    let rows: Vec<String> = lines.iter().map(|&(s, e)| text[s..e].iter().collect()).collect();
+    // Every line fits, breaks fall after spaces, and nothing is lost.
+    for r in &rows {
+        assert!(width(r) <= 12, "{r:?}");
+    }
+    assert_eq!(rows.concat(), "the quick brown fox jumps over the lazy dog");
+    let text_rows: Vec<&String> = rows.iter().filter(|r| !r.is_empty()).collect();
+    assert!(text_rows[..text_rows.len() - 1].iter().all(|r| r.ends_with(' ')), "{rows:?}");
+    // A word longer than the line is broken rather than overflowing.
+    let long: Vec<char> = "a".repeat(30).chars().collect();
+    assert!(wrap_input(&long, 12).iter().all(|&(s, e)| e - s <= 12));
+    // Wide characters count as two cells.
+    let wide: Vec<char> = "😊😊😊😊😊😊😊".chars().collect();
+    assert!(wrap_input(&wide, 6).iter().all(|&(s, e)| e - s <= 3));
+    // An exactly full last line gets an empty one for the cursor.
+    let full: Vec<char> = "abcdefghijkl".chars().collect();
+    assert_eq!(wrap_input(&full, 12).last(), Some(&(12, 12)));
+    assert_eq!(wrap_input(&[], 12), vec![(0, 0)]);
+}
+
+#[test]
+fn the_composer_grows_upward_and_the_chat_gives_way() {
+    let mut chat = Chat::new();
+    let (w, h) = (100, 40);
+    let one = chat_layout_with(w, h, chat.composer_rows(w, h));
+    chat.input = "word ".repeat(60).chars().collect();
+    chat.cursor = chat.input.len();
+    let rows = chat.composer_rows(w, h);
+    assert!(rows > 1 && rows <= COMPOSER_MAX, "{rows}");
+    let tall = chat_layout_with(w, h, rows);
+    assert_eq!(tall.input_y, one.input_y, "the composer grows up, not down");
+    assert_eq!(one.chat_h - tall.chat_h, rows - 1);
+    // Drawn, every row stays inside the terminal and the text is all there.
+    let meta = ChatMeta { name: "m".into(), ctx: 4096, thinking: false };
+    let canvas = chat.draw(&meta, w, h, None).unwrap();
+    for (i, line) in canvas.lines.iter().enumerate() {
+        assert!(line.width <= w, "row {i} is {} cells wide", line.width);
     }
 }
 
@@ -429,4 +457,18 @@ fn presenting_sends_only_what_changed() {
     // A new size is sent whole again.
     assert!(present::present(&frame("hullo"), 40, 12).is_empty());
     present::invalidate();
+}
+
+#[test]
+fn checkpoint_size_follows_symlinks() {
+    // A Hugging Face snapshot is links into a blob store: the size must be the
+    // blobs', not the links'.
+    let root = std::env::temp_dir().join(format!("weaver-size-{}", std::process::id()));
+    let (blobs, snap) = (root.join("blobs"), root.join("snap"));
+    fs::create_dir_all(&blobs).unwrap();
+    fs::create_dir_all(&snap).unwrap();
+    fs::write(blobs.join("w"), vec![0u8; 4096]).unwrap();
+    std::os::unix::fs::symlink(blobs.join("w"), snap.join("model.safetensors")).unwrap();
+    assert_eq!(dir_bytes(&snap), 4096);
+    let _ = fs::remove_dir_all(&root);
 }

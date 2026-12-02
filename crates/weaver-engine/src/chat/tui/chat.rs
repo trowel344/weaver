@@ -99,13 +99,28 @@ pub(crate) struct ChatLayout {
     pub(crate) page_w: usize,
     pub(crate) chat_y: usize,
     pub(crate) chat_h: usize,
-    /// The composer: a raised row at the foot of the window.
+    /// The composer's last row (it grows upward from here), and its height.
     pub(crate) input_y: usize,
+    pub(crate) composer_rows: usize,
     /// Keys and the last turn's numbers, under the window on the backdrop.
     pub(crate) footer_y: usize,
 }
 
+/// The composer grows upward with what is typed, up to this many lines.
+pub(crate) const COMPOSER_MAX: usize = 8;
+
 pub(crate) fn chat_layout(w: usize, h: usize) -> ChatLayout {
+    chat_layout_with(w, h, 1)
+}
+
+/// Text cells per composer line: the column less the arrow and the hint.
+pub(crate) fn composer_text_w(page_w: usize) -> usize {
+    page_w.saturating_sub(14).max(4)
+}
+
+/// The layout with a composer `rows` lines tall: it grows upward, and the
+/// conversation above gives up the room.
+pub(crate) fn chat_layout_with(w: usize, h: usize, rows: usize) -> ChatLayout {
     // A reading column, not the whole terminal: lines stay comfortable to
     // read and the backdrop stays visible around the window.
     let win_w = w.saturating_sub(8).min(CHAT_W);
@@ -122,11 +137,14 @@ pub(crate) fn chat_layout(w: usize, h: usize) -> ChatLayout {
     // window's own last row.
     let input_y = win.last_row().saturating_sub(2);
     let chat_y = win.y + 1;
+    let rows = rows.clamp(1, COMPOSER_MAX);
+    let top = input_y.saturating_sub(rows - 1);
     ChatLayout {
         win,
         page_w: win_w.saturating_sub(6),
         chat_y,
-        chat_h: input_y.saturating_sub(2).saturating_sub(chat_y),
+        chat_h: top.saturating_sub(2).saturating_sub(chat_y),
+        composer_rows: rows,
         input_y,
         footer_y,
     }
@@ -400,7 +418,7 @@ impl Chat {
         if w < MIN_COLS || h < MIN_ROWS {
             return;
         }
-        let layout = chat_layout(w, h);
+        let layout = chat_layout_with(w, h, self.composer_rows(w, h));
         let lines = self.transcript(layout.page_w, None).len();
         self.scroll = self.scroll.min(lines.saturating_sub(layout.chat_h));
     }
@@ -495,6 +513,15 @@ impl Chat {
         out
     }
 
+    /// How many lines the composer needs for what is typed, at width `w`.
+    pub(crate) fn composer_rows(&self, w: usize, h: usize) -> usize {
+        if self.streaming || self.input.is_empty() {
+            return 1;
+        }
+        let page_w = chat_layout(w, h).page_w;
+        wrap_input(&self.input, composer_text_w(page_w)).len().min(COMPOSER_MAX)
+    }
+
     /// A reply's reasoning: one quiet line when folded, or the text in a faint
     /// gutter when `ctrl-t` has opened it. `live` marks reasoning still being
     /// written, which reads "reasoning…" rather than giving a final count.
@@ -557,7 +584,7 @@ impl Chat {
             return Ok(c);
         }
 
-        let layout = chat_layout(w, h);
+        let layout = chat_layout_with(w, h, self.composer_rows(w, h));
         let lines = self.transcript(layout.page_w, stream);
         // Rows that were already on screen keep their age; only new ones start
         // the fade now. This is why scrolling or a repaint never re-animates.
@@ -677,56 +704,69 @@ impl Chat {
         let lift_rgb = RAISED_RGB;
         let lift = motion::bg(lift_rgb);
         let bar_w = layout.page_w;
-        for (y, glyph) in [(layout.input_y - 1, "▄"), (layout.input_y + 1, "▀")] {
+        let rows = layout.composer_rows;
+        let top = layout.input_y + 1 - rows;
+        for (y, glyph) in [(top - 1, "▄"), (layout.input_y + 1, "▀")] {
             chat_row(&mut c, text_x, y, |row| {
                 row.t(&motion::fg(lift_rgb), &glyph.repeat(bar_w));
             });
         }
-        chat_row(&mut c, text_x, layout.input_y, |row| {
-            row.set_bg(&lift);
-            row.t(ACCENT_BOLD, " ❯ ");
-            if self.streaming {
-                row.t(ACCENT, spin);
-                row.t(FAINT, " generating");
-                if let Some(t0) = self.streaming_since {
-                    row.t(FAINT, &format!("  ·  {:.1}s", t0.elapsed().as_secs_f32()));
-                }
-            } else if self.input.is_empty() {
-                // Cursor on the placeholder's first cell: one tight column,
-                // no stray block between the arrow and the hint.
-                let mut hint = "send a message".chars();
-                if let Some(first) = hint.next() {
-                    row.t(CURSOR, &first.to_string());
-                    row.t(FAINT, hint.as_str());
-                }
-            } else {
-                let visible = layout.page_w.saturating_sub(14).max(1);
-                let (start, end) = input_window(&self.input, self.cursor, visible);
-                let split = self.cursor.clamp(start, end);
-                let before: String = self.input[start..split].iter().collect();
-                if !before.is_empty() {
-                    row.t(TEXT, &before);
-                }
-                if self.cursor < end {
-                    let at = self.input[self.cursor].to_string();
-                    row.t(CURSOR, &at);
-                    let after: String = self.input[self.cursor + 1..end].iter().collect();
-                    if !after.is_empty() {
-                        row.t(TEXT, &after);
+        // What is typed wraps to the box, which grows upward line by line;
+        // past COMPOSER_MAX lines it scrolls to keep the cursor in view.
+        let wrapped = wrap_input(&self.input, composer_text_w(bar_w));
+        let cur_line = wrapped
+            .iter()
+            .rposition(|&(s, _)| s <= self.cursor)
+            .unwrap_or(0);
+        let first = (cur_line + 1).saturating_sub(rows).min(wrapped.len().saturating_sub(rows));
+        let hint = if self.streaming { "esc stop" } else { "↵ send" };
+        for k in 0..rows {
+            let y = top + k;
+            chat_row(&mut c, text_x, y, |row| {
+                row.set_bg(&lift);
+                row.t(ACCENT_BOLD, if k == 0 { " ❯ " } else { "   " });
+                if self.streaming {
+                    row.t(ACCENT, spin);
+                    row.t(FAINT, " generating");
+                    if let Some(t0) = self.streaming_since {
+                        row.t(FAINT, &format!("  ·  {:.1}s", t0.elapsed().as_secs_f32()));
                     }
-                } else {
-                    row.t(CURSOR, " ");
+                } else if self.input.is_empty() {
+                    // Cursor on the placeholder's first cell: one tight column,
+                    // no stray block between the arrow and the hint.
+                    let mut hint = "send a message".chars();
+                    if let Some(first) = hint.next() {
+                        row.t(CURSOR, &first.to_string());
+                        row.t(FAINT, hint.as_str());
+                    }
+                } else if let Some(&(s, e)) = wrapped.get(first + k) {
+                    let text: String = self.input[s..e].iter().collect();
+                    if first + k == cur_line {
+                        let at = self.cursor.clamp(s, e);
+                        let before: String = self.input[s..at].iter().collect();
+                        row.t(TEXT, &before);
+                        if at < e {
+                            row.t(CURSOR, &self.input[at].to_string());
+                            let after: String = self.input[at + 1..e].iter().collect();
+                            row.t(TEXT, &after);
+                        } else {
+                            row.t(CURSOR, " ");
+                        }
+                    } else {
+                        row.t(TEXT, &text);
+                    }
                 }
-            }
-            let hint = if self.streaming { "esc stop" } else { "↵ send" };
-            let hx = (text_x + bar_w).saturating_sub(super::width(hint) + 1);
-            if hx > row.width() + 1 {
-                row.pad(hx);
-                row.t(FAINT, hint);
-            }
-            row.pad(text_x + bar_w);
-            row.set_bg(BACKDROP);
-        });
+                if k == 0 {
+                    let hx = (text_x + bar_w).saturating_sub(super::width(hint) + 1);
+                    if hx > row.width() + 1 {
+                        row.pad(hx);
+                        row.t(FAINT, hint);
+                    }
+                }
+                row.pad(text_x + bar_w);
+                row.set_bg(BACKDROP);
+            });
+        }
 
         // Footer: the keys, under the window. Each turn's numbers now sit
         // under its own reply.

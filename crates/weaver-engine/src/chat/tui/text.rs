@@ -297,43 +297,6 @@ pub(crate) fn wrap_words(text: &str, max: usize) -> Vec<String> {
     out
 }
 
-/// Pick the slice of the input that fits, biased around the cursor. Widths are
-/// terminal cells so a wide character cannot push the cursor or frame border
-/// off the row.
-pub(crate) fn input_window(input: &[char], cursor: usize, max: usize) -> (usize, usize) {
-    let len = input.len();
-    if len == 0 {
-        return (0, 0);
-    }
-    let at_end = cursor >= len;
-    // At the end the cursor block itself occupies the final cell.
-    let budget = if at_end {
-        max.saturating_sub(1)
-    } else {
-        max
-    };
-    let mut start = cursor.min(len - 1);
-    let mut used = char_width(input[start]);
-    while start > 0 {
-        let w = char_width(input[start - 1]);
-        if used + w > budget {
-            break;
-        }
-        start -= 1;
-        used += w;
-    }
-    let mut end = if at_end { len } else { cursor + 1 };
-    while end < len {
-        let w = char_width(input[end]);
-        if used + w > budget {
-            break;
-        }
-        end += 1;
-        used += w;
-    }
-    (start, end)
-}
-
 pub(crate) fn break_word(word: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
@@ -351,4 +314,43 @@ pub(crate) fn break_word(word: &str, max: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// The composer's lines: `(start, end)` char ranges of `input`, wrapped at
+/// word boundaries to `max` cells (a word longer than a line is broken). The
+/// cursor block needs a cell too, so a last line that is exactly full gets an
+/// empty line after it for the cursor to sit on.
+pub(crate) fn wrap_input(input: &[char], max: usize) -> Vec<(usize, usize)> {
+    let max = max.max(2);
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < input.len() {
+        let mut used = 0;
+        let mut end = start;
+        let mut last_space = None;
+        while end < input.len() {
+            let w = char_width(input[end]);
+            if used + w > max {
+                break;
+            }
+            if input[end] == ' ' {
+                last_space = Some(end);
+            }
+            used += w;
+            end += 1;
+        }
+        if end < input.len() {
+            // Break after the last space on the line, if there is one.
+            if let Some(sp) = last_space.filter(|&sp| sp > start) {
+                end = sp + 1;
+            }
+        }
+        lines.push((start, end));
+        start = end;
+    }
+    let full = lines.last().map(|&(s, e)| input[s..e].iter().map(|&c| char_width(c)).sum::<usize>() >= max);
+    if lines.is_empty() || full == Some(true) {
+        lines.push((input.len(), input.len()));
+    }
+    lines
 }

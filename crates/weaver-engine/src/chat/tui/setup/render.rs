@@ -57,18 +57,14 @@ impl Setup {
 
         let entry = self.models.get(self.model_sel);
         let name = entry.map(|e| e.name.as_str()).unwrap_or("No checkpoint");
-        let tag = entry.map(|e| e.tag().0).unwrap_or("—");
-        let right = format!("{tag}  ·  MODEL PROFILE");
+        let tag = entry.map(|e| e.tag().0).unwrap_or("");
         pane_row(c, r, r.y, PANEL_SOFT, BORDER, |row| {
-            let name_w = r
-                .inner_w()
-                .saturating_sub(width(&right) + 6)
-                .max(8);
-            row.t(ACCENT_BOLD, &fit(name, name_w));
-            let x = r.x + r.w.saturating_sub(1 + width(&right));
+            let name_w = r.inner_w().saturating_sub(width(tag) + 2).max(8);
+            row.t(TEXT_BOLD, &fit(name, name_w));
+            let x = r.x + r.w.saturating_sub(1 + width(tag));
             if x > row.width() {
                 row.pad(x);
-                row.t(FAINT, &right);
+                row.t(FAINT, tag);
             }
         });
 

@@ -10,7 +10,6 @@ pub(crate) const RESET: &str = "\x1b[0m";
 // foreground, which leaves the layout readable.
 pub(crate) const BACKDROP_RGB: Rgb = (10, 10, 12);
 pub(crate) const PANEL_RGB: Rgb = (17, 18, 20);
-pub(crate) const PANEL_SOFT_RGB: Rgb = (14, 15, 17);
 pub(crate) const RAISED_RGB: Rgb = (30, 31, 35);
 pub(crate) const BACKDROP: &str = "\x1b[48;2;10;10;12m";
 pub(crate) const PANEL: &str = "\x1b[48;2;17;18;20m";
@@ -60,12 +59,6 @@ pub(crate) const MAIN_W: usize = 55;
 /// The profile beside it takes the rest of the row, up to this. It stays
 /// narrower than the setup window so it reads as a companion, not a peer.
 pub(crate) const PROFILE_MAX: usize = 48;
-/// Width of the headline bars: slim columns, spaced across the pane, so the
-/// numbers above them carry the reading and the colour only accents it.
-pub(crate) const BAR_W: usize = 4;
-/// The bars keep a compact, chart-like height even when the pane is tall; a
-/// column that runs the whole profile reads as a wall of colour.
-pub(crate) const BAR_H_MAX: usize = 12;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {

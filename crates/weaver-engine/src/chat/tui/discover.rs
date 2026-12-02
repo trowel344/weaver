@@ -413,7 +413,9 @@ pub(crate) fn dir_bytes(dir: &Path) -> u64 {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| e.metadata().ok())
+        // Follow symlinks: a Hugging Face cache snapshot is a folder of links
+        // into its blob store, and their own size is a few bytes each.
+        .filter_map(|e| fs::metadata(e.path()).ok())
         .filter(|m| m.is_file())
         .map(|m| m.len())
         .sum()

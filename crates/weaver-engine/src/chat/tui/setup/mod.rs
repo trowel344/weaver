@@ -230,10 +230,14 @@ pub(crate) struct Setup {
     pub(crate) tab_w: std::cell::Cell<Glide>,
     /// When the profile last changed checkpoint: its bars spring up from it.
     pub(crate) bars_at: std::cell::Cell<(usize, Instant)>,
+    /// The loader's own decision for the selected checkpoint (does it load at
+    /// 4 bits, layer by layer?), cached per selection: it inspects the files.
+    pub(crate) sheds: std::cell::Cell<(usize, bool)>,
 }
 
 impl Setup {
     pub(crate) fn new(opts: Opts, models: Vec<ModelEntry>, cuda: bool) -> Setup {
+        probe_machine();
         let model_sel = selected_model(&opts, &models);
         let device = if opts.no_gpu {
             DeviceChoice::Cpu
@@ -266,6 +270,7 @@ impl Setup {
             tab_x: std::cell::Cell::new(Glide::new()),
             tab_w: std::cell::Cell::new(Glide::new()),
             bars_at: std::cell::Cell::new((usize::MAX, Instant::now())),
+            sheds: std::cell::Cell::new((usize::MAX, false)),
         }
     }
 
