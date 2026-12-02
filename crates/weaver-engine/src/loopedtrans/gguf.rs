@@ -705,3 +705,105 @@ mod tests {
         assert_eq!(jstr("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Native expert blobs: the file's own quantized blocks, run as they are
+// ---------------------------------------------------------------------------
+
+/// ggml types the card's expert kernels decode (`nat_*` in `weaver_gpu.cu`).
+pub fn native_type_ok(ty: u32) -> bool {
+    matches!(ty, 16 | 17 | 18 | 19 | 21 | 22 | 40 | 42)
+}
+
+/// Bytes of the blob header: magic, ggml types, offsets and scales.
+pub const NAT_HDR: usize = 256;
+
+fn al256(v: usize) -> usize {
+    v.div_ceil(256) * 256
+}
+
+/// One layer's native blob layout: every expert of the layer has the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeLayer {
+    pub ty13: u32,
+    pub ty2: u32,
+    /// Bytes of one row of each matrix.
+    pub rb13: usize,
+    pub rb2: usize,
+    /// Offset of the w2 data in the blob (w13 data is at [`NAT_HDR`]).
+    pub off2: usize,
+    /// Blob bytes, 256-aligned.
+    pub size: usize,
+}
+
+impl NativeLayer {
+    pub fn new(ty13: u32, ty2: u32, hidden: usize, inter: usize) -> Option<NativeLayer> {
+        let rb = |ty: u32, cols: usize| -> Option<usize> {
+            let (be, bb) = weaver_model::gguf::block_size(ty)?;
+            (cols % be as usize == 0).then(|| cols / be as usize * bb as usize)
+        };
+        let (rb13, rb2) = (rb(ty13, hidden)?, rb(ty2, inter)?);
+        let off2 = NAT_HDR + al256(2 * inter * rb13);
+        Some(NativeLayer { ty13, ty2, rb13, rb2, off2, size: al256(off2 + hidden * rb2) })
+    }
+}
+
+impl GgufModel {
+    /// Native layouts of every layer, or why the file cannot be run natively.
+    pub fn native_plan(&self) -> Result<Vec<NativeLayer>, String> {
+        let c = &self.cfg;
+        (0..c.n_layers)
+            .map(|l| {
+                let ty = |stem: &str| self.g.tensor(&format!("blk.{l}.{stem}.weight")).map(|t| t.ty).ok_or_else(|| format!("layer {l}: no {stem}"));
+                let (t13, t2) = (ty("ffn_gate_up_exps")?, ty("ffn_down_exps")?);
+                for t in [t13, t2] {
+                    if !native_type_ok(t) {
+                        return Err(format!("layer {l}: expert type {} has no card kernel", weaver_model::gguf::type_name(t)));
+                    }
+                }
+                NativeLayer::new(t13, t2, c.hidden, c.inter).ok_or_else(|| format!("layer {l}: expert shapes do not tile the {} / {} blocks", weaver_model::gguf::type_name(t13), weaver_model::gguf::type_name(t2)))
+            })
+            .collect()
+    }
+
+    /// Per-expert scalar of `stem` (`ffn_*_exps.scale`), 1 when the layer has none.
+    pub fn expert_scale(&self, layer: usize, stem: &str, e: usize) -> io::Result<f32> {
+        match self.g.tensor(&format!("blk.{layer}.{stem}.scale")) {
+            Some(t) => Ok(self.g.read_f32_range(&t.name, e as u64, 1)?[0]),
+            None => Ok(1.0),
+        }
+    }
+
+    /// Expert `e` of `layer` as a native blob plus its `(o13, o2)` scalars:
+    /// header, w13 (gate and up rows interleaved as the engine's kernels
+    /// expect), w2. The quantized blocks are copied, not decoded.
+    pub fn native_blob(&self, layer: usize, e: usize, nl: &NativeLayer) -> io::Result<(Vec<u8>, f32, f32)> {
+        use std::os::unix::fs::FileExt;
+        let c = &self.cfg;
+        let f = File::open(self.g.path())?;
+        let mut blob = vec![0u8; nl.size];
+        let t13 = self.g.tensor(&format!("blk.{layer}.ffn_gate_up_exps.weight")).ok_or_else(|| io::Error::other("no gate_up"))?;
+        let mut m = vec![0u8; 2 * c.inter * nl.rb13];
+        let n13 = m.len();
+        f.read_exact_at(&mut m, t13.offset + (e * n13) as u64)?;
+        let half = c.inter;
+        for k in 0..half {
+            let (g, u) = (k * nl.rb13, (half + k) * nl.rb13);
+            let d0 = NAT_HDR + 2 * k * nl.rb13;
+            blob[d0..d0 + nl.rb13].copy_from_slice(&m[g..g + nl.rb13]);
+            blob[d0 + nl.rb13..d0 + 2 * nl.rb13].copy_from_slice(&m[u..u + nl.rb13]);
+        }
+        let t2 = self.g.tensor(&format!("blk.{layer}.ffn_down_exps.weight")).ok_or_else(|| io::Error::other("no down"))?;
+        let n2 = c.hidden * nl.rb2;
+        f.read_exact_at(&mut blob[nl.off2..nl.off2 + n2], t2.offset + (e * n2) as u64)?;
+        let o13 = self.expert_scale(layer, "ffn_gate_up_exps", e)?;
+        let o2 = self.expert_scale(layer, "ffn_down_exps", e)?;
+        blob[..4].copy_from_slice(b"WNAT");
+        for (i, v) in [nl.ty13, nl.ty2, nl.off2 as u32, nl.size as u32].iter().enumerate() {
+            blob[4 + 4 * i..8 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        blob[20..24].copy_from_slice(&o13.to_le_bytes());
+        blob[24..28].copy_from_slice(&o2.to_le_bytes());
+        Ok((blob, o13, o2))
+    }
+}

@@ -296,6 +296,8 @@ fn gguf_main(args: &[String]) {
     let mut file = None;
     let mut out = None;
     let mut check = None;
+    let mut native = false;
+    let mut native_only = false;
     let mut layers: Option<Vec<usize>> = None;
     let mut experts: Option<Vec<usize>> = None;
     let list = |s: &str| -> Vec<usize> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
@@ -304,6 +306,8 @@ fn gguf_main(args: &[String]) {
         let mut val = || it.next().cloned().unwrap_or_else(|| usage());
         match a.as_str() {
             "--out" => out = Some(PathBuf::from(val())),
+            "--native" => native = true,
+            "--native-only" => native_only = true,
             "--check" => check = Some(PathBuf::from(val())),
             "--layers" => layers = Some(list(&val())),
             "--experts" => experts = Some(list(&val())),
@@ -318,6 +322,20 @@ fn gguf_main(args: &[String]) {
         return;
     }
     let out = out.unwrap_or_else(|| usage());
+    if native || native_only {
+        match m.native_plan() {
+            Ok(plan) => {
+                if !native_only {
+                    eprintln!("writing dense tensors, config and tokenizer to {}", out.display());
+                    m.export_dir(&out).unwrap_or_else(|e| die(&format!("export: {e}")));
+                }
+                pack_native(&m, &plan, &format!("{}-nat", out.display()));
+                return;
+            }
+            Err(why) if native_only => die(&format!("native experts: {why}")),
+            Err(why) => eprintln!("native experts unavailable ({why}); packing int3 instead"),
+        }
+    }
     eprintln!("writing dense tensors, config and tokenizer to {}", out.display());
     m.export_dir(&out).unwrap_or_else(|e| die(&format!("export: {e}")));
     let prefix = format!("{}-q3", out.display());
@@ -326,7 +344,7 @@ fn gguf_main(args: &[String]) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: loopedtrans_pack <checkpoint dir> <out prefix>\n       loopedtrans_pack --gguf <file.gguf> --out <dir>\n       loopedtrans_pack --gguf <file.gguf> --check <checkpoint dir> [--layers a,b] [--experts a,b]"
+        "usage: loopedtrans_pack <checkpoint dir> <out prefix>\n       loopedtrans_pack --gguf <file.gguf> --out <dir> [--native | --native-only]\n       loopedtrans_pack --gguf <file.gguf> --check <checkpoint dir> [--layers a,b] [--experts a,b]"
     );
     std::process::exit(2)
 }
@@ -519,4 +537,67 @@ fn gguf_check(m: &GgufModel, dir: &PathBuf, layers: Option<Vec<usize>>, experts:
         }
         println!("{line}");
     }
+}
+
+/// The file's own expert blocks, one blob per (layer, expert), layers laid out
+/// back to back (a layer's blobs share a size; layers may differ).
+/// `<prefix>.json` has the per-layer types and sizes and the per-expert scalars.
+fn pack_native(m: &GgufModel, plan: &[weaver_engine::loopedtrans::gguf::NativeLayer], prefix: &str) {
+    use weaver_model::gguf::type_name;
+    let (layers, experts) = (m.cfg.n_layers, m.cfg.n_experts);
+    let slot = plan.iter().map(|p| p.size).max().unwrap_or(0);
+    let mut offs = Vec::new();
+    let mut at = 0u64;
+    for (l, p) in plan.iter().enumerate() {
+        offs.push(at);
+        eprintln!("layer {l:>2}: {} / {}  {:.3} MiB per expert", type_name(p.ty13), type_name(p.ty2), p.size as f64 / 1048576.0);
+        at += (p.size * experts) as u64;
+    }
+    eprintln!("native: slot {:.3} MiB (largest blob), {:.2} GiB total", slot as f64 / 1048576.0, at as f64 / (1u64 << 30) as f64);
+    if std::env::var_os("WEAVER_PACK_DRY").is_some() {
+        return;
+    }
+    let bin = format!("{prefix}.bin");
+    let mut f = File::create(&bin).expect("create bin");
+    let nt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let mut o13 = vec![0f32; layers * experts];
+    let mut o2 = vec![0f32; layers * experts];
+    for layer in 0..layers {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<(Vec<u8>, f32, f32)>> = (0..experts).map(|_| std::sync::Mutex::new((Vec::new(), 1.0, 1.0))).collect();
+        std::thread::scope(|s| {
+            for _ in 0..nt {
+                s.spawn(|| loop {
+                    let e = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if e >= experts {
+                        break;
+                    }
+                    let r = m.native_blob(layer, e, &plan[layer]).unwrap_or_else(|err| die(&format!("layer {layer} expert {e}: {err}")));
+                    *slots[e].lock().expect("slot") = r;
+                });
+            }
+        });
+        for (e, s) in slots.iter().enumerate() {
+            let g = s.lock().expect("slot");
+            f.write_all(&g.0).expect("write");
+            o13[layer * experts + e] = g.1;
+            o2[layer * experts + e] = g.2;
+        }
+        eprint!("\rlayer {}/{}", layer + 1, layers);
+        io::stderr().flush().ok();
+    }
+    eprintln!();
+    let arr = |v: Vec<String>| format!("[{}]", v.join(","));
+    let meta = format!(
+        "{{\"native\":1,\"layers\":{layers},\"experts\":{experts},\"slot\":{slot},\"ty13\":{},\"ty2\":{},\"size\":{},\"off\":{},\"off2\":{},\"o13\":{},\"o2\":{}}}",
+        arr(plan.iter().map(|p| p.ty13.to_string()).collect()),
+        arr(plan.iter().map(|p| p.ty2.to_string()).collect()),
+        arr(plan.iter().map(|p| p.size.to_string()).collect()),
+        arr(offs.iter().map(|v| v.to_string()).collect()),
+        arr(plan.iter().map(|p| p.off2.to_string()).collect()),
+        arr(o13.iter().map(|v| format!("{v:e}")).collect()),
+        arr(o2.iter().map(|v| format!("{v:e}")).collect()),
+    );
+    std::fs::write(format!("{prefix}.json"), meta).expect("write json");
+    eprintln!("wrote {bin} and {prefix}.json");
 }

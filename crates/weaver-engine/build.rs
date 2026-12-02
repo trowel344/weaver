@@ -36,6 +36,7 @@ fn build_stamp() {
 fn main() {
     build_stamp();
     println!("cargo:rerun-if-changed=../../bench/weaver_gpu.cu");
+    println!("cargo:rerun-if-changed=../../bench/weaver_gpu_nat_tables.cuh");
     println!("cargo:rustc-check-cfg=cfg(cuda)");
     println!("cargo:rerun-if-env-changed=WEAVER_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=WEAVER_CUDART");

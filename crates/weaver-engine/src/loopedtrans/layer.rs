@@ -322,6 +322,19 @@ pub enum ExpertFmt {
     /// Offset-binary 3-bit codes (`q + 4`, `q` in -4..3), f16 scale per 32.
     /// Only on tap from a `loopedtrans_pack` container: 0.4375 bytes per weight.
     Int3,
+    /// The GGUF's own quantized blocks (`NativeSpec` says which), run as stored.
+    Native,
+}
+
+/// A native layer's blob: ggml types of the two matrices, where w2 starts, the
+/// blob size and the slot pool of that size (the layers' sizes differ).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeSpec {
+    pub ty13: u32,
+    pub ty2: u32,
+    pub off2: usize,
+    pub size: usize,
+    pub pool: usize,
 }
 
 /// One layer's routed experts, read from the checkpoint an expert at a time.
@@ -338,13 +351,14 @@ pub struct Experts {
     pub(crate) cols13: usize,
     pub(crate) rows2: usize,
     pub(crate) cols2: usize,
+    pub(crate) nat: Option<NativeSpec>,
 }
 
 impl Experts {
     fn block(&self) -> usize {
         match self.fmt {
             ExpertFmt::Nvfp4 => 16,
-            ExpertFmt::Mxfp8 | ExpertFmt::Int3 => 32,
+            ExpertFmt::Mxfp8 | ExpertFmt::Int3 | ExpertFmt::Native => 32,
         }
     }
 
@@ -354,6 +368,7 @@ impl Experts {
             ExpertFmt::Nvfp4 => rows * cols / 2,
             ExpertFmt::Mxfp8 => rows * cols,
             ExpertFmt::Int3 => rows * cols * 3 / 8,
+            ExpertFmt::Native => 0,
         };
         let scale = match self.fmt {
             ExpertFmt::Int3 => rows * (cols / 32) * 2,
@@ -374,11 +389,20 @@ impl Experts {
             cols13: self.cols13,
             rows2: self.rows2,
             cols2: self.cols2,
+            nat: self.nat,
         }
+    }
+
+    /// Whether the per-expert scalars `outer13` / `outer2` multiply the dot products.
+    pub(crate) fn has_outer(&self) -> bool {
+        matches!(self.fmt, ExpertFmt::Nvfp4 | ExpertFmt::Native)
     }
 
     /// Bytes of one expert (both matrices, values and scales).
     pub fn expert_bytes(&self) -> usize {
+        if let Some(n) = self.nat {
+            return n.size;
+        }
         let (a, b) = self.sizes(self.rows13, self.cols13);
         let (c, d) = self.sizes(self.rows2, self.cols2);
         a + b + c + d

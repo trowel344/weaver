@@ -100,6 +100,11 @@ fn mem_available() -> Option<usize> {
 
 /// Byte offsets of `(scale13, packed2, scale2)` in a slot, 256-aligned.
 pub(crate) fn slot_layout(ex: &Experts) -> (usize, usize, usize, usize) {
+    if let Some(n) = ex.nat {
+        // Native blob: header, w13 data at NAT_HDR, w2 data at `off2`; the
+        // block scales live inside the blocks.
+        return (0, n.off2, 0, n.size);
+    }
     let al = |v: usize| v.div_ceil(256) * 256;
     let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
     let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
@@ -109,12 +114,138 @@ pub(crate) fn slot_layout(ex: &Experts) -> (usize, usize, usize, usize) {
     (o_s13, o_p2, o_s2, o_s2 + al(s2))
 }
 
-fn fmt_index(f: ExpertFmt) -> usize {
+/// The slot pool of a layer's experts: one per encoding, and for native blobs
+/// one per distinct blob size (the layers' quantization types differ).
+fn fmt_index(ex: &Experts) -> usize {
+    match ex.fmt {
+        ExpertFmt::Native => ex.nat.map_or(3, |n| n.pool),
+        f => fmt_kind(f),
+    }
+}
+
+fn fmt_kind(f: ExpertFmt) -> usize {
     match f {
         ExpertFmt::Nvfp4 => 0,
         ExpertFmt::Mxfp8 => 1,
         ExpertFmt::Int3 => 2,
+        ExpertFmt::Native => 3,
     }
+}
+
+/// The `fmt` argument of the card's expert kernels: 0 NVFP4, 1 MXFP8, 2 int3,
+/// or `0x10000 | ggml type of w13 << 8 | ggml type of w2` for native blobs.
+pub(crate) fn gpu_fmt(ex: &Experts) -> i32 {
+    match (ex.fmt, ex.nat) {
+        (ExpertFmt::Native, Some(n)) => 0x10000 | (n.ty13 as i32) << 8 | n.ty2 as i32,
+        _ => fmt_index(ex) as i32,
+    }
+}
+
+/// Byte offset of w13's data inside a slot (past the native header).
+pub(crate) fn p13_offset(ex: &Experts) -> u64 {
+    if ex.nat.is_some() {
+        crate::loopedtrans::gguf::NAT_HDR as u64
+    } else {
+        0
+    }
+}
+
+/// The native expert container written by `loopedtrans_pack --native`: the
+/// file's own quantized blocks, one blob per (layer, expert), a layer's blobs
+/// the same size, layers back to back. `<prefix>.json` has the layouts.
+pub struct NatStore {
+    file: std::fs::File,
+    pub(crate) slot: usize,
+    pub(crate) ty13: Vec<u32>,
+    pub(crate) ty2: Vec<u32>,
+    pub(crate) size: Vec<usize>,
+    pub(crate) off2: Vec<usize>,
+    off: Vec<u64>,
+    pub(crate) o13: Vec<f32>,
+    pub(crate) o2: Vec<f32>,
+    /// Distinct blob sizes, ascending: slot pool `3 + i` holds size `i`.
+    pub(crate) sizes: Vec<usize>,
+}
+
+impl NatStore {
+    fn open(prefix: &str) -> io::Result<NatStore> {
+        let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("native container: {m}"));
+        let meta = weaver_model::json::Json::parse(&std::fs::read_to_string(format!("{prefix}.json"))?).map_err(|e| bad(e))?;
+        let get = |k: &str| meta.get(k).ok_or_else(|| bad(format!("no {k}")));
+        let us = |k: &str| get(k).and_then(|v| v.as_usize().ok_or_else(|| bad(format!("{k} not a number"))));
+        let arr = |k: &str| -> io::Result<Vec<f64>> {
+            get(k)?.as_array().ok_or_else(|| bad(format!("{k} not an array")))?.iter().map(|v| v.as_f64().ok_or_else(|| bad(format!("{k} entry")))).collect()
+        };
+        let (layers, experts) = (us("layers")?, us("experts")?);
+        let u = |k: &str| -> io::Result<Vec<usize>> { Ok(arr(k)?.into_iter().map(|v| v as usize).collect()) };
+        let st = NatStore {
+            file: std::fs::File::open(format!("{prefix}.bin"))?,
+            slot: us("slot")?,
+            ty13: u("ty13")?.into_iter().map(|v| v as u32).collect(),
+            ty2: u("ty2")?.into_iter().map(|v| v as u32).collect(),
+            size: u("size")?,
+            off2: u("off2")?,
+            off: arr("off")?.into_iter().map(|v| v as u64).collect(),
+            o13: arr("o13")?.into_iter().map(|v| v as f32).collect(),
+            o2: arr("o2")?.into_iter().map(|v| v as f32).collect(),
+            sizes: Vec::new(),
+        };
+        if [st.ty13.len(), st.ty2.len(), st.size.len(), st.off2.len(), st.off.len()].iter().any(|&n| n != layers) || st.o13.len() != layers * experts || st.o2.len() != layers * experts {
+            return Err(bad("array lengths do not match layers x experts".into()));
+        }
+        let mut sizes = st.size.clone();
+        sizes.sort_unstable();
+        sizes.dedup();
+        Ok(NatStore { sizes, ..st })
+    }
+
+    /// The slot pool of `layer`'s blobs.
+    pub(crate) fn pool(&self, layer: usize) -> usize {
+        3 + self.sizes.iter().position(|&s| s == self.size[layer]).unwrap_or(0)
+    }
+
+    pub(crate) fn read_at(&self, layer: usize, e: usize, out: &mut [u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let n = self.size[layer];
+        self.file.read_exact_at(&mut out[..n], self.off[layer] + (e * n) as u64)
+    }
+}
+
+static NAT_PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The native container beside a checkpoint: `<dir>-nat`, or `WEAVER_LOOP_NATIVE`
+/// (a prefix; empty or `0` turns the native tier off, for A/B runs).
+fn nat_autoload(dir: &std::path::Path) {
+    NAT_PREFIX.get_or_init(|| {
+        if let Ok(p) = std::env::var("WEAVER_LOOP_NATIVE") {
+            if p.is_empty() || p == "0" {
+                return None;
+            }
+            if p != "1" {
+                return Some(p);
+            }
+        }
+        let p = format!("{}-nat", dir.to_string_lossy());
+        (std::path::Path::new(&format!("{p}.bin")).exists() && std::path::Path::new(&format!("{p}.json")).exists()).then_some(p)
+    });
+}
+
+pub(crate) fn nat_store() -> Option<&'static NatStore> {
+    static S: std::sync::OnceLock<Option<NatStore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let p = NAT_PREFIX.get()?.as_deref()?.to_string();
+        match NatStore::open(&p) {
+            Ok(s) => {
+                eprintln!("inkling: native experts from {p}.bin ({} blob sizes, largest {:.2} MiB)", s.sizes.len(), s.slot as f64 / 1048576.0);
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("inkling: native container {p}: {e}");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 /// The int3 expert container: one fixed-size slot per (layer, expert), written
@@ -155,6 +286,7 @@ static Q3_PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new
 
 /// Look for an int3 container beside a checkpoint being loaded.
 pub fn q3_autoload(dir: &std::path::Path) {
+    nat_autoload(dir);
     Q3_PREFIX.get_or_init(|| {
         // An empty `WEAVER_LOOP_Q3` turns the int3 tier off, for A/B runs.
         if let Ok(p) = std::env::var("WEAVER_LOOP_Q3") {
@@ -194,11 +326,12 @@ impl GpuExperts {
     /// driver), split by each encoding's share of the expert bytes.
     /// `WEAVER_LOOP_EXPERT_MIB` sets the budget explicitly.
     pub(crate) fn new(cfg: &LoopConfig, layers: &[LoopLayer], kv_reserve: usize) -> Option<GpuExperts> {
-        let mut bytes_by = [0usize; 3];
-        let mut slot_by = [0usize; 3];
-        let mut count_by = [0usize; 3];
+        let npools = layers.iter().map(|l| fmt_index(&l.experts) + 1).max().unwrap_or(3).max(3);
+        let mut bytes_by = vec![0usize; npools];
+        let mut slot_by = vec![0usize; npools];
+        let mut count_by = vec![0usize; npools];
         for l in layers {
-            let k = fmt_index(l.experts.fmt);
+            let k = fmt_index(&l.experts);
             let sz = slot_layout(&l.experts).3;
             slot_by[k] = slot_by[k].max(sz);
             bytes_by[k] += sz * cfg.n_experts;
@@ -224,7 +357,7 @@ impl GpuExperts {
             return None;
         }
         let mut pools = Vec::new();
-        for k in 0..3 {
+        for k in 0..npools {
             let mut p = Pool { slot_bytes: slot_by[k], ..Default::default() };
             if slot_by[k] > 0 {
                 let share = (budget as f64 * bytes_by[k] as f64 / total as f64) as usize;
@@ -277,7 +410,7 @@ impl GpuExperts {
     /// least-recently-used slot outside the call in progress; when the pool
     /// runs out, the rest are left to [`fetch`](Self::fetch).
     fn load_many(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, es: &[usize], pf: Option<&Prefetch>) -> io::Result<()> {
-        let k = fmt_index(ex.fmt);
+        let k = fmt_index(ex);
         let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
         if total > self.pools[k].slot_bytes {
             return Ok(());
@@ -356,7 +489,7 @@ impl GpuExperts {
     /// The device address of `(layer, e)`, loading it on a miss. Slots used in
     /// the current call (`last_use == clock`) are never evicted.
     fn fetch(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, e: usize) -> io::Result<Option<u64>> {
-        let k = fmt_index(ex.fmt);
+        let k = fmt_index(ex);
         if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
             self.pools[pk].last_use[slot] = self.clock;
             self.hits += 1;
@@ -374,7 +507,9 @@ impl GpuExperts {
         let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
         self.staging.clear();
         self.staging.resize(total, 0);
-        if let Some(q) = q3_store() {
+        if let Some(q) = nat_store().filter(|_| ex.nat.is_some()) {
+            q.read_at(ex.layer, e, &mut self.staging)?;
+        } else if let Some(q) = q3_store() {
             q.read_at(ex.layer, e, &mut self.staging)?;
         } else {
             st.read_raw_at(&ex.w13, (e * p13) as u64, &mut self.staging[..p13])?;
@@ -445,9 +580,9 @@ impl GpuExperts {
         if !crate::gpu::loop_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg) && (self.release(256 << 20) == 0 || !crate::gpu::loop_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg)) {
             return Ok(None);
         }
-        let fmt = fmt_index(ex.fmt) as i32;
+        let fmt = gpu_fmt(ex);
         let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
-        let nv = ex.fmt == ExpertFmt::Nvfp4;
+        let nv = ex.has_outer();
         let mut batch: Vec<crate::gpu::LoopGroupDev> = Vec::new();
         let mut a0 = 0usize;
         while a0 < total {
@@ -473,7 +608,7 @@ impl GpuExperts {
                 }
             };
             batch.push(crate::gpu::LoopGroupDev {
-                p13: addr,
+                p13: addr + p13_offset(ex),
                 s13: addr + o_s13 as u64,
                 p2: addr + o_p2 as u64,
                 s2: addr + o_s2 as u64,
@@ -505,9 +640,9 @@ impl GpuExperts {
         let mut tab = Vec::with_capacity(picked.len());
         for (&e, &w) in picked.iter().zip(weights) {
             let Some(a) = self.fetch(st, layer, ex, e)? else { return Ok(None) };
-            let nv = ex.fmt == ExpertFmt::Nvfp4;
+            let nv = ex.has_outer();
             tab.push(crate::gpu::LoopExpertDev {
-                p13: a,
+                p13: a + p13_offset(ex),
                 s13: a + o_s13 as u64,
                 p2: a + o_p2 as u64,
                 s2: a + o_s2 as u64,
@@ -517,7 +652,7 @@ impl GpuExperts {
             });
         }
         let mut out = vec![0.0f32; c.hidden];
-        let fmt = fmt_index(ex.fmt) as i32;
+        let fmt = gpu_fmt(ex);
         if !crate::gpu::loop_moe(fmt, &tab, c.hidden, c.inter, c.gate_cap, c.up_cap, x, &mut out) {
             return Ok(None);
         }
@@ -573,7 +708,7 @@ mod tests {
         let mut seed = 5u64;
         let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
         for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8, ExpertFmt::Int3] {
-            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter, nat: None };
             let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
             let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
             let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
@@ -585,6 +720,7 @@ mod tests {
                         ExpertFmt::Nvfp4 => byte(0, 255),
                         ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
                         ExpertFmt::Int3 => byte(0, 255),
+                        ExpertFmt::Native => 0,
                     }
                 };
                 let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
@@ -592,6 +728,7 @@ mod tests {
                         ExpertFmt::Nvfp4 => byte(0x28, 0x40),
                         ExpertFmt::Mxfp8 => byte(118, 128),
                         ExpertFmt::Int3 => byte(0, 1),
+                        ExpertFmt::Native => 0,
                     }
                 };
                 for x in &mut b[..p13] { *x = val(&mut byte); }
@@ -610,7 +747,7 @@ mod tests {
                 }
                 blobs.push(b);
             }
-            let mut seed2 = 99u64 + fmt_index(fmt) as u64;
+            let mut seed2 = 99u64 + fmt_kind(fmt) as u64;
             let xs: Vec<f32> = (0..n * d).map(|_| rnd(&mut seed2)).collect();
             // Routing: row t picks experts (t % ne, (t + 1 + t / 5) % ne) — uneven groups.
             let mut picked = Vec::new();
@@ -658,7 +795,7 @@ mod tests {
             for tc in [false, true] {
                 crate::gpu::loop_set_tc(tc);
                 assert!(crate::gpu::loop_rows_begin(&xs, n, d, inter, k, &xi, &wt, &asg));
-                assert!(crate::gpu::loop_rows_groups(fmt_index(fmt) as i32, &groups, d, inter, 4.0, 25.0));
+                assert!(crate::gpu::loop_rows_groups(fmt_kind(fmt) as i32, &groups, d, inter, 4.0, 25.0));
                 let mut got = vec![0.0f32; n * d];
                 assert!(crate::gpu::loop_rows_end(n, k, d, &mut got));
                 let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
@@ -684,7 +821,7 @@ mod tests {
         let mut seed = 17u64;
         let mut byte = |lo: u8, hi: u8| -> u8 { lo + ((rnd(&mut seed) * 0.5 + 0.5) * (hi - lo) as f32) as u8 };
         for fmt in [ExpertFmt::Nvfp4, ExpertFmt::Mxfp8, ExpertFmt::Int3] {
-            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter };
+            let ex = Experts { fmt, layer: 0, w13: String::new(), w2: String::new(), outer13: vec![0.7; ne], outer2: vec![1.3; ne], rows13: 2 * inter, cols13: d, rows2: d, cols2: inter, nat: None };
             let (o_s13, o_p2, o_s2, total) = slot_layout(&ex);
             let (p13, s13) = ex.sizes(ex.rows13, ex.cols13);
             let (p2, s2) = ex.sizes(ex.rows2, ex.cols2);
@@ -696,6 +833,7 @@ mod tests {
                         ExpertFmt::Nvfp4 => byte(0, 255),
                         ExpertFmt::Mxfp8 => byte(0, 0x5f) | (byte(0, 1) << 7),
                         ExpertFmt::Int3 => byte(0, 255),
+                        ExpertFmt::Native => 0,
                     }
                 };
                 let sc = |byte: &mut dyn FnMut(u8, u8) -> u8| -> u8 {
@@ -703,6 +841,7 @@ mod tests {
                         ExpertFmt::Nvfp4 => byte(0x28, 0x40),
                         ExpertFmt::Mxfp8 => byte(118, 128),
                         ExpertFmt::Int3 => byte(0, 1),
+                        ExpertFmt::Native => 0,
                     }
                 };
                 for x in &mut b[..p13] { *x = val(&mut byte); }
@@ -721,7 +860,7 @@ mod tests {
                 }
                 blobs.push(b);
             }
-            let mut seed2 = 71u64 + fmt_index(fmt) as u64;
+            let mut seed2 = 71u64 + fmt_kind(fmt) as u64;
             let xs: Vec<f32> = (0..d).map(|_| rnd(&mut seed2)).collect();
             let wts: Vec<f32> = (0..ne).map(|e| 0.5 + 0.2 * e as f32).collect();
             let mut want = vec![0.0f32; d];
@@ -749,7 +888,7 @@ mod tests {
                 .collect();
             let mut got = vec![0.0f32; d];
             assert!(
-                crate::gpu::loop_moe(fmt_index(fmt) as i32, &tab, d, inter, 4.0, 25.0, &xs, &mut got),
+                crate::gpu::loop_moe(fmt_kind(fmt) as i32, &tab, d, inter, 4.0, 25.0, &xs, &mut got),
                 "loop_moe refused {fmt:?}: {}",
                 crate::gpu::last_error()
             );
@@ -1004,6 +1143,11 @@ mod tests {
 /// One expert's four tensors, read from the checkpoint into a slot-shaped blob.
 pub(crate) fn read_blob(st: &SafeTensors, ex: &Experts, e: usize) -> io::Result<Vec<u8>> {
     let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
+    if let Some(q) = nat_store().filter(|_| ex.nat.is_some()) {
+        let mut b = vec![0u8; total];
+        q.read_at(ex.layer, e, &mut b)?;
+        return Ok(b);
+    }
     if let Some(q) = q3_store() {
         let mut b = vec![0u8; total];
         q.read_at(ex.layer, e, &mut b)?;

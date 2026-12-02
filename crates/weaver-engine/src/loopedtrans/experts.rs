@@ -99,6 +99,7 @@ pub(crate) fn packed_gemv(fmt: ExpertFmt, packed: &[u8], scales: &[u8], rows: us
                 out[r] = acc * outer;
             }
         }
+        ExpertFmt::Native => unreachable!("native blobs go through native_gemv_host"),
         ExpertFmt::Mxfp8 => {
             let spr = cols / 32;
             for r in 0..rows {
@@ -134,7 +135,34 @@ pub(crate) fn read_expert(st: &SafeTensors, ex: &Experts, name: &str, e: usize, 
     Ok((packed, scales))
 }
 
+/// `out[r] = outer * sum_c W[r, c] x[c]` for rows of a GGUF-quantized matrix of
+/// ggml type `ty`, decoded by `weaver_model::gguf`.
+pub(crate) fn native_gemv_host(ty: u32, data: &[u8], rows: usize, cols: usize, outer: f32, x: &[f32], out: &mut [f32]) -> io::Result<()> {
+    let w = weaver_model::gguf::dequantize(ty, data, rows * cols)?;
+    for r in 0..rows {
+        let row = &w[r * cols..(r + 1) * cols];
+        out[r] = outer * row.iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
+    }
+    Ok(())
+}
+
 pub(crate) fn expert_forward(st: &SafeTensors, ex: &Experts, e: usize, weight: f32, x: &[f32], c: &LoopConfig) -> io::Result<Vec<f32>> {
+    if let Some(n) = ex.nat {
+        let b = read_blob(st, ex, e)?;
+        let hdr = super::gguf::NAT_HDR;
+        let mut gu = vec![0.0f32; ex.rows13];
+        native_gemv_host(n.ty13, &b[hdr..n.off2], ex.rows13, ex.cols13, ex.outer13[e], x, &mut gu)?;
+        let (gc, uc) = (c.gate_cap, c.up_cap);
+        let act: Vec<f32> = (0..ex.rows13 / 2)
+            .map(|j| {
+                let (g, u) = (gu[2 * j], gu[2 * j + 1]);
+                gc * (g / gc).tanh() * crate::math::sigmoid(g) * (uc * (u / uc).tanh()) * weight
+            })
+            .collect();
+        let mut y = vec![0.0f32; ex.rows2];
+        native_gemv_host(n.ty2, &b[n.off2..], ex.rows2, ex.cols2, ex.outer2[e], &act, &mut y)?;
+        return Ok(y);
+    }
     let (p13, s13) = read_expert(st, ex, &ex.w13, e, ex.rows13, ex.cols13)?;
     let o13 = if ex.fmt == ExpertFmt::Nvfp4 { ex.outer13[e] } else { 1.0 };
     let mut gu = vec![0.0f32; ex.rows13];

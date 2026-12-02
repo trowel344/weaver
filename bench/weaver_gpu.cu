@@ -7069,6 +7069,237 @@ __global__ void loop_sum_kernel(int n, int d, const float *y, float *out) {
     out[i] = s;
 }
 
+
+// === NATIVE EXPERTS (begin): the GGUF's own blocks, decoded inside the dot product ===
+//
+// An expert blob packed with `loopedtrans_pack --native` holds the GGUF's
+// quantized rows as they are (gate/up rows interleaved, so a row index means the
+// same thing as in the other formats). `fmt` for these is
+// `0x10000 | ggml type of w13 << 8 | ggml type of w2`; the per-expert scalar
+// (`ffn_*_exps.scale`) rides in `o13` / `o2`. The types:
+//
+//   16 IQ2_XXS  17 IQ2_XS  22 IQ2_S  18 IQ3_XXS  21 IQ3_S  19 IQ1_S   (256-value blocks, codebooks)
+//   42 Q2_0 (64 values, f16 scale, 2-bit codes)  40 NVFP4 (64 values, four UE4M3 scales, E2M1)
+//
+// Every type is decoded eight values at a time: `nat_dec8(row, g, ..., w)` gives
+// the dequantized values `8g .. 8g+7` of a row (the same arithmetic as
+// `weaver_model::gguf`), so one warp loop serves all of them: a lane takes groups
+// `lane, lane + 32, ...`, multiplies by the eight activations it loaded once for
+// four rows, and the warp reduces. The codebooks are copied to shared memory per
+// block (a codebook lookup's index differs per lane; shared memory has no
+// serialising replay like a divergent constant load).
+
+#include "weaver_gpu_nat_tables.cuh"
+
+#define NAT_NG(TY) ((TY) == 16 ? 256 : (TY) == 17 ? 512 : (TY) == 22 ? 1024 : (TY) == 19 ? 2048 : 1)
+#define NAT_NG3(TY) ((TY) == 18 ? 256 : (TY) == 21 ? 512 : 1)
+#define NAT_BE(TY) (((TY) == 42 || (TY) == 40) ? 64 : 256)
+#define NAT_BB(TY) ((TY) == 16 ? 66 : (TY) == 17 ? 74 : (TY) == 22 ? 82 : (TY) == 18 ? 98 : (TY) == 21 ? 110 : (TY) == 19 ? 50 : (TY) == 42 ? 18 : 36)
+
+__device__ __forceinline__ uint32_t nat_u16(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+__device__ __forceinline__ uint32_t nat_u32(const uint8_t *p) { return nat_u16(p) | (nat_u16(p + 2) << 16); }
+__device__ __forceinline__ float nat_f16(const uint8_t *p) {
+    return __half2float(__ushort_as_half((unsigned short)nat_u16(p)));
+}
+
+// UE4M3 scale of an NVFP4 sub-block, already halved (ggml's `ue4m3`).
+__device__ __forceinline__ float nat_ue4m3(uint32_t x) {
+    if (x == 0u || x == 0x7fu) return 0.0f;
+    const uint32_t e = (x >> 3) & 15u, m = x & 7u;
+    const float raw = e ? ldexpf(1.0f + (float)m * 0.125f, (int)e - 7) : (float)m * ldexpf(1.0f, -9);
+    return raw * 0.5f;
+}
+
+template <int TY>
+__device__ __forceinline__ void nat_load_tabs(uint64_t *sg, uint32_t *sg3, uint8_t *ss) {
+    const int t = threadIdx.x, nt = blockDim.x;
+    if (TY == 16 || TY == 17 || TY == 22 || TY == 19) {
+        const uint64_t *g = TY == 16 ? nat_iq2xxs_grid : TY == 17 ? nat_iq2xs_grid : TY == 22 ? nat_iq2s_grid : nat_iq1s_grid;
+        for (int i = t; i < NAT_NG(TY); i += nt) sg[i] = g[i];
+    }
+    if (TY == 18 || TY == 21) {
+        const uint32_t *g = TY == 18 ? nat_iq3xxs_grid : nat_iq3s_grid;
+        for (int i = t; i < NAT_NG3(TY); i += nt) sg3[i] = g[i];
+    }
+    if (TY == 16 || TY == 17 || TY == 18) {
+        for (int i = t; i < 128; i += nt) ss[i] = nat_ksigns[i];
+    }
+    if (TY == 40) {
+        for (int i = t; i < 16; i += nt) ss[i] = (uint8_t)nat_kv_fp4[i];
+    }
+}
+
+// Values 8g .. 8g+7 of the row starting at `row`.
+template <int TY>
+__device__ __forceinline__ void nat_dec8(const uint8_t *row, int g, const uint64_t *sg, const uint32_t *sg3,
+                                         const uint8_t *ss, float *w) {
+    if (TY == 42) {
+        const uint8_t *b = row + (g >> 3) * 18;
+        const int gi = g & 7;
+        const float d = nat_f16(b);
+        const uint32_t q = nat_u16(b + 2 + 2 * gi);
+#pragma unroll
+        for (int j = 0; j < 8; j++) w[j] = (float)((int)((q >> (2 * j)) & 3u) - 1) * d;
+    } else if (TY == 40) {
+        const uint8_t *b = row + (g >> 3) * 36;
+        const int gi = g & 7, s = gi >> 1, hs = (gi & 1) * 4;
+        const float d = nat_ue4m3(b[s]);
+        const uint32_t lo = nat_u32(b + 4 + 8 * s), hi = nat_u32(b + 8 + 8 * s);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const uint32_t word = j < 4 ? lo : hi;
+            w[j] = (float)(int)(int8_t)ss[(word >> (8 * (j & 3) + hs)) & 15u] * d;
+        }
+    } else if (TY == 16) {
+        const uint8_t *b = row + (g >> 5) * 66;
+        const int gi = g & 31, ib = gi >> 2, l = gi & 3;
+        const float d = nat_f16(b);
+        const uint32_t a0 = nat_u32(b + 2 + 8 * ib), a1 = nat_u32(b + 6 + 8 * ib);
+        const float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+        const uint64_t gr = sg[(a0 >> (8 * l)) & 255u];
+        const uint32_t sn = ss[(a1 >> (7 * l)) & 127u];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const float v = db * (float)((gr >> (8 * j)) & 255u);
+            w[j] = (sn >> j) & 1u ? -v : v;
+        }
+    } else if (TY == 17) {
+        const uint8_t *b = row + (g >> 5) * 74;
+        const int gi = g & 31, ib = gi >> 2, l = gi & 3;
+        const float d = nat_f16(b);
+        const uint32_t q = nat_u16(b + 2 + 2 * (4 * ib + l)), sc = b[66 + ib];
+        const float db = d * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15u)) * 0.25f;
+        const uint64_t gr = sg[q & 511u];
+        const uint32_t sn = ss[q >> 9];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const float v = db * (float)((gr >> (8 * j)) & 255u);
+            w[j] = (sn >> j) & 1u ? -v : v;
+        }
+    } else if (TY == 22) {
+        const uint8_t *b = row + (g >> 5) * 82;
+        const int gi = g & 31, ib = gi >> 2, l = gi & 3;
+        const float d = nat_f16(b);
+        const uint32_t sc = b[74 + ib], qh = b[66 + ib];
+        const float db = d * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15u)) * 0.25f;
+        const uint64_t gr = sg[b[2 + 4 * ib + l] | ((qh << (8 - 2 * l)) & 0x300u)];
+        const uint32_t sn = b[34 + 4 * ib + l];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const float v = db * (float)((gr >> (8 * j)) & 255u);
+            w[j] = (sn >> j) & 1u ? -v : v;
+        }
+    } else if (TY == 18) {
+        const uint8_t *b = row + (g >> 5) * 98;
+        const int gi = g & 31, ib = gi >> 2, l = gi & 3;
+        const float d = nat_f16(b);
+        const uint32_t aux = nat_u32(b + 66 + 4 * ib);
+        const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        const uint32_t sn = ss[(aux >> (7 * l)) & 127u];
+        const uint32_t g1 = sg3[b[2 + 8 * ib + 2 * l]], g2 = sg3[b[2 + 8 * ib + 2 * l + 1]];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float v1 = db * (float)((g1 >> (8 * j)) & 255u), v2 = db * (float)((g2 >> (8 * j)) & 255u);
+            w[j] = (sn >> j) & 1u ? -v1 : v1;
+            w[j + 4] = (sn >> (j + 4)) & 1u ? -v2 : v2;
+        }
+    } else if (TY == 21) {
+        const uint8_t *b = row + (g >> 5) * 110;
+        const int gi = g & 31, ib = gi >> 2, l = gi & 3;
+        const float d = nat_f16(b);
+        const uint32_t sc = b[106 + (ib >> 1)], h = b[66 + ib];
+        const float db = d * (float)(1 + 2 * (int)((ib & 1) == 0 ? (sc & 15u) : (sc >> 4)));
+        const uint32_t g1 = sg3[b[2 + 8 * ib + 2 * l] | ((h << (8 - 2 * l)) & 256u)];
+        const uint32_t g2 = sg3[b[2 + 8 * ib + 2 * l + 1] | ((h << (7 - 2 * l)) & 256u)];
+        const uint32_t sn = b[74 + 4 * ib + l];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float v1 = db * (float)((g1 >> (8 * j)) & 255u), v2 = db * (float)((g2 >> (8 * j)) & 255u);
+            w[j] = (sn >> j) & 1u ? -v1 : v1;
+            w[j + 4] = (sn >> (j + 4)) & 1u ? -v2 : v2;
+        }
+    } else {  // 19, IQ1_S
+        const uint8_t *b = row + (g >> 5) * 50;
+        const int gi = g & 31, ib = gi >> 2, l = gi & 3;
+        const float d = nat_f16(b);
+        const uint32_t qh = nat_u16(b + 34 + 2 * ib);
+        const float dl = d * (float)(2 * ((qh >> 12) & 7u) + 1);
+        const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        const uint64_t gr = sg[b[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8)];
+#pragma unroll
+        for (int j = 0; j < 8; j++) w[j] = dl * ((float)(int)(int8_t)((gr >> (8 * j)) & 255u) + delta);
+    }
+}
+
+// out[e * rows + r] = outer_e * sum_c W_e[r, c] * x_e[c]; same contract as
+// `loop_gemv_kernel` (four rows a warp, `which` picks w13 or w2).
+template <int TY>
+__global__ __launch_bounds__(256) void nat_gemv_kernel(const WgLoopExpert *tab, int which, int rows, int cols,
+                                                      const float *x, int x_stride, float *out) {
+    __shared__ uint64_t sg[NAT_NG(TY)];
+    __shared__ uint32_t sg3[NAT_NG3(TY)];
+    __shared__ uint8_t ss[128];
+    nat_load_tabs<TY>(sg, sg3, ss);
+    __syncthreads();
+    const int e = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * LT_GEMV_ROWS;
+    if (r0 >= rows) return;
+    const WgLoopExpert t = tab[e];
+    const uint8_t *p = which ? t.p2 : t.p13;
+    const float *xe = x + (size_t)e * x_stride;
+    const size_t rb = (size_t)(cols / NAT_BE(TY)) * NAT_BB(TY);
+    const uint8_t *pr[LT_GEMV_ROWS];
+#pragma unroll
+    for (int j = 0; j < LT_GEMV_ROWS; j++) pr[j] = p + (size_t)(r0 + j < rows ? r0 + j : 0) * rb;
+    float acc[LT_GEMV_ROWS];
+#pragma unroll
+    for (int j = 0; j < LT_GEMV_ROWS; j++) acc[j] = 0.0f;
+    for (int g = lane; g < cols / 8; g += 32) {
+        float xv[8];
+        const float4 xa = *reinterpret_cast<const float4 *>(xe + g * 8), xb = *reinterpret_cast<const float4 *>(xe + g * 8 + 4);
+        xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;
+        xv[4] = xb.x; xv[5] = xb.y; xv[6] = xb.z; xv[7] = xb.w;
+#pragma unroll
+        for (int j = 0; j < LT_GEMV_ROWS; j++) {
+            if (r0 + j >= rows) break;
+            float w[8];
+            nat_dec8<TY>(pr[j], g, sg, sg3, ss, w);
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; k++) s += w[k] * xv[k];
+            acc[j] += s;
+        }
+    }
+    const float outer = which ? t.o2 : t.o13;
+#pragma unroll
+    for (int j = 0; j < LT_GEMV_ROWS; j++) {
+        const float total = wg_warp_reduce(acc[j]);
+        if (lane == 0 && r0 + j < rows) out[(size_t)e * rows + r0 + j] = total * outer;
+    }
+}
+
+#define NAT_DISPATCH(ty, K, grid, blk, ...)                                         \
+    switch (ty) {                                                                   \
+        case 16: K<16><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 17: K<17><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 18: K<18><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 19: K<19><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 21: K<21><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 22: K<22><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 40: K<40><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 42: K<42><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        default: return -1;                                                         \
+    }
+
+static int nat_gemv(int ty, int n, const WgLoopExpert *tab, int which, int rows, int cols, const float *x,
+                    int x_stride, float *out) {
+    dim3 g((rows + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
+    NAT_DISPATCH(ty, nat_gemv_kernel, g, 256, tab, which, rows, cols, x, x_stride, out);
+    return 0;
+}
+// === NATIVE EXPERTS (end of the decode kernels) ===
+
 static WgLoopExpert *d_loop_tab = NULL;
 static int d_loop_tabcap = 0;
 static float *d_loop_gu = NULL, *d_loop_act = NULL, *d_loop_y = NULL;
@@ -7109,11 +7340,20 @@ int wg_loop_moe(int fmt, const WgLoopExpert *tab_host, int n, int d, int inter, 
         return -1;
     int rows13 = 2 * inter;
     dim3 g1((rows13 + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
-    loop_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_tab, 0, rows13, d, g_x, 0, d_loop_gu);
+    const int nat = fmt & 0x10000;
+    if (nat) {
+        if (nat_gemv((fmt >> 8) & 255, n, d_loop_tab, 0, rows13, d, g_x, 0, d_loop_gu)) return -1;
+    } else {
+        loop_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_tab, 0, rows13, d, g_x, 0, d_loop_gu);
+    }
     loop_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_loop_tab, n, inter, d_loop_gu, gc, uc,
                                                                   d_loop_act);
     dim3 g2((d + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
-    loop_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y);
+    if (nat) {
+        if (nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y)) return -1;
+    } else {
+        loop_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y);
+    }
     loop_sum_kernel<<<(d + 255) / 256, 256, 0, g_stream>>>(n, d, d_loop_y, g_out);
     if (cudaGetLastError() != cudaSuccess) return -1;
     return wg_finish((size_t)d, out_host);
@@ -7380,6 +7620,98 @@ __global__ void loop_tc_kernel(int fmt, const WgLoopGroup *groups, int which, in
     }
 }
 
+// === NATIVE EXPERTS (begin): the grouped GEMM on the tensor cores ===
+//
+// `loop_tc_kernel` with the weights taken from native blocks: a thread's eight
+// values of a k16 step are exactly one `nat_dec8` group. They enter fp16 with their
+// block scales already applied (relative error 2^-11, the same as the
+// activations'), so the per-row scale column is 1.
+template <int TY>
+__global__ void nat_tc_kernel(const WgLoopGroup *groups, int which, int rows, int cols, const float *x,
+                             const int *x_index, float *out) {
+    __shared__ __half sA[LT_TC_BM][LT_TC_LD];
+    __shared__ __half sB[LT_TC_BN][LT_TC_LD];
+    __shared__ uint64_t sg[NAT_NG(TY)];
+    __shared__ uint32_t sg3[NAT_NG3(TY)];
+    __shared__ uint8_t ss[128];
+    nat_load_tabs<TY>(sg, sg3, ss);
+    __syncthreads();
+    const WgLoopGroup gr = groups[blockIdx.y];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+    const int r0 = blockIdx.x * LT_TC_BM;
+    const uint8_t *p = which ? gr.p2 : gr.p13;
+    const float outer = which ? gr.o2 : gr.o13;
+    const size_t rb = (size_t)(cols / NAT_BE(TY)) * NAT_BB(TY);
+    for (int t0 = 0; t0 < gr.cnt; t0 += LT_TC_BN) {
+        const int tn = gr.cnt - t0 < LT_TC_BN ? gr.cnt - t0 : LT_TC_BN;
+        float acc[4][4];
+#pragma unroll
+        for (int a = 0; a < 4; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) acc[a][b] = 0.0f;
+        for (int k0 = 0; k0 < cols; k0 += 16) {
+            {
+                const int rr = tid >> 1, half = tid & 1, r = r0 + rr;
+                float w[8];
+                if (r < rows) {
+                    nat_dec8<TY>(p + (size_t)r * rb, (k0 >> 3) + half, sg, sg3, ss, w);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; j++) w[j] = 0.0f;
+                }
+#pragma unroll
+                for (int j = 0; j < 8; j++) sA[rr][half * 8 + j] = __float2half(w[j]);
+            }
+            {
+                const int tk = tid >> 2, q = (tid & 3) * 4;
+                float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (tk < tn) {
+                    const int a = gr.a0 + t0 + tk;
+                    const int row = x_index ? x_index[a] : a;
+                    const float *xr = x + (size_t)row * cols + k0 + q;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) xv[j] = xr[j];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; j++) sB[tk][q + j] = __float2half(xv[j]);
+            }
+            __syncthreads();
+            const int wr = warp * 16;
+            uint32_t af[4];
+            af[0] = *reinterpret_cast<const uint32_t *>(&sA[wr + g][2 * t4]);
+            af[1] = *reinterpret_cast<const uint32_t *>(&sA[wr + g + 8][2 * t4]);
+            af[2] = *reinterpret_cast<const uint32_t *>(&sA[wr + g][2 * t4 + 8]);
+            af[3] = *reinterpret_cast<const uint32_t *>(&sA[wr + g + 8][2 * t4 + 8]);
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                uint32_t bf[2];
+                bf[0] = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + g][2 * t4]);
+                bf[1] = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + g][2 * t4 + 8]);
+                wg_mma16816(acc[nt], af, bf);
+            }
+            __syncthreads();
+        }
+        const int wr = warp * 16;
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = r0 + wr + g + (e >= 2 ? 8 : 0);
+                const int tk = nt * 8 + 2 * t4 + (e & 1);
+                if (r < rows && tk < tn) out[(size_t)(gr.a0 + t0 + tk) * rows + r] = acc[nt][e] * outer;
+            }
+        }
+    }
+}
+
+static int nat_tc(int ty, int g, int which, int rows, int cols, const WgLoopGroup *groups, const float *x,
+                  const int *x_index, float *out) {
+    dim3 grid((rows + LT_TC_BM - 1) / LT_TC_BM, g);
+    NAT_DISPATCH(ty, nat_tc_kernel, grid, 128, groups, which, rows, cols, x, x_index, out);
+    return 0;
+}
+// === NATIVE EXPERTS (end) ===
+
 static int g_loop_tc = 1;
 
 extern "C" {
@@ -7454,7 +7786,10 @@ int wg_loop_rows_groups(int fmt, const WgLoopGroup *groups, int g, int d, int in
         return -1;
     int rows13 = 2 * inter;
     const int tc = g_loop_tc;
-    if (tc) {
+    const int nat = fmt & 0x10000;
+    if (nat) {
+        if (nat_tc((fmt >> 8) & 255, g, 0, rows13, d, d_loop_groups, g_x, d_loop_idx, d_loop_rgu)) return -1;
+    } else if (tc) {
         dim3 t1((rows13 + LT_TC_BM - 1) / LT_TC_BM, g);
         loop_tc_kernel<<<t1, 128, 0, g_stream>>>(fmt, d_loop_groups, 0, rows13, d, g_x, d_loop_idx, d_loop_rgu);
     } else {
@@ -7464,7 +7799,9 @@ int wg_loop_rows_groups(int fmt, const WgLoopGroup *groups, int g, int d, int in
     int total = g_loop_total;
     loop_act_rows_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_loop_rgu, d_loop_wts, gc,
                                                                            uc, d_loop_ract);
-    if (tc) {
+    if (nat) {
+        if (nat_tc(fmt & 255, g, 1, d, inter, d_loop_groups, d_loop_ract, NULL, d_loop_ry)) return -1;
+    } else if (tc) {
         dim3 t2((d + LT_TC_BM - 1) / LT_TC_BM, g);
         loop_tc_kernel<<<t2, 128, 0, g_stream>>>(fmt, d_loop_groups, 1, d, inter, d_loop_ract, NULL, d_loop_ry);
     } else {

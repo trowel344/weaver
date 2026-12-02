@@ -282,8 +282,11 @@ impl LoopModel {
         let f13 = ck.file(&w13)?;
         let i13 = f13.info(&w13).expect("present").clone();
         let i2 = ck.file(&w2)?.info(&w2).expect("present").clone();
-        let int3 = q3_store().is_some();
-        let fmt = if int3 {
+        let nat = nat_store().filter(|n| i < n.size.len());
+        let int3 = nat.is_some() || q3_store().is_some();
+        let fmt = if nat.is_some() {
+            ExpertFmt::Native
+        } else if int3 {
             ExpertFmt::Int3
         } else {
             match i13.dtype {
@@ -298,7 +301,10 @@ impl LoopModel {
         if i13.shape[0] != cfg.n_experts || i2.shape[0] != cfg.n_experts {
             return Err(bad(format!("layer {i}: expert shapes {:?} / {:?} do not match the config", i13.shape, i2.shape)));
         }
-        let (outer13, outer2) = if fmt == ExpertFmt::Nvfp4 {
+        let (outer13, outer2) = if let Some(n) = nat {
+            let r = i * cfg.n_experts..(i + 1) * cfg.n_experts;
+            (n.o13[r.clone()].to_vec(), n.o2[r].to_vec())
+        } else if fmt == ExpertFmt::Nvfp4 {
             let o = |n: &str| -> io::Result<Vec<f32>> {
                 let amax = ck.f32(&format!("{n}_amax"))?;
                 let den = ck.f32(&format!("{n}_outer_scale_denominator"))?;
@@ -341,7 +347,19 @@ impl LoopModel {
             } else {
                 vec![0.0; cfg.n_experts]
             },
-            experts: Experts { fmt, layer: i, w13, w2, outer13, outer2, rows13, cols13, rows2, cols2 },
+            experts: Experts {
+                fmt,
+                layer: i,
+                w13,
+                w2,
+                outer13,
+                outer2,
+                rows13,
+                cols13,
+                rows2,
+                cols2,
+                nat: nat.map(|n| NativeSpec { ty13: n.ty13[i], ty2: n.ty2[i], off2: n.off2[i], size: n.size[i], pool: n.pool(i) }),
+            },
             ctrl,
         }
         .check(cfg, h, hd))
