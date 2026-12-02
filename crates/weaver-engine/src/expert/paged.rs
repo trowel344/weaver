@@ -99,16 +99,91 @@ struct RamTier {
     /// Bytes in flight: being filled by a reader, or being copied to VRAM. Must
     /// never be chosen as a victim, or a blob would be overwritten mid-copy.
     busy: Vec<bool>,
+    /// Slots `0..grown` have been handed out at least once. The arena is a lazy
+    /// mapping, so only these are real memory; the rest is address space.
+    grown: usize,
+    /// The tier keeps `budget::RAM_TIER_HEADROOM` free for the rest of the
+    /// machine for as long as it lives, not just when it was sized: memory taken
+    /// later (a long prefill's buffers, the user's desktop) is what pushed a 32k
+    /// run to 2.1 GiB free with the tier full. Every `CHECK_EVERY` claims it reads
+    /// `MemAvailable`; under the headroom it stops growing and hands its top
+    /// slots back to the OS until the deficit is covered, and it grows again
+    /// only once there is `REGROW_MARGIN` beyond the headroom.
+    room: bool,
+    since_check: usize,
+    /// Reads `MemAvailable`. `None` turns the guard off (unit tests).
+    probe: Option<fn() -> Option<u64>>,
 }
+
+const CHECK_EVERY: usize = 32;
+const REGROW_MARGIN: u64 = 512 << 20;
+/// Freed beyond the deficit, so one check frees enough for a while.
+const SHRINK_SLACK: u64 = 256 << 20;
 
 impl RamTier {
     fn new(blob: usize, capacity: usize) -> Self {
         Self {
-            arena: AlignedBuf::new(blob * capacity),
+            arena: AlignedBuf::lazy(blob * capacity),
             blob,
             resident: vec![None; capacity],
             busy: vec![false; capacity],
+            grown: 0,
+            room: true,
+            since_check: usize::MAX,
+            probe: if cfg!(test) { None } else { Some(crate::budget::mem_available_bytes) },
         }
+    }
+
+    /// Slots that hold memory (handed out at least once).
+    fn grown(&self) -> usize {
+        self.grown
+    }
+
+    /// The next never-used slot, if the machine can spare its memory.
+    fn grow(&mut self) -> Option<usize> {
+        if !self.room || self.grown >= self.resident.len() {
+            return None;
+        }
+        self.grown += 1;
+        Some(self.grown - 1)
+    }
+
+    /// Every `CHECK_EVERY` calls, compare `MemAvailable` to the headroom and
+    /// shrink or allow growth. Cheap: one small `/proc` read per 32 claims.
+    fn watch(&mut self) {
+        let Some(probe) = self.probe else { return };
+        if self.since_check < CHECK_EVERY {
+            self.since_check += 1;
+            return;
+        }
+        self.since_check = 0;
+        let Some(avail) = probe() else { return };
+        let head = crate::budget::RAM_TIER_HEADROOM;
+        if avail < head {
+            self.room = false;
+            self.shrink((head - avail + SHRINK_SLACK) as usize);
+        } else if avail >= head + REGROW_MARGIN {
+            self.room = true;
+        }
+    }
+
+    /// Return up to `bytes` to the OS by dropping the top slots. Stops at a slot
+    /// in flight (its bytes are being written or read); the next check retries.
+    /// Returns the slots dropped.
+    fn shrink(&mut self, bytes: usize) -> usize {
+        let want = bytes.div_ceil(self.blob);
+        let mut dropped = 0;
+        while dropped < want && self.grown > 0 {
+            let s = self.grown - 1;
+            if self.busy[s] {
+                break;
+            }
+            self.resident[s] = None;
+            self.arena.discard(s * self.blob, self.blob);
+            self.grown -= 1;
+            dropped += 1;
+        }
+        dropped
     }
 
     fn cap(&self) -> usize {
@@ -169,10 +244,13 @@ impl RamTier {
     /// Claim a slot for `(layer, expert)`: an empty one, else the least recently
     /// used. `None` when every slot is in flight — refusing beats corrupting.
     fn claim(&mut self, layer: usize, expert: usize, tick: u64) -> Option<usize> {
-        let slot = (0..self.resident.len())
+        self.watch();
+        let g = self.grown;
+        let slot = (0..g)
             .find(|&i| self.resident[i].is_none() && !self.busy[i])
+            .or_else(|| self.grow())
             .or_else(|| {
-                self.resident
+                self.resident[..g]
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !self.busy[*i])
@@ -787,6 +865,12 @@ impl Q4Paged {
 
     pub fn ram_bytes(&self) -> usize {
         self.ram.as_ref().map(|r| r.bytes()).unwrap_or(0)
+    }
+
+    /// RAM-tier slots actually holding memory. The tier grows into its cap only
+    /// while the machine keeps `budget::RAM_TIER_HEADROOM` free.
+    pub fn ram_grown(&self) -> usize {
+        self.ram.as_ref().map(|r| r.grown()).unwrap_or(0)
     }
 
     /// Settled blobs held in the RAM tier.
@@ -1868,6 +1952,49 @@ mod tests {
         assert_eq!(d, b);
         // Everything busy: refuse rather than overwrite a blob mid-copy.
         assert_eq!(r.claim(3, 5, 50), None);
+    }
+
+    /// Under memory pressure the tier stops growing and gives its top slots
+    /// back; with room again it grows. A slot in flight is never dropped.
+    #[test]
+    fn ram_tier_yields_memory_under_pressure() {
+        use std::cell::Cell;
+        thread_local!(static AVAIL: Cell<u64> = Cell::new(u64::MAX));
+        let blob = 1 << 20;
+        let mut r = RamTier::new(blob, 400);
+        r.probe = Some(|| Some(AVAIL.with(|a| a.get())));
+        let claim = |r: &mut RamTier, k: usize| {
+            // Force a check on this claim.
+            r.since_check = usize::MAX;
+            r.claim(0, k, k as u64)
+        };
+        for k in 0..300 {
+            let s = claim(&mut r, k).unwrap();
+            r.release(s);
+        }
+        assert_eq!(r.grown(), 300);
+        // Keep the top slot in flight: it must survive the shrink.
+        let top = r.grown() - 1;
+        r.busy[top] = true;
+        AVAIL.with(|a| a.set(crate::budget::RAM_TIER_HEADROOM - (4 << 20)));
+        let s = claim(&mut r, 100);
+        assert_eq!(r.grown(), 300, "a busy top slot blocks the shrink");
+        assert!(s.is_some() && s.unwrap() < 300, "with no room the tier reuses, never grows");
+        r.release(s.unwrap());
+        r.busy[top] = false;
+        claim(&mut r, 101).map(|s| r.release(s));
+        let freed = 4 + (SHRINK_SLACK >> 20) as usize;
+        assert_eq!(r.grown(), 300 - freed);
+        assert!(r.resident[r.grown()..].iter().all(|x| x.is_none()), "dropped slots must be empty");
+        // Just over the headroom is not enough to grow again (hysteresis) ...
+        AVAIL.with(|a| a.set(crate::budget::RAM_TIER_HEADROOM + 1));
+        let g = r.grown();
+        claim(&mut r, 102).map(|s| r.release(s));
+        assert_eq!(r.grown(), g);
+        // ... clear room is.
+        AVAIL.with(|a| a.set(crate::budget::RAM_TIER_HEADROOM + REGROW_MARGIN));
+        claim(&mut r, 103).map(|s| r.release(s));
+        assert_eq!(r.grown(), g + 1);
     }
 
     /// Exclusive-mode bookkeeping on the bare tier: a slot in flight is neither

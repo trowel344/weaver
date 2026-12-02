@@ -618,6 +618,16 @@ fn main() {
             std::fs::write(format!("{path}.nll"), s.join(" ")).expect("write nll");
         }
     }
+    if experts.ram_cap() > 0 {
+        eprintln!(
+            "A2RAMUSE grown={} of {} slots ({:.2} of {:.2} GiB), available now {:.0} MiB",
+            experts.ram_grown(),
+            experts.ram_cap(),
+            (experts.ram_grown() * layout.blob_bytes()) as f64 / (1u64 << 30) as f64,
+            experts.ram_bytes() as f64 / (1u64 << 30) as f64,
+            mem_available_mib().unwrap_or(0.0)
+        );
+    }
     let s = experts.stats();
     {
         let (n, total, sync, pager) = weaver_engine::devdec::prof();
