@@ -966,6 +966,66 @@ Left: prefill is now bound by expert I/O (~60% at 4k): layer-major chunk order w
 application's experts once for any prompt length (8k reads them twice now); overlapping the
 host->card copy with compute; 8192-row chunks need more VRAM headroom.
 
+#### Inkling long context (2026-12-02)
+
+Layer-major prefill, a faster native expert GEMM, split-K and q4 KV through the prefill
+attention. IQ2_XXS GGUF, real text, interleaved A/B in one session (old = same binary with
+`WEAVER_LOOP_DEV_GROUP=4096 WEAVER_LOOP_NAT_TC2=0 WEAVER_LOOP_ATTN_SPLIT_KEYS=2048
+WEAVER_LOOP_ATTN_KSPLIT_MAX=16`), two rounds at 4k/16k, one at 64k; box shared with another agent.
+
+| context | prefill old tok/s | prefill new tok/s | decode old | decode new |
+|---|---|---|---|---|
+| 4096 | 386.5 / 387.9 | **494 / 482** | 17.8 / 17.1 | 18.1 / 17.6 |
+| 16384 | 376 / 383 | **546 / 534** (30 s vs 43 s) | 15.3 / 14.7 | 14.9 / 14.5 |
+| 65536 | 384 (171 s) | **486** (135 s) | 10.7 | 10.1 |
+
+Greedy continuation identical at every size; NLL bit-identical to the old order (2.045915 over
+511 tokens, 1.987837 over 8191 with two layer-major sub-chunks per group).
+
+What changed, in order of effect:
+- **Layer-major groups** (`forward_group_dev`, `WEAVER_LOOP_DEV_GROUP`, default 16384 rows). Each
+  layer application runs over every 4096-row sub-chunk of a group before the next; the depth
+  state of each sub-chunk waits in page-locked host RAM (about 80 KB a token at worst, 1.4 GB per
+  16k group), KV rings and conv histories were already per application. Expert loading at 8k:
+  4.8 s -> 1.7 s. Memory per group is bounded, so a 128k prompt is 8 groups (experts read 8 times,
+  not 32); the host state is released after each group.
+- **Native expert GEMM `nat_tc2_kernel`**: a 64x64 weight slab decoded once for 64 tokens, fp16
+  activations in 16-byte loads, four k16 steps per barrier. Same fp16 values and k order, so
+  bit-identical. Kernel time at 4k 5.0 s -> 3.0 s (8.5 TFLOPS effective; still the largest item:
+  11.7 of 30 s at 16k). `WEAVER_LOOP_NAT_TC2=0` restores the old kernel.
+- **Decode split-K**: 512 keys a split, up to 64 splits (was 2048 and 16): 0.73 -> 0.54 ms a layer
+  at 16k, 2.82 -> 2.0 ms at 64k (synthetic KV). Not visible in decode tok/s: decode at 16k is
+  expert misses (GPU time 14 ms attention of 69 ms; `WEAVER_DEVSTEP_PROF=1`), not attention.
+  The probe's "attention 40 ms" is the wait on the async step, not the kernel.
+- **q4 KV through the tensor-core prefill attention**: with q4 the prefill fell back to the
+  one-warp kernel (64k prefill 556 s vs 135 s). The mma kernel now expands 4-bit rows while
+  staging tiles; q4 prefill 64k 556 -> 126 s.
+
+**4-bit KV, re-measured** (`WEAVER_LOOP_KV_Q4=1`, native model, new build): NLL 2.045915 ->
+**2.058587** (+0.62%) over 511 tokens; 1.987837 -> **1.996932** (+0.46%) over 8191 tokens at 8k.
+Decode at 16k 14.5-14.9 -> **19.4 tok/s** (+30%: 2329 slots against 2057, misses/token 18 -> 12);
+64k 10.1 -> **12.6** (2137 slots against 1375). Default stays off (above the 0.5% line at 512, under
+it at 8k); it is the setting that makes 64k+ usable.
+
+**Reach** (q4 KV, 32 decode tokens, one prefill each):
+
+| context | prefill | decode | slots |
+|---|---|---|---|
+| 65536 | 126 s (518 tok/s) | 12.6 tok/s | 2137 |
+| 102400 | 220 s (466 tok/s) | 11.4 tok/s | 1993 |
+| 131072 | 332 s (395 tok/s) | 8.9 tok/s | 1882 |
+
+f16 KV at 64k: 10.1 tok/s with 1375 slots. The 100k "3-4 tok/s mode" predicted above is
+now 11 tok/s, 220 s of prefill: the pool stays near 2000 slots because q4 costs 1 GB at 100k.
+
+Losses / not done: the online search for the llama.cpp "halved global KV" Inkling patch found
+nothing (no public source for the 192K claim); host-side `cargo test` needs `target/hf` fixtures
+(symlinked into the worktree). Left: the expert GEMM is still instruction-bound (decode of IQ2
+codebooks; a cp.async double buffer and larger tiles are next, ~2x at best); overlap of the
+state transfers with compute (about 1.8 s of 30 at 16k); prefill attention is O(n^2) (3.0 s of 30
+at 16k, ~45 s of 135 at 64k); decode at long context is bound by misses, so expert-slot room
+(q4 KV) and routing locality matter more than attention.
+
 ## v3 — 20 tok/s decode at 100k in agent mode (opened 2026-11-24)
 
 v2 left V2-2 red and the harness work (prefix-stable agent cache,

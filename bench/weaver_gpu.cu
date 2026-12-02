@@ -9279,7 +9279,7 @@ __global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const 
                     __half2 kh2[4], vh2[4];
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        const unsigned kx = kb[(c & 3) * 4 + j], vx = vb[(c & 3) * 4 + j];
+                        const int kx = kb[(c & 3) * 4 + j], vx = vb[(c & 3) * 4 + j];
                         kh2[j] = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
                         vh2[j] = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
                     }
