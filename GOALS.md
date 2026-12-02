@@ -1908,6 +1908,83 @@ single (about 2 steps) and the batched GEMV costs 2.3-2.5x one row at n=4, which
 change does not touch. k=1 stays the recommendation; at 90k it went from +6.5% to
 +15% on the 9B.
 
+### 2026-12-02: Q4-class Inkling GGUFs run natively (UD-IQ4_XS imported, 9.7 tok/s at 96 on the 8 GB card)
+
+**`inkling2` is `inkling2_loop` with other names.** The user's UD-IQ4_XS file says
+`general.architecture = inkling2`, `block_count = 48`. Its 734 tensors are the same 24 stored
+layers as the other GGUF (`blk.0 .. blk.23`; the checkpoint's `num_hidden_layers` is 24 and
+the loop revisits layers 6..17 three times, so 24 + 2 x 12 = 48 is the *unrolled depth*, not a
+stored one). Differences only in naming: `block_count` and the per-layer arrays carry the
+unrolled depth (stored = `block_count - (num_loops - 1) * (core_end - core_start)`, the
+sliding-window pattern is read for the first 24), loop keys are `num_loops` and
+`loop.core_start` / `loop.core_end` (against `loop.count`, `loop.start`, `loop.end`), the
+cross-pass queries are two whole `[24, 2304]` tensors `loop_res_query` and `loop_kv_res_query`
+(against one `loop_msg_query` per core layer holding `[q, kv, kv, q]`), and the controllers are
+`loop_{attn,k,v,mlp}_{down,gain,forget}` (against `loop_{q,k,v,ffn}_ctrl_*`). Upstream's
+converter (`conversion/inkling2.py`) writes the loop variant as metadata plus the `loop_msg_query`
+stacking; this file is from a newer producer, so the mapping was verified against the HF release
+instead of read from source. `GgufModel` now accepts both (`is_v2`).
+
+Verification, `loopedtrans_pack --gguf F --check target/inkling2mini` (the HF NVFP4 / MXFP8
+release): 694 tensors planned, 0 without a GGUF source, 0 absent from the checkpoint, 0 shape
+mismatches, 0 GGUF tensors unread. Dense: every F32 / BF16 tensor (norms, queries, controllers, convs,
+gates, rel-bias, cross-pass queries) cosine 1.000000, relative error 0. Quantized dense tensors against
+the HF bf16 originals: Q8_0 (embed, wo, wv) cos 0.99998 / rel 5.4e-3 .. 5.9e-3; Q6_K (gate_attn, wk,
+wr, unembed) 0.99978 .. 0.99984 / 1.8e-2 .. 2.1e-2; Q5_K (wq) 0.9993 / 3.7e-2. Experts, 9 layers x
+3 experts x w13 and w2: NVFP4 layers (0-19) cos 1.0000, rel 0.000 (the file keeps the release's NVFP4 blocks
+and `.scale` as they were: layout confirmed exactly); MXFP8 source layers requantized by
+the file: Q5_K / Q5_0 0.9993 (rel 0.037 .. 0.041), IQ4_XS / IQ4_NL 0.9968 (rel 0.079).
+
+**Native kernels for the Q4-class types.** `nat_dec8` / `nat_gemv_kernel` / `nat_tc_kernel` gain
+Q4_0, Q5_0, Q8_0, IQ4_NL (32-value blocks) and Q4_K, Q5_K, Q6_K, IQ4_XS (256-value blocks); IQ4_NL / IQ4_XS
+use a 16-entry table in shared memory. The device decode MoE path dispatches them through the
+same `nat_gemv`. A file whose layer shapes do not tile a type's block (a 1152-wide `ffn_down` cannot be a
+256-value block, which is why this file has Q5_0 / IQ4_NL there) still falls back to int3.
+Exactness, device against `weaver_model::gguf::dequantize` x activations relative to the largest output:
+
+| type | random blocks, decode kernel | random blocks, grouped (fp16 TC) | real blocks, decode kernel |
+|---|---|---|---|
+| Q4_0 | 7.5e-7 | 4.0e-4 | 6.5e-7 (Ornith) |
+| Q5_0 | 7.7e-7 | 3.3e-4 | 1.2e-6 .. 1.8e-6 (Inkling IQ4_XS file) |
+| Q8_0 | 8.1e-7 | 8.9e-4 | 8.5e-7 (Ornith) |
+| IQ4_NL | 7.3e-7 | 6.6e-4 | 1.6e-6 (Inkling IQ4_XS file) |
+| Q4_K | 6.9e-7 | 4.4e-4 | 1.6e-6 (Inkling IQ4_XS file) |
+| Q5_K | 7.1e-7 | 8.1e-4 | 8.5e-7 (Ornith), 1.2e-6 .. 1.8e-6 (Inkling) |
+| Q6_K | 1.4e-6 | 5.1e-3 | 5.5e-7 (Ornith) |
+| IQ4_XS | 1.3e-6 | 4.5e-3 | 6.9e-7 (Ornith), 1.6e-6 (Inkling) |
+
+(Grouped Q6_K / IQ4_XS sit at 5e-3 against a 6e-3 gate: random scale bytes make a wide dynamic
+range that fp16 tensor-core inputs round; real blocks are far tighter.) Every layer of the real IQ4_XS
+file (NVFP4/NVFP4, Q5_K/Q5_0, Q4_K/Q5_0, IQ4_XS/IQ4_NL) through the device MoE: 1.1e-6 .. 1.9e-6. Tests:
+`native_decode_matches_host_every_type` / `native_grouped_matches_host_every_type` (16 types),
+`native_decode_real_blocks` (`WEAVER_TEST_BLOCKS_GGUF=<gguf>`), `native_real_gguf_layers`.
+
+`weaver import Inkling-2-Mini-UD-IQ4_XS.gguf`: 30 s, 14.0 GB `-nat.bin` (13.07 GiB; 4 blob sizes, 4.1 .. 5.2 MiB a
+expert against 1.7 .. 3.0 for UD-IQ2_XXS), 0 fallbacks to int3.
+
+Interleaved A/B, one session, same binary, `loopedtrans_probe --file ppl_corpus.txt --tokens N --gen 64
+--ctx N+512`, GPU lock held, two rounds each:
+
+| ctx | model | decode tok/s | prefill tok/s | VRAM slots | misses/token | MB/token | RAM-tier hits | min MemAvailable |
+|---|---|---|---|---|---|---|---|---|
+| 96 | IQ2_XXS | 30.15, 29.75 | 29.2, 28.9 | 2383 | 2.8 | 6.3 | 48 | 7.7 GiB |
+| 96 | **IQ4_XS** | 9.66, 9.69 | 13.6, 15.6 | 1232 | 44.2 | 199 | 2529 | 3.2 GiB |
+| 4096 | IQ2_XXS | 21.08, 19.09 | 426, 399 | 2232 | 13.2 | 29.7 | 299 | 7.4 GiB |
+| 4096 | **IQ4_XS** | 8.05, 7.61 | 191, 203 | 1153 | 43.2 | 195 | 4659 | 3.0 GiB |
+| 16384 | IQ2_XXS | 16.83, 17.92 | 417, 418 | 2057 | 18.0 | 40.7 | 2027 | 7.2 GiB |
+| 16384 | **IQ4_XS** | 6.17, 6.43 | 201, 204 | 1063 | 55.1 | 249 | 13.7k | 2.9 GiB |
+
+NLL over 511 tokens of `ppl_corpus.txt` (`--nll`): **IQ4_XS 1.9363 (ppl 6.93)** against IQ2_XXS 2.0459 (ppl 7.74):
+0.11 nats better. Short text from IQ4_XS is coherent.
+
+Verdict: the Q4-class file runs end to end, natively, with no int3 step, and is the better model, but it
+is 2.5 - 3x slower than IQ2_XXS on this card, as expected: 14.0 against 7.25 GB, so the card holds about
+half as many experts (1232 slots against 2383), the miss rate is 15x (44 against 2.8 a token at 96) and
+decode is the 199 MB/token of expert uploads through the pinned RAM tier and the disk, not the kernels (moe
+4.9 s of 6.6 s). Prefill is about half as fast for the same reason (every layer's experts are streamed once
+per chunk). The RAM tier is 4.1 GB of 5.5 GB held here and MemAvailable bottomed at 2.9 GiB, inside the
+11 GB cap. Not measured: another Q4_K_M / Q4_K_XL file (none on disk); Q4_K / IQ4_NL are covered on random blocks and one real expert each.
+
 ### 2026-12-02: Inkling experts run as the GGUF's own blocks: decode 10.5 -> 17.0 tok/s at 96, 6.5 -> 13.3 at 4k
 
 `gguf_import` used to dequantize the GGUF's experts (1.6-2.6 bits per weight) and

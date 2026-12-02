@@ -108,10 +108,10 @@ impl GgufModel {
     pub fn open(path: &Path) -> io::Result<GgufModel> {
         let g = Gguf::open(path)?;
         let arch = g.meta("general.architecture").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        // The unrolled `inkling2` GGUFs (48 stored layers, `loop.core_*` keys) are a
-        // different tensor set and are not read here.
-        if arch != "inkling2_loop" {
-            return Err(bad(format!("{}: architecture '{arch}' is not inkling2_loop", path.display())));
+        // `inkling2` is the same stored network as `inkling2_loop` (core layers stored
+        // once) with other key and tensor names; see [`GgufModel::is_v2`].
+        if arch != "inkling2_loop" && arch != "inkling2" {
+            return Err(bad(format!("{}: architecture '{arch}' is not inkling2 or inkling2_loop", path.display())));
         }
         let mut m = GgufModel { g, cfg: dummy_cfg(), arch, raw: Mutex::new(BTreeMap::new()) };
         let j = Json::parse(&m.config_json()?).map_err(bad)?;
@@ -120,7 +120,36 @@ impl GgufModel {
     }
 
     fn key(&self, k: &str) -> String {
+        let k = if self.is_v2() {
+            match k {
+                "loop.count" => "num_loops",
+                "loop.start" => "loop.core_start",
+                "loop.end" => "loop.core_end",
+                k => k,
+            }
+        } else {
+            k
+        };
         format!("{}.{k}", self.arch)
+    }
+
+    /// `general.architecture == "inkling2"`: `block_count` is the unrolled depth
+    /// (`stored + (num_loops - 1) * core`), loop keys are `num_loops` / `loop.core_{start,end}`,
+    /// the cross-pass queries are whole tensors `loop_res_query` / `loop_kv_res_query`
+    /// and the controllers are `loop_{attn,k,v,mlp}_{down,gain,forget}`. Only the
+    /// stored layers `0..n_layers` exist in the file.
+    pub fn is_v2(&self) -> bool {
+        self.arch == "inkling2"
+    }
+
+    /// Stored layer count (the checkpoint's `num_hidden_layers`).
+    fn stored_layers(&self) -> io::Result<usize> {
+        let b = self.u("block_count")? as usize;
+        if !self.is_v2() {
+            return Ok(b);
+        }
+        let (n, s, e) = (self.u("loop.count")? as usize, self.u("loop.start")? as usize, self.u("loop.end")? as usize);
+        b.checked_sub((n.max(1) - 1) * (e - s)).ok_or_else(|| bad("gguf: block_count smaller than the unrolled loop"))
     }
 
     fn u(&self, k: &str) -> io::Result<u64> {
@@ -137,9 +166,9 @@ impl GgufModel {
 
     /// `config.json` in the checkpoint's key names.
     pub fn config_json(&self) -> io::Result<String> {
-        let n_layers = self.u("block_count")? as usize;
+        let n_layers = self.stored_layers()?;
         let pat = self.arr("attention.sliding_window_pattern")?;
-        let local: Vec<usize> = pat.iter().enumerate().filter(|(_, v)| matches!(v, GgufValue::Bool(true))).map(|(i, _)| i).collect();
+        let local: Vec<usize> = pat.iter().take(n_layers).enumerate().filter(|(_, v)| matches!(v, GgufValue::Bool(true))).map(|(i, _)| i).collect();
         let per = |k: &str| -> io::Result<(u64, u64)> {
             // `(full-attention value, sliding-window value)`; a scalar is both.
             match self.g.meta(&self.key(k)) {
@@ -362,10 +391,12 @@ impl GgufModel {
             if let Some(lc) = &c.looped {
                 if (lc.start..lc.end).contains(&i) {
                     let r = self.u("loop.gate_rank").unwrap_or(64) as usize;
-                    for (hf, g) in [("attn", "q"), ("k", "k"), ("v", "v"), ("mlp", "ffn")] {
-                        add(format!("{l}controllers.{hf}.down_weight"), "BF16", vec![r, 2 * d], Xf::Plain(b(&format!("loop_{g}_ctrl_down"))));
-                        add(format!("{l}controllers.{hf}.gain_weight"), "BF16", vec![d, r], Xf::Plain(b(&format!("loop_{g}_ctrl_gain"))));
-                        add(format!("{l}controllers.{hf}.forget_weight"), "BF16", vec![d, r], Xf::Plain(b(&format!("loop_{g}_ctrl_forget"))));
+                    let v2 = self.is_v2();
+                    for (hf, g, g2) in [("attn", "q", "attn"), ("k", "k", "k"), ("v", "v", "v"), ("mlp", "ffn", "mlp")] {
+                        let nm = |w: &str| if v2 { b(&format!("loop_{g2}_{w}")) } else { b(&format!("loop_{g}_ctrl_{w}")) };
+                        add(format!("{l}controllers.{hf}.down_weight"), "BF16", vec![r, 2 * d], Xf::Plain(nm("down")));
+                        add(format!("{l}controllers.{hf}.gain_weight"), "BF16", vec![d, r], Xf::Plain(nm("gain")));
+                        add(format!("{l}controllers.{hf}.forget_weight"), "BF16", vec![d, r], Xf::Plain(nm("forget")));
                     }
                 }
             }
@@ -382,13 +413,15 @@ impl GgufModel {
         for pl in self.plan() {
             let name = match &pl.src {
                 Xf::Plain(n) | Xf::Transpose { name: n, .. } | Xf::ConvFlip { name: n, .. } => n.clone(),
-                Xf::Msg { .. } => match &self.cfg.looped {
+                Xf::Msg { kv } => match &self.cfg.looped {
+                    Some(_) if self.is_v2() => (if *kv { "loop_kv_res_query.weight" } else { "loop_res_query.weight" }).to_string(),
                     Some(l) => format!("blk.{}.loop_msg_query.weight", l.start),
                     None => continue,
                 },
                 Xf::Stub => continue,
             };
-            let ok = |n: usize| matches!(pl.src, Xf::Msg { .. }) || n == pl.n();
+            let v2 = self.is_v2();
+            let ok = |n: usize| (matches!(pl.src, Xf::Msg { .. }) && !v2) || n == pl.n();
             match self.g.tensor(&name) {
                 Some(t) if ok(t.n_elements() as usize) => {}
                 _ => out.push((pl.hf.clone(), name)),
@@ -404,6 +437,10 @@ impl GgufModel {
             match pl.src {
                 Xf::Plain(n) | Xf::Transpose { name: n, .. } | Xf::ConvFlip { name: n, .. } => {
                     used.insert(n);
+                }
+                Xf::Msg { .. } if self.is_v2() => {
+                    used.insert("loop_res_query.weight".to_string());
+                    used.insert("loop_kv_res_query.weight".to_string());
                 }
                 Xf::Msg { .. } => {
                     if let Some(l) = &self.cfg.looped {
@@ -485,6 +522,7 @@ impl GgufModel {
                 }
                 Ok(o)
             }
+            Xf::Msg { kv } if self.is_v2() => self.deq(if *kv { "loop_kv_res_query.weight" } else { "loop_res_query.weight" }),
             Xf::Msg { kv } => {
                 let l = self.cfg.looped.as_ref().ok_or_else(|| bad("no loop"))?;
                 let d = self.cfg.hidden;
@@ -712,7 +750,7 @@ mod tests {
 
 /// ggml types the card's expert kernels decode (`nat_*` in `weaver_gpu.cu`).
 pub fn native_type_ok(ty: u32) -> bool {
-    matches!(ty, 16 | 17 | 18 | 19 | 21 | 22 | 40 | 42)
+    matches!(ty, 2 | 6 | 8 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 40 | 42)
 }
 
 /// Bytes of the blob header: magic, ggml types, offsets and scales.

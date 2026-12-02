@@ -7094,6 +7094,8 @@ __global__ void loop_sum_kernel(int n, int d, const float *y, float *out) {
 //
 //   16 IQ2_XXS  17 IQ2_XS  22 IQ2_S  18 IQ3_XXS  21 IQ3_S  19 IQ1_S   (256-value blocks, codebooks)
 //   42 Q2_0 (64 values, f16 scale, 2-bit codes)  40 NVFP4 (64 values, four UE4M3 scales, E2M1)
+//   2 Q4_0  6 Q5_0  8 Q8_0  20 IQ4_NL (32-value blocks)
+//   12 Q4_K  13 Q5_K  14 Q6_K  23 IQ4_XS (256-value blocks, no codebook; IQ4_* use a 16-entry table)
 //
 // Every type is decoded eight values at a time: `nat_dec8(row, g, ..., w)` gives
 // the dequantized values `8g .. 8g+7` of a row (the same arithmetic as
@@ -7107,8 +7109,23 @@ __global__ void loop_sum_kernel(int n, int d, const float *y, float *out) {
 
 #define NAT_NG(TY) ((TY) == 16 ? 256 : (TY) == 17 ? 512 : (TY) == 22 ? 1024 : (TY) == 19 ? 2048 : 1)
 #define NAT_NG3(TY) ((TY) == 18 ? 256 : (TY) == 21 ? 512 : 1)
-#define NAT_BE(TY) (((TY) == 42 || (TY) == 40) ? 64 : 256)
-#define NAT_BB(TY) ((TY) == 16 ? 66 : (TY) == 17 ? 74 : (TY) == 22 ? 82 : (TY) == 18 ? 98 : (TY) == 21 ? 110 : (TY) == 19 ? 50 : (TY) == 42 ? 18 : 36)
+#define NAT_BE(TY) (((TY) == 42 || (TY) == 40) ? 64 : ((TY) == 2 || (TY) == 6 || (TY) == 8 || (TY) == 20) ? 32 : 256)
+#define NAT_BB(TY) ((TY) == 16 ? 66 : (TY) == 17 ? 74 : (TY) == 22 ? 82 : (TY) == 18 ? 98 : (TY) == 21 ? 110 : (TY) == 19 ? 50 : (TY) == 42 ? 18 : \
+                    (TY) == 2 ? 18 : (TY) == 6 ? 22 : (TY) == 8 ? 34 : (TY) == 20 ? 18 : (TY) == 12 ? 144 : (TY) == 13 ? 176 : (TY) == 14 ? 210 : (TY) == 23 ? 136 : 36)
+
+// ggml's kvalues_iq4nl.
+__device__ const int8_t nat_kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// ggml's get_scale_min_k4 for sub-block `j` of a Q4_K / Q5_K block's 12 scale bytes.
+__device__ __forceinline__ void nat_scale_min_k4(int j, const uint8_t *q, float &sc, float &mn) {
+    if (j < 4) {
+        sc = (float)(q[j] & 63);
+        mn = (float)(q[j + 4] & 63);
+    } else {
+        sc = (float)((q[j + 4] & 15) | ((q[j - 4] >> 6) << 4));
+        mn = (float)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
 
 __device__ __forceinline__ uint32_t nat_u16(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
 __device__ __forceinline__ uint32_t nat_u32(const uint8_t *p) { return nat_u16(p) | (nat_u16(p + 2) << 16); }
@@ -7141,13 +7158,88 @@ __device__ __forceinline__ void nat_load_tabs(uint64_t *sg, uint32_t *sg3, uint8
     if (TY == 40) {
         for (int i = t; i < 16; i += nt) ss[i] = (uint8_t)nat_kv_fp4[i];
     }
+    if (TY == 20 || TY == 23) {
+        for (int i = t; i < 16; i += nt) ss[i] = (uint8_t)nat_kv_iq4nl[i];
+    }
 }
 
 // Values 8g .. 8g+7 of the row starting at `row`.
 template <int TY>
 __device__ __forceinline__ void nat_dec8(const uint8_t *row, int g, const uint64_t *sg, const uint32_t *sg3,
                                          const uint8_t *ss, float *w) {
-    if (TY == 42) {
+    if (TY == 8) {  // Q8_0: 32 int8 after the f16 scale
+        const uint8_t *b = row + (g >> 2) * 34;
+        const float d = nat_f16(b);
+        const uint8_t *q = b + 2 + 8 * (g & 3);
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            const uint32_t v = nat_u16(q + j);
+            w[j] = (float)(int)(int8_t)(v & 255u) * d;
+            w[j + 1] = (float)(int)(int8_t)(v >> 8) * d;
+        }
+    } else if (TY == 2 || TY == 20) {  // Q4_0 / IQ4_NL: values 0..15 low nibbles, 16..31 high nibbles
+        const uint8_t *b = row + (g >> 2) * 18;
+        const int gi = g & 3, sh = (gi >> 1) * 4;
+        const float d = nat_f16(b);
+        const uint8_t *q = b + 2 + 8 * (gi & 1);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const uint32_t n = (q[j] >> sh) & 15u;
+            w[j] = TY == 2 ? (float)((int)n - 8) * d : (float)(int)(int8_t)ss[n] * d;
+        }
+    } else if (TY == 6) {  // Q5_0: bit v of qh is the fifth bit of value v
+        const uint8_t *b = row + (g >> 2) * 22;
+        const int gi = g & 3, sh = (gi >> 1) * 4;
+        const float d = nat_f16(b);
+        const uint32_t qh = nat_u32(b + 2) >> (8 * gi);
+        const uint8_t *q = b + 6 + 8 * (gi & 1);
+#pragma unroll
+        for (int j = 0; j < 8; j++) w[j] = (float)((int)(((q[j] >> sh) & 15u) | (((qh >> j) & 1u) << 4)) - 16) * d;
+    } else if (TY == 23) {  // IQ4_XS
+        const uint8_t *b = row + (g >> 5) * 136;
+        const int gi = g & 31, ib = gi >> 2, sg = gi & 3, sh = (sg >> 1) * 4;
+        const float d = nat_f16(b);
+        const uint32_t ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15u) | (((nat_u16(b + 2) >> (2 * ib)) & 3u) << 4);
+        const float dl = d * (float)((int)ls - 32);
+        const uint8_t *q = b + 8 + 16 * ib + 8 * (sg & 1);
+#pragma unroll
+        for (int j = 0; j < 8; j++) w[j] = dl * (float)(int)(int8_t)ss[(q[j] >> sh) & 15u];
+    } else if (TY == 12) {  // Q4_K
+        const uint8_t *b = row + (g >> 5) * 144;
+        const int gi = g & 31, c = gi >> 3, sub = gi & 7, hi = sub >> 2;
+        const float d = nat_f16(b), dm = nat_f16(b + 2);
+        float sc, mn;
+        nat_scale_min_k4(2 * c + hi, b + 4, sc, mn);
+        const float d1 = d * sc, m1 = dm * mn;
+        const uint8_t *q = b + 16 + 32 * c + 8 * (sub & 3);
+#pragma unroll
+        for (int j = 0; j < 8; j++) w[j] = d1 * (float)((q[j] >> (4 * hi)) & 15u) - m1;
+    } else if (TY == 13) {  // Q5_K
+        const uint8_t *b = row + (g >> 5) * 176;
+        const int gi = g & 31, c = gi >> 3, sub = gi & 7, hi = sub >> 2, l0 = 8 * (sub & 3);
+        const float d = nat_f16(b), dm = nat_f16(b + 2);
+        float sc, mn;
+        nat_scale_min_k4(2 * c + hi, b + 4, sc, mn);
+        const float d1 = d * sc, m1 = dm * mn;
+        const uint8_t *q = b + 48 + 32 * c + l0, *qh = b + 16 + l0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const uint32_t v = ((q[j] >> (4 * hi)) & 15u) | (((qh[j] >> (2 * c + hi)) & 1u) << 4);
+            w[j] = d1 * (float)v - m1;
+        }
+    } else if (TY == 14) {  // Q6_K
+        const uint8_t *b = row + (g >> 5) * 210;
+        const int gi = g & 31, h = gi >> 4, gj = gi & 15, qd = gj >> 2, l0 = 8 * (gj & 3);
+        const float d = nat_f16(b + 208);
+        const float dl = d * (float)(int)(int8_t)b[192 + 8 * h + (l0 >> 4) + 2 * qd];
+        const uint8_t *ql = b + 64 * h + 32 * (qd & 1) + l0, *qh = b + 128 + 32 * h + l0;
+        const int sl = 4 * (qd >> 1), sh = 2 * qd;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const uint32_t v = ((ql[j] >> sl) & 15u) | (((qh[j] >> sh) & 3u) << 4);
+            w[j] = dl * (float)((int)v - 32);
+        }
+    } else if (TY == 42) {
         const uint8_t *b = row + (g >> 3) * 18;
         const int gi = g & 7;
         const float d = nat_f16(b);
@@ -7302,6 +7394,14 @@ __global__ __launch_bounds__(256) void nat_gemv_kernel(const WgLoopExpert *tab, 
         case 21: K<21><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 22: K<22><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 40: K<40><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 2: K<2><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;               \
+        case 6: K<6><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;               \
+        case 8: K<8><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;               \
+        case 12: K<12><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 13: K<13><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 14: K<14><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 20: K<20><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 23: K<23><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 42: K<42><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         default: return -1;                                                         \
     }
@@ -7846,6 +7946,14 @@ __global__ __launch_bounds__(256) void nat_tc2_kernel(const WgLoopGroup *groups,
         case 22: K<22><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 40: K<40><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 42: K<42><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 2: K<2><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;                \
+        case 6: K<6><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;                \
+        case 8: K<8><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;                \
+        case 12: K<12><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
+        case 13: K<13><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
+        case 14: K<14><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
+        case 20: K<20><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
+        case 23: K<23><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
         default: return -1;                                                         \
     }
 

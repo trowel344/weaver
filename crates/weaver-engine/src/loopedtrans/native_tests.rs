@@ -6,7 +6,7 @@ use super::gguf::{GgufModel, NativeLayer, NAT_HDR};
 use super::*;
 use weaver_model::gguf::{block_size, type_name};
 
-const TYPES: [u32; 8] = [16, 17, 22, 18, 21, 19, 42, 40];
+const TYPES: [u32; 16] = [16, 17, 22, 18, 21, 19, 42, 40, 2, 6, 8, 20, 12, 13, 14, 23];
 
 fn rnd(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -25,7 +25,12 @@ fn rand_rows(ty: u32, rows: usize, cols: usize, seed: &mut u64) -> Vec<u8> {
         }
         if ty != 40 {
             let d = 0.01 + 0.05 * (rnd(seed) * 0.5 + 0.5);
-            b[..2].copy_from_slice(&crate::math::f32_to_f16(d).to_le_bytes());
+            let at = if ty == 14 { 208 } else { 0 };
+            b[at..at + 2].copy_from_slice(&crate::math::f32_to_f16(d).to_le_bytes());
+            if ty == 12 || ty == 13 {
+                // dmin, so the offset is of the same size as the scale
+                b[2..4].copy_from_slice(&crate::math::f32_to_f16(d * 0.5).to_le_bytes());
+            }
         } else {
             for s in &mut b[..4] {
                 *s = 0x20 + (*s & 0x1f);
@@ -85,12 +90,35 @@ fn upload(blobs: &[Vec<u8>], total: usize) -> Vec<u64> {
         .collect()
 }
 
+/// `rows x cols` of real blocks of type `ty` taken from `file`'s first tensor of
+/// that type (at `skip` blocks in), or `None` when the file has none.
+fn real_rows(file: &weaver_model::gguf::Gguf, ty: u32, rows: usize, cols: usize, skip: usize) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let (be, bb) = block_size(ty)?;
+    let n = rows * cols / be as usize * bb as usize;
+    let t = file.tensors().iter().find(|t| t.ty == ty && t.n_bytes() as usize >= n + skip * bb as usize)?;
+    let mut v = vec![0u8; n];
+    std::fs::File::open(file.path()).ok()?.read_exact_at(&mut v, t.offset + skip as u64 * bb).ok()?;
+    Some(v)
+}
+
 /// One token's MoE (decode kernel) with `(ty13, ty2)` against the host decoders.
 fn decode_case(ty13: u32, ty2: u32, seed: &mut u64) -> (f32, f32) {
+    decode_case_from(ty13, ty2, seed, None).expect("random blocks")
+}
+
+fn decode_case_from(ty13: u32, ty2: u32, seed: &mut u64, real: Option<&weaver_model::gguf::Gguf>) -> Option<(f32, f32)> {
     let (d, inter, ne) = (512usize, 256usize, 3usize);
     let nl = NativeLayer::new(ty13, ty2, d, inter).unwrap();
     let ex = ex_of(nl, ne, d, inter);
-    let blobs: Vec<Vec<u8>> = (0..ne).map(|_| blob_of(&nl, &rand_rows(ty13, 2 * inter, d, seed), &rand_rows(ty2, d, inter, seed))).collect();
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    for e in 0..ne {
+        let (r13, r2) = match real {
+            Some(f) => (real_rows(f, ty13, 2 * inter, d, 1000 * e)?, real_rows(f, ty2, d, inter, 1000 * e + 77)?),
+            None => (rand_rows(ty13, 2 * inter, d, seed), rand_rows(ty2, d, inter, seed)),
+        };
+        blobs.push(blob_of(&nl, &r13, &r2));
+    }
     let xs: Vec<f32> = (0..d).map(|_| rnd(seed)).collect();
     let wts: Vec<f32> = (0..ne).map(|e| 0.5 + 0.2 * e as f32).collect();
     let mut want = vec![0.0f32; d];
@@ -111,7 +139,30 @@ fn decode_case(ty13: u32, ty2: u32, seed: &mut u64) -> (f32, f32) {
     }
     let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
     let worst = got.iter().zip(&want).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
-    (worst, scale)
+    Some((worst, scale))
+}
+
+/// Real blocks of every type the file has (`WEAVER_TEST_BLOCKS_GGUF`, e.g. the Ornith
+/// IQ4_XS GGUF or an Inkling one), through the decode kernel: <= 1e-4 of the output scale.
+#[test]
+fn native_decode_real_blocks() {
+    let Some(path) = std::env::var("WEAVER_TEST_BLOCKS_GGUF").ok().filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: WEAVER_TEST_BLOCKS_GGUF not set");
+        return;
+    };
+    if !crate::gpu::init() {
+        eprintln!("SKIP: no GPU");
+        return;
+    }
+    let f = weaver_model::gguf::Gguf::open(&path).expect("gguf");
+    let mut seed = 9u64;
+    for &t in &TYPES {
+        for (t13, t2) in [(t, t)] {
+            let Some((worst, scale)) = decode_case_from(t13, t2, &mut seed, Some(&f)) else { continue };
+            eprintln!("real blocks decode w13 {:<8} w2 {:<8}: rel {:.2e}", type_name(t13), type_name(t2), worst / scale);
+            assert!(scale > 0.0 && worst <= 1e-4 * scale, "{} / {}: {worst} vs {scale}", type_name(t13), type_name(t2));
+        }
+    }
 }
 
 /// Every native type, in both matrix positions, against the host decoders: the

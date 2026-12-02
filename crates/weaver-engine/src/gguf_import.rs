@@ -472,7 +472,7 @@ fn generation_config_json(g: &Gguf) -> String {
 ///   the weights are read from the `.gguf` when the model loads (seconds);
 /// - a mixture of experts is imported to `<dest>/.source`, then `pack_q4`
 ///   repacks its experts for the pager, as `weaver pull` does (minutes);
-/// - `inkling2_loop` (Inkling-2-Mini) goes through `loopedtrans_pack --gguf`.
+/// - `inkling2_loop` / `inkling2` (Inkling-2-Mini) goes through `loopedtrans_pack --gguf`.
 ///
 /// Returns the directory to run.
 pub fn install(gguf: &Path, library: &Path) -> Result<PathBuf, String> {
@@ -491,7 +491,7 @@ pub fn install_with(gguf: &Path, library: &Path, quiet: bool) -> Result<PathBuf,
     let experts = g.meta(&format!("{arch}.expert_count")).and_then(|v| v.as_u64()).unwrap_or(0);
     drop(g);
 
-    if arch == "inkling2_loop" {
+    if arch == "inkling2_loop" || arch == "inkling2" {
         let packer = sibling_tool("loopedtrans_pack")?;
         eprintln!("weaver: packing {stem} (Inkling, the GGUF's own expert blocks, or 3 bits if a type has no kernel; this takes a few minutes)");
         run(Command::new(&packer).arg("--gguf").arg(gguf).arg("--out").arg(&dest).arg("--native"))?;

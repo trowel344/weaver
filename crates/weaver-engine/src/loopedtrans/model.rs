@@ -132,6 +132,9 @@ impl Ckpt {
     }
 }
 
+/// Contexts longer than this use the 4-bit KV ring unless told otherwise.
+pub(crate) const KV_Q4_AUTO_ABOVE: usize = 16384;
+
 impl LoopModel {
     pub fn load(dir: &Path) -> io::Result<LoopModel> {
         let gpu_on = std::env::var("WEAVER_GPU").map(|v| v != "0").unwrap_or(true);
@@ -204,7 +207,14 @@ impl LoopModel {
             dev_lins: Default::default(),
         };
         if gpu {
-            m.kv_q4 = std::env::var("WEAVER_LOOP_KV_Q4").map_or(false, |v| v != "0");
+            // 4-bit KV above 16k of context (user's decision, 2026-12-02): it is
+            // what fits 64k-128k beside the experts on an 8 GB card and is +30%
+            // decode at 16k, for +0.46% NLL at 8k (+0.62% at 511 tokens). Short
+            // contexts keep the f16 KV. WEAVER_LOOP_KV_Q4=1/0 forces either way.
+            m.kv_q4 = match std::env::var("WEAVER_LOOP_KV_Q4") {
+                Ok(v) => v != "0",
+                Err(_) => ctx > KV_Q4_AUTO_ABOVE,
+            };
             m.on_gpu = m.upload_to_gpu();
             if let Some(p) = std::env::var("WEAVER_LOOP_ATTN_TILED").ok().and_then(|v| v.parse::<i32>().ok()) {
                 crate::gpu::loop_set_attn_policy(p);
