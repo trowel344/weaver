@@ -107,6 +107,20 @@ pub fn copy_in(_dst: u64, _src: &[u8]) -> bool {
 pub fn copy_in_async(_dst: u64, _src: &[u8]) -> bool {
     false
 }
+pub fn host_register(_p: *mut u8, _bytes: usize) -> bool {
+    false
+}
+pub fn host_unregister(_p: *mut u8) {}
+/// # Safety
+/// Never dereferences.
+pub unsafe fn copy_in_pinned(_dst: u64, _src: *const u8, _bytes: usize) -> bool {
+    false
+}
+/// # Safety
+/// Never dereferences.
+pub unsafe fn copy_out_pinned(_dst: *mut u8, _src: u64, _bytes: usize) -> bool {
+    false
+}
 pub fn copy_wait() -> bool {
     false
 }

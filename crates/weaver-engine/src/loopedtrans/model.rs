@@ -470,7 +470,7 @@ impl LoopModel {
         let Some(g) = &self.gpu_experts else { return };
         let want: Vec<usize> = {
             let g = g.lock().expect("expert cache");
-            order[..c.top_k].iter().copied().filter(|&e| !g.map.contains_key(&(j, e))).collect()
+            order[..c.top_k].iter().copied().filter(|&e| !g.map.contains_key(&(j, e)) && !g.ram.holds((j, e))).collect()
         };
         for e in want {
             pf.request(j, e);
@@ -482,11 +482,11 @@ impl LoopModel {
         self.prefetch.as_ref().map(|p| p.stats())
     }
 
-    /// `(bytes held, capacity, hits)` of the host-RAM expert tier.
-    pub fn ram_tier_stats(&self) -> Option<(usize, usize, u64)> {
+    /// `(bytes held, capacity, hits, blobs saved from the card, lowest MemAvailable seen)` of the pinned host-RAM expert tier.
+    pub fn ram_tier_stats(&self) -> Option<(usize, usize, u64, u64, u64)> {
         self.gpu_experts.as_ref().map(|g| {
             let g = g.lock().expect("expert cache");
-            (g.ram.bytes, g.ram.cap, g.ram.hits)
+            (g.ram.bytes, g.ram.cap, g.ram.hits, g.ram.saves, g.ram.min_avail)
         })
     }
 

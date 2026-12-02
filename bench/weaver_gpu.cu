@@ -697,6 +697,20 @@ int wg_copy_in_async(void *dst, const void *host, size_t bytes) {
     return rc;
 }
 
+// Copies to and from page-locked host memory the caller owns (the pinned RAM
+// expert tier): straight DMA with no staging ring. Queued on `g_copy` in order,
+// so a device -> host save of a slot is complete before a later host -> device
+// copy into the same slot; `wg_copy_wait` retires the lot.
+int wg_copy_in_direct(void *dst, const void *host, size_t bytes) {
+    if (wg_streams() != 0) return -1;
+    return (int)cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, g_copy);
+}
+
+int wg_copy_out_async(void *host, const void *src, size_t bytes) {
+    if (wg_streams() != 0) return -1;
+    return (int)cudaMemcpyAsync(host, src, bytes, cudaMemcpyDeviceToHost, g_copy);
+}
+
 int wg_copy_wait(void) {
     if (wg_streams() != 0) return -1;
     int rc = (int)cudaStreamSynchronize(g_copy);
