@@ -481,6 +481,9 @@ fn a_gguf_download_is_listed_and_explains_itself() {
     let snap = root.join("models--unsloth--Inkling-2-Mini-GGUF/snapshots/abc123");
     fs::create_dir_all(&snap).unwrap();
     fs::write(snap.join("Inkling-2-Mini-UD-IQ2_XXS.gguf"), b"GGUF").unwrap();
+    // A private library, so the user's own imports do not change the result.
+    let lib = root.join("library");
+    std::env::set_var("WEAVER_PULL_DIR", &lib);
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
     scan_root(&root, 4, &mut out, &mut seen);
     assert_eq!(out.len(), 1, "the GGUF file is listed, not skipped");
@@ -489,5 +492,12 @@ fn a_gguf_download_is_listed_and_explains_itself() {
     assert!(e.gguf && e.tag().0 == "GGUF");
     let why = e.info.as_ref().err().expect("a GGUF entry cannot load");
     assert!(why.contains("weaver import") && why.contains("Inkling-2-Mini-UD-IQ2_XXS.gguf"), "{why}");
+    // Once imported, the runnable copy is what the list shows.
+    fs::create_dir_all(lib.join("Inkling-2-Mini-UD-IQ2_XXS")).unwrap();
+    fs::write(lib.join("Inkling-2-Mini-UD-IQ2_XXS/config.json"), b"{}").unwrap();
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    scan_root(&root.join("models--unsloth--Inkling-2-Mini-GGUF"), 4, &mut out, &mut seen);
+    assert!(out.iter().all(|e| !e.gguf), "an imported GGUF is not listed again");
+    std::env::remove_var("WEAVER_PULL_DIR");
     let _ = fs::remove_dir_all(&root);
 }

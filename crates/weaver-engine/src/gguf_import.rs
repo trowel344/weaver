@@ -476,6 +476,13 @@ fn generation_config_json(g: &Gguf) -> String {
 ///
 /// Returns the directory to run.
 pub fn install(gguf: &Path, library: &Path) -> Result<PathBuf, String> {
+    install_with(gguf, library, false)
+}
+
+/// [`install`], with the packers' stdout sent to stderr when `quiet`: the TUI
+/// owns stdout, and its stderr is a log file it shows progress from.
+pub fn install_with(gguf: &Path, library: &Path, quiet: bool) -> Result<PathBuf, String> {
+    QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
     let g = weaver_model::gguf::Gguf::open(gguf).map_err(|e| format!("{}: {e}", gguf.display()))?;
     let arch = g.meta("general.architecture").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let stem = gguf.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
@@ -536,7 +543,15 @@ fn sibling_tool(name: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{name} was not found next to weaver or on PATH; reinstall Weaver"))
 }
 
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn run(cmd: &mut Command) -> Result<(), String> {
+    if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::os::fd::AsFd;
+        if let Ok(fd) = std::io::stderr().as_fd().try_clone_to_owned() {
+            cmd.stdout(std::process::Stdio::from(fd));
+        }
+    }
     let status = cmd.status().map_err(|e| format!("run {:?}: {e}", cmd.get_program()))?;
     if status.success() {
         Ok(())

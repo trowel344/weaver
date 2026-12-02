@@ -37,7 +37,7 @@ impl ModelEntry {
             return ("Custom", GRAY);
         }
         if self.gguf {
-            return ("GGUF", FAINT);
+            return ("GGUF", GRAY);
         }
         if self.packed.is_some() {
             return ("Packed", TEAL);
@@ -159,6 +159,13 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
 /// carries a real tokenizer and loads like any other model, so `runnable`
 /// cannot tell it apart; offered in the picker it answers with token soup.
 pub(crate) fn is_test_fixture(path: &Path) -> bool {
+    // The GGUF tests' fixtures (`target/gguf_fixtures`, `target/gguf_ref`).
+    if path.ancestors().any(|a| {
+        matches!(a.file_name().and_then(|s| s.to_str()), Some("gguf_fixtures" | "gguf_ref"))
+            && a.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("target")
+    }) {
+        return true;
+    }
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -512,6 +519,12 @@ pub(crate) fn push_gguf(dir: &Path, out: &mut Vec<ModelEntry>, seen: &mut HashSe
         if !seen.insert(key) {
             continue;
         }
+        // Already imported (`gguf_import::install` names the result after the
+        // file): the runnable copy is listed, the raw file is not.
+        let library = crate::gguf_import::library_dir();
+        if library.join(&stem).join("config.json").is_file() {
+            continue;
+        }
         let (name, quant) = match &base {
             Some(b) if stem.starts_with(b.as_str()) => {
                 (b.clone(), stem[b.len()..].trim_start_matches(['-', '.', '_']).to_string())
@@ -524,7 +537,7 @@ pub(crate) fn push_gguf(dir: &Path, out: &mut Vec<ModelEntry>, seen: &mut HashSe
             path: file.clone(),
             packed: None,
             info: Err(format!(
-                "Not imported yet. Importing reads the GGUF's own config and tokenizer, and packs a mixture of experts for the pager (minutes); the model then appears in this list: weaver import {}",
+                "Not imported yet. Press Enter to import it: Weaver reads the GGUF's own config and tokenizer, and packs a mixture of experts for the pager (a few minutes). From a shell: weaver import {}",
                 file.display()
             )),
             custom: false,

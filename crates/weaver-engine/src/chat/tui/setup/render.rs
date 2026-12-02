@@ -20,6 +20,9 @@ impl Setup {
             return c.render();
         }
 
+        if let Some(imp) = &self.importing {
+            return self.render_import(c, imp, w, h);
+        }
         let page = Page::with_profile(w, h, self.profile_t);
         // The selection's mark on the window edge springs to its row.
         if let Some((y, rows)) = self.sel_span(page) {
@@ -45,6 +48,33 @@ impl Setup {
             self.render_profile(&mut c, page);
         }
         self.render_footer(&mut c, page);
+        c.render()
+    }
+
+    /// The import screen: one card with what is being imported, how long it
+    /// has taken, and the packer's latest line.
+    pub(crate) fn render_import(&self, mut c: Canvas, imp: &Importing, w: usize, h: usize) -> Result<(), String> {
+        let pw = w.saturating_sub(6).min(72);
+        let card = Rect { x: w.saturating_sub(pw) / 2, y: h.saturating_sub(9) / 2, w: pw, h: 9.min(h) };
+        let secs = imp.since.elapsed().as_secs();
+        let spin = SPIN[(imp.since.elapsed().as_millis() / 90) as usize % SPIN.len()];
+        let progress = import_progress();
+        pane_row(&mut c, card, card.y + 1, PANEL, BORDER_LIT, |row| {
+            row.t(TEXT_BOLD, "Importing ");
+            row.t(TEXT, &fit(&imp.name, card.inner_w().saturating_sub(10)));
+        });
+        pane_row(&mut c, card, card.y + 3, PANEL, BORDER_LIT, |row| {
+            row.t(ACCENT, spin);
+            row.t(GRAY, &format!("  {}:{:02}", secs / 60, secs % 60));
+            row.t(FAINT, "   config, tokenizer, then the experts are packed");
+        });
+        pane_row(&mut c, card, card.y + 5, PANEL, BORDER_LIT, |row| {
+            row.t(FAINT, &fit(&progress, card.inner_w()));
+        });
+        pane_row(&mut c, card, card.y + 7, PANEL, BORDER_LIT, |row| {
+            row.t(FAINT, "a mixture of experts takes a few minutes  ·  ctrl-c quits");
+        });
+        fill_body(&mut c, card, PANEL, BORDER_LIT);
         c.render()
     }
 

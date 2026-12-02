@@ -233,6 +233,31 @@ pub(crate) struct Setup {
     /// The loader's own decision for the selected checkpoint (does it load at
     /// 4 bits, layer by layer?), cached per selection: it inspects the files.
     pub(crate) sheds: std::cell::Cell<(usize, bool)>,
+    /// A GGUF being imported from the picker: its name, when it started, and
+    /// the result once the worker thread is done.
+    pub(crate) importing: Option<Importing>,
+}
+
+pub(crate) struct Importing {
+    pub(crate) name: String,
+    pub(crate) file: PathBuf,
+    pub(crate) since: Instant,
+    pub(crate) done: std::sync::Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
+}
+
+/// The last line a packer wrote to the session log: what the import is doing.
+pub(crate) fn import_progress() -> String {
+    let Ok(text) = fs::read(StderrLog::path()) else { return String::new() };
+    let tail = &text[text.len().saturating_sub(4096)..];
+    String::from_utf8_lossy(tail)
+        .split(['\r', '\n'])
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 impl Setup {
@@ -271,6 +296,7 @@ impl Setup {
             tab_w: std::cell::Cell::new(Glide::new()),
             bars_at: std::cell::Cell::new((usize::MAX, Instant::now())),
             sheds: std::cell::Cell::new((usize::MAX, false)),
+            importing: None,
         }
     }
 
@@ -289,6 +315,17 @@ impl Setup {
                 Duration::from_millis(200)
             };
             let key = input.read_key(Some(timeout));
+            // An import from the picker runs on its own thread; the screen
+            // shows its progress, and only Ctrl-C (quit) is taken meanwhile.
+            if self.importing.is_some() {
+                if matches!(key, Some(Key::CtrlC)) {
+                    return Ok(None);
+                }
+                self.poll_import();
+                size = Terminal::size();
+                self.render(size.0, size.1)?;
+                continue;
+            }
             let animated = self.tick_profile();
             let Some(key) = key else {
                 let now = Terminal::size();
@@ -661,6 +698,10 @@ impl Setup {
             self.begin_edit(EditKind::CustomPath);
             return Ok(None);
         }
+        if model.gguf {
+            self.begin_import(&model);
+            return Ok(None);
+        }
         if let Err(e) = &model.info {
             self.status = Some((format!("cannot use {}: {e}", model.name), true));
             return Ok(None);
@@ -677,6 +718,46 @@ impl Setup {
         }
         self.opts.no_gpu = self.device == DeviceChoice::Cpu;
         Ok(Some(self.opts.clone()))
+    }
+
+    /// Import a GGUF in the background (`gguf_import::install`): seconds for a
+    /// dense model, minutes for a mixture of experts, which is packed.
+    pub(crate) fn begin_import(&mut self, model: &ModelEntry) {
+        let done = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (file, out) = (model.path.clone(), done.clone());
+        std::thread::spawn(move || {
+            let r = crate::gguf_import::install_with(&file, &crate::gguf_import::library_dir(), true);
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        });
+        self.importing = Some(Importing { name: model.name.clone(), file: model.path.clone(), since: Instant::now(), done });
+        self.status = None;
+    }
+
+    /// When the import finishes: the new model is selected, or the failure is
+    /// shown in full in the profile.
+    pub(crate) fn poll_import(&mut self) {
+        let Some(imp) = &self.importing else { return };
+        let Some(result) = imp.done.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let (name, file) = (imp.name.clone(), imp.file.clone());
+        self.importing = None;
+        match result {
+            Ok(dest) => {
+                self.models = discover(&self.opts);
+                if let Some(i) = self.models.iter().position(|m| m.path.starts_with(&dest)) {
+                    self.model_sel = i;
+                }
+                let _ = name;
+                self.status = Some(("Imported. Press Enter to start.".into(), false));
+            }
+            Err(e) => {
+                if let Some(m) = self.models.iter_mut().find(|m| m.path == file) {
+                    m.info = Err(format!("Import failed: {e}"));
+                    m.gguf = false;
+                }
+                self.profile_open = true;
+                self.status = Some(("import failed; the reason is in the profile (i)".into(), true));
+            }
+        }
     }
 
     pub(crate) fn begin_edit(&mut self, kind: EditKind) {
