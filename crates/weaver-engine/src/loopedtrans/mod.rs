@@ -43,6 +43,7 @@ use std::io;
 mod cache;
 mod config;
 mod experts;
+pub mod gguf;
 mod kv;
 mod layer;
 mod model;
