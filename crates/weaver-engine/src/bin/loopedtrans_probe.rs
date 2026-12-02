@@ -173,20 +173,61 @@ fn main() {
         rss_mib(),
         st.bytes() as f64 / 1048576.0
     );
+    if let Some(f) = arg(&args, "--teacher") {
+        // Teacher-forced: feed a recorded continuation in batches of `--tb` rows
+        // and count where this build's argmax agrees with the next recorded token.
+        let g: Vec<u32> = std::fs::read_to_string(&f).expect("teacher").trim().split(',').map(|x| x.parse().unwrap()).collect();
+        let tb: usize = arg(&args, "--tb").map_or(1, |v| v.parse().unwrap());
+        let mut agree = (argmax(&last[..u]) as u32 == g[0]) as usize;
+        let mut cnt = 1usize;
+        let td = Instant::now();
+        let mut i = 0;
+        while i + 1 < g.len() {
+            let part = &g[i..(i + tb).min(g.len() - 1)];
+            let rows = m.forward_chunked(&mut st, part, true, tb).expect("forward");
+            for (j, l) in rows.iter().enumerate() {
+                cnt += 1;
+                agree += (argmax(&l[..u]) as u32 == g[i + j + 1]) as usize;
+            }
+            i += part.len();
+        }
+        let dt = td.elapsed().as_secs_f64();
+        println!("teacher: argmax agrees {agree}/{cnt} ({:.3}); {} tokens in {dt:.2}s ({:.1} tok/s, batches of {tb})", agree as f64 / cnt as f64, g.len() - 1, (g.len() - 1) as f64 / dt);
+        return;
+    }
     if gen > 0 {
         loopedtrans::prof_reset();
         loopedtrans::prof_load_reset();
         let cache0 = m.expert_cache_stats();
         let mut out = Vec::new();
         let td = Instant::now();
-        let mut next = argmax(&last[..u]) as u32;
-        for _ in 0..gen {
-            out.push(next);
-            if m.cfg.eos.contains(&next) {
-                break;
+        let spec = arg(&args, "--spec").map(|v| {
+            let mut it = v.split(',').map(|x| x.parse::<usize>().unwrap());
+            (it.next().unwrap(), it.next().unwrap_or(1))
+        }).or_else(loopedtrans::spec_env);
+        let mut sd = spec.map(|(k, p)| loopedtrans::SpecDecoder::new(&m, &last, k, p));
+        if let Some(sd) = sd.as_mut() {
+            for _ in 0..gen {
+                let t = sd.pull(&m, &mut st).expect("spec");
+                out.push(t);
+                if m.cfg.eos.contains(&t) {
+                    break;
+                }
             }
-            let l = m.step(&mut st, next, true).expect("step").expect("scores");
-            next = argmax(&l[..u]) as u32;
+        } else {
+            let mut next = argmax(&last[..u]) as u32;
+            for _ in 0..gen {
+                out.push(next);
+                if m.cfg.eos.contains(&next) {
+                    break;
+                }
+                let l = m.step(&mut st, next, true).expect("step").expect("scores");
+                next = argmax(&l[..u]) as u32;
+            }
+        }
+        if let Some(sd) = &sd {
+            let s = &sd.stats;
+            println!("spec: {} rounds, accept {:.3} ({}/{} drafted), {:.2} tokens/round, {} replays; draft {:.2}s verify {:.2}s state {:.2}s", s.rounds, s.accept_rate(), s.accepted, s.drafted, s.per_round(), s.replays, s.t_draft, s.t_verify, s.t_state);
         }
         let dt = td.elapsed().as_secs_f64();
         let (da, dm, dl) = loopedtrans::prof();
@@ -214,6 +255,9 @@ fn main() {
                 (h1 - h0) as f64 / req,
                 (b1 - b0) as f64 / n / 1e6
             );
+        }
+        if let Some(f) = arg(&args, "--dump-gen") {
+            std::fs::write(&f, out.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")).expect("dump-gen");
         }
         if let Some(tk) = &tk {
             let text = tk.decode(&out);

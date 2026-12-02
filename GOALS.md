@@ -828,6 +828,53 @@ Each build's text is stable across rounds; the two builds differ from each other
 2.0458 int3 repack vs 2.0459 native, level). The per-lever entries below have the
 details and A/Bs.
 
+**Loop self-speculation: measured, loses everywhere (2026-12-02, default off).**
+`WEAVER_LOOP_SPEC=k[,passes]` / `loopedtrans_probe --spec k[,passes]`
+(`loopedtrans/spec.rs`). The loop gives a free draft: run the token with
+`passes` of the 3 loop passes (core is 12 of 24 layers, so 1 pass is 24 of 48
+layer applications, 2 passes 36), draft `k` tokens, verify `x, d0..d(k-1)` in one
+full-depth batched forward, keep the longest agreeing prefix plus the full model's
+own next token. State: a snapshot per round (per application the rows pushed and
+the four conv histories), restored after the draft and again, with a replay of the
+accepted prefix, after a partial accept. Exact on the host path: 96 greedy tokens
+on the tiny looped fixture are token-identical to plain decode for k,passes in
+(1,1) (2,1) (3,2) (4,1) (7,2) (`loop_spec_is_token_identical_to_greedy_host`, which
+also drives many replays). On the card the verifier is the batched fp16-activation
+forward, the plain path the one-row step, and they round differently: teacher-forced
+the two disagree on the argmax at 4 of 128 positions, so a spec stream leaves the
+plain greedy stream at the first near-tie (byte 157 of 160 tokens of chat text).
+
+Interleaved, one session, IQ2_XXS, 96 decode tokens (64 at 16k), `ppl_corpus.txt`,
+`WEAVER_LOOP_PF_AHEAD=0` for all rows (the chunk path's read-ahead of all 128
+experts is a loss for 2-row batches):
+
+| context | plain tok/s | spec 1,1 (accept, tok/round) | spec 3,1 | spec 2,2 |
+|---|---|---|---|---|
+| 96 | 28.8 / 28.5 | 10.6 / 10.9 (0.70, 1.70) | 9.1 (0.54, 2.61) | 10.7 (0.67, 2.33) |
+| 4096 | 18.1 / 19.6 | 9.0 / 9.0 (0.78, 1.78) | 4.4 (0.61, 2.82) | 8.0 (0.70, 2.40) |
+| 16384 | 15.1 / 15.6 | 6.3 / 6.4 (0.59, 1.59) | | |
+| chat prompt, 160 tok | 24.0 / 23.9 | 6.8 / 9.6 (0.70, 1.69) | 5.6 / 8.3 (0.50, 2.50) | |
+
+(The chat rows ran while another job shared the card; plain is unaffected.) Why it
+loses, from the per-round timers: a draft token costs 0.5-0.75 of a step (24 or 36
+of 48 applications; 25 ms at 1 pass), acceptance is 0.5-0.8, and the **2-row verify
+costs 125-145 ms, 4 steps**, not the 1.0-1.3 a launch-bound decode would leave
+room for. `forward_chunk_dev` is built for thousands of rows (per call it flushes its buffer pool,
+re-uploads the histories, downloads router scores every layer; with fine timers the
+grouped-expert stage alone is ~38 ms of a 2-row call, as much as a whole device step).
+Even
+with a free verify the arithmetic does not close: a round of draft 0.5 + verify 1.0
++ 0.3-0.4 replay buys 1.6-1.8 tokens for 1.8-1.9 steps, i.e. no gain at k=1, and
+longer k cut acceptance (0.54 at k=3). What could still win is not a tuning of this:
+a multi-row **device step** (GEMV kernels taking 2-4 rows, one launch set), which
+makes the verify cost ~1.2 steps, plus the draft taken from the early-exit logits of
+the previous verify's pass-1 state (tail layers only, ~0.14 step, no separate draft
+pass), plus keeping the conv histories of every verified row so a partial accept
+needs no replay. That bound is ~1.2x at best at 0.6-0.7 acceptance and does not
+justify the rewrite of `devstep.rs`; recorded, not built. Teacher-forced draft
+agreement with the full model's next token (chat text): 1 pass 0.57, 2 passes 0.66
+(repetitive corpus text: 0.70, 0.85).
+
 
 Runs text-only from the released checkpoint (NVFP4/MXFP8 experts carried as
 stored), exact against an independent f32 reference (`bench/ref_inkling2.py`).

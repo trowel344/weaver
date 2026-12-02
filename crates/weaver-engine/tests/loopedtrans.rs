@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use weaver_engine::loopedtrans::{LoopConfig, LoopModel};
+use weaver_engine::loopedtrans::{self, LoopConfig, LoopModel};
 
 fn read_ref(path: &Path) -> Option<(usize, usize, Vec<f32>)> {
     let b = std::fs::read(path).ok()?;
@@ -124,6 +124,41 @@ fn depth_mixed_matches_reference() {
 #[test]
 fn looped_depth_mixed_matches_reference() {
     check("tiny-inkling2-loop");
+}
+
+/// Loop self-speculation (draft with fewer passes, verify at full depth) must
+/// emit exactly the tokens plain greedy decode does. Host path: the verifier's
+/// batched forward and the one-row step are the same code, so the match is exact.
+#[test]
+fn loop_spec_is_token_identical_to_greedy_host() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/hf/tiny-inkling2-loop");
+    if !dir.join("config.json").is_file() {
+        eprintln!("SKIP: no tiny-inkling2-loop fixture");
+        return;
+    }
+    let m = LoopModel::load_opts(&dir, false).expect("load");
+    let u = m.cfg.unpadded_vocab;
+    let argmax = |l: &[f32]| l[..u].iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+    let prompt: Vec<u32> = ids().into_iter().take(9).collect();
+    let n = 96;
+    let ctx = prompt.len() + n + 16;
+    let mut st = m.new_state(ctx);
+    let mut last = m.forward(&mut st, &prompt, false).expect("prefill").pop().expect("scores");
+    let mut plain = Vec::new();
+    for _ in 0..n {
+        let t = argmax(&last);
+        plain.push(t);
+        last = m.step(&mut st, t, true).expect("step").expect("scores");
+    }
+    for (k, passes) in [(1, 1), (2, 1), (3, 2), (4, 1), (7, 2)] {
+        let mut st = m.new_state(ctx);
+        let last = m.forward(&mut st, &prompt, false).expect("prefill").pop().expect("scores");
+        let mut sd = loopedtrans::SpecDecoder::new(&m, &last, k, passes);
+        let got: Vec<u32> = (0..n).map(|_| sd.pull(&m, &mut st).expect("spec")).collect();
+        assert_eq!(got, plain, "k={k} draft passes={passes}: speculative stream differs from greedy");
+        assert!(sd.stats.rounds > 0 && sd.stats.drafted > 0);
+        eprintln!("spec k={k} passes={passes}: accept {:.2}, {:.2} tokens/round, {} replays", sd.stats.accept_rate(), sd.stats.per_round(), sd.stats.replays);
+    }
 }
 
 #[test]
