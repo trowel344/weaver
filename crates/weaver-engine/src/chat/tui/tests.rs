@@ -188,8 +188,8 @@ fn a_frame_is_one_clean_column() {
     assert!(all.contains("▏ it takes a minute"), "{all}");
     assert!(all.contains("docs https://x.dev"), "{all}");
     assert!(all.contains("cargo build --release"));
-    // The conversation sits in a window: its edge runs down the left side.
-    assert!(rows[5].contains("▌█"), "{all}");
+    // The conversation sits on the backdrop itself: no window, no edges.
+    assert!(!all.contains("▌█") && !all.contains('▖') && !all.contains('▘'), "{all}");
     // The composer is inside the window: the same arrow, on the same column.
     assert!(all.lines().any(|r| r.contains("❯ send a message")), "{all}");
     // The header names the tool and the model, with context and build.

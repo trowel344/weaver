@@ -89,8 +89,6 @@ pub(crate) struct Chat {
     pub(crate) streaming_since: Option<Instant>,
     /// When each transcript row first appeared, for the fade-in.
     pub(crate) fade: Vec<Instant>,
-    /// Haptics: the composer lifts on each key.
-    pub(crate) keypulse: Pulse,
 }
 
 #[derive(Clone, Copy)]
@@ -145,7 +143,6 @@ impl Chat {
             show_thinking: true,
             streaming_since: None,
             fade: Vec::new(),
-            keypulse: Pulse::new(180),
         }
     }
 
@@ -160,9 +157,7 @@ impl Chat {
         chat.render(&meta, size.0, size.1, None)?;
 
         loop {
-            let wait = if chat.keypulse.active() {
-                TICK_FAST
-            } else if motion::enabled() {
+            let wait = if motion::enabled() {
                 TICK
             } else {
                 Duration::from_millis(120)
@@ -178,9 +173,6 @@ impl Chat {
                 continue;
             };
 
-            if matches!(key, Key::Char(_) | Key::Backspace | Key::Delete | Key::Enter) {
-                chat.keypulse.fire();
-            }
             match key {
                 Key::CtrlC | Key::CtrlD => return Ok(()),
                 Key::CtrlT => chat.show_thinking = !chat.show_thinking,
@@ -546,7 +538,12 @@ impl Chat {
         let pal = Palette::new();
         let mut c = Canvas::new(w, h, pal);
         if pal.on {
-            c = c.with_field(Field::new(w, h));
+            // The conversation sits on clean black: the dots keep to the
+            // margins outside the reading column.
+            let col = chat_layout(w, h).win;
+            let mut field = Field::new(w, h);
+            field.quiet = Some((col.x.saturating_sub(2), 0, col.x + col.w + 2, h));
+            c = c.with_field(field);
         }
 
         if w < MIN_COLS || h < MIN_ROWS {
@@ -579,10 +576,11 @@ impl Chat {
         let scroll_chip = if scroll > 0 { format!("↑{scroll}  ·  ") } else { String::new() };
         let tail = format!("{scroll_chip}ctx {}  ·  {version}", with_commas(meta.ctx));
         let win = layout.win;
+        let text_x = win.x + 4;
         {
-            let end = win.x + win.w;
+            let end = text_x + layout.page_w;
             let name_max = win.w.saturating_sub(width(&tail) + 14).max(1);
-            let mut row = PaneRow::at(&mut c, 1, win.x, BACKDROP);
+            let mut row = PaneRow::at(&mut c, 1, text_x, BACKDROP);
             row.t(ACCENT_BOLD, "weaver");
             row.t(FAINT, "   ");
             row.t(GRAY, &fit(&meta.name, name_max));
@@ -592,7 +590,6 @@ impl Chat {
         }
 
         let raised_fg = motion::fg(RAISED_RGB);
-        let text_x = win.x + 4;
         let t = motion::clock();
         let visible_rows = end - start;
         for (i, line) in lines[start..end].iter().enumerate() {
@@ -606,7 +603,7 @@ impl Chat {
             let age = now.saturating_duration_since(self.fade[start + i]);
             let alpha = (age.as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0);
             let last = i + 1 == visible_rows && scroll == 0;
-            pane_row(&mut c, win, y, PANEL, BORDER_LIT, |row| {
+            chat_row(&mut c, text_x, y, |row| {
                 if let Some((glyph, w)) = line.cap {
                     row.t(&raised_fg, &glyph.repeat(w));
                     return;
@@ -643,7 +640,7 @@ impl Chat {
                 }
                 if let Some(bw) = line.bubble {
                     row.pad(text_x + bw);
-                    row.set_bg(PANEL);
+                    row.set_bg(BACKDROP);
                 }
                 // The answer being written ends in a softly breathing cursor.
                 if last && self.streaming && line.lead.is_none() && line.bubble.is_none() {
@@ -663,7 +660,7 @@ impl Chat {
             ] {
                 let text = fit(text, col);
                 let x = text_x + col.saturating_sub(super::width(&text)) / 2;
-                pane_row(&mut c, win, mid.saturating_sub(1) + dy, PANEL, BORDER_LIT, |row| {
+                chat_row(&mut c, text_x, mid.saturating_sub(1) + dy, |row| {
                     row.pad(x);
                     row.t(ink, &text);
                 });
@@ -677,15 +674,15 @@ impl Chat {
             .map(|t| t.elapsed().as_millis() / 90)
             .unwrap_or(0) as usize)
             % SPIN.len()];
-        let lift_rgb = mix(RAISED_RGB, (46, 48, 54), self.keypulse.level());
+        let lift_rgb = RAISED_RGB;
         let lift = motion::bg(lift_rgb);
         let bar_w = layout.page_w;
         for (y, glyph) in [(layout.input_y - 1, "▄"), (layout.input_y + 1, "▀")] {
-            pane_row(&mut c, win, y, PANEL, BORDER_LIT, |row| {
+            chat_row(&mut c, text_x, y, |row| {
                 row.t(&motion::fg(lift_rgb), &glyph.repeat(bar_w));
             });
         }
-        pane_row(&mut c, win, layout.input_y, PANEL, BORDER_LIT, |row| {
+        chat_row(&mut c, text_x, layout.input_y, |row| {
             row.set_bg(&lift);
             row.t(ACCENT_BOLD, " ❯ ");
             if self.streaming {
@@ -728,9 +725,8 @@ impl Chat {
                 row.t(FAINT, hint);
             }
             row.pad(text_x + bar_w);
-            row.set_bg(PANEL);
+            row.set_bg(BACKDROP);
         });
-        fill_body(&mut c, win, PANEL, BORDER_LIT);
 
         // Footer: the keys, under the window. Each turn's numbers now sit
         // under its own reply.
@@ -742,10 +738,23 @@ impl Chat {
             "↑↓ scroll  ·  /help  ·  ctrl-c quit"
         };
         {
-            let mut row = PaneRow::at(&mut c, layout.footer_y, win.x, BACKDROP);
+            let mut row = PaneRow::at(&mut c, layout.footer_y, text_x, BACKDROP);
             row.t(FAINT, &fit(hint, win.w));
         }
 
         Ok(c)
     }
+}
+
+/// One row of the conversation, drawn straight onto the backdrop from the
+/// text column: no window, no edges, just the text on black.
+fn chat_row<F>(c: &mut Canvas, x: usize, y: usize, f: F)
+where
+    F: FnOnce(&mut PaneRow),
+{
+    if y >= c.h {
+        return;
+    }
+    let mut row = PaneRow::at(c, y, x, BACKDROP);
+    f(&mut row);
 }
