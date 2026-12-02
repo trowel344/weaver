@@ -472,3 +472,22 @@ fn checkpoint_size_follows_symlinks() {
     assert_eq!(dir_bytes(&snap), 4096);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_gguf_download_is_listed_and_explains_itself() {
+    // The Hugging Face cache layout of a `*-GGUF` repository: a snapshot that
+    // holds only the .gguf file, no config.json.
+    let root = std::env::temp_dir().join(format!("weaver-gguf-{}", std::process::id()));
+    let snap = root.join("models--unsloth--Inkling-2-Mini-GGUF/snapshots/abc123");
+    fs::create_dir_all(&snap).unwrap();
+    fs::write(snap.join("Inkling-2-Mini-UD-IQ2_XXS.gguf"), b"GGUF").unwrap();
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    scan_root(&root, 4, &mut out, &mut seen);
+    assert_eq!(out.len(), 1, "the GGUF file is listed, not skipped");
+    let e = &out[0];
+    assert_eq!(e.name, "Inkling-2-Mini · UD-IQ2_XXS");
+    assert!(e.gguf && e.tag().0 == "GGUF");
+    let why = e.info.as_ref().err().expect("a GGUF entry cannot load");
+    assert!(why.contains("safetensors") && why.contains("weaver pull") && why.contains("Inkling-2-Mini"), "{why}");
+    let _ = fs::remove_dir_all(&root);
+}

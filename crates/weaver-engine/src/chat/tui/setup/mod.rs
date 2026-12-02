@@ -823,6 +823,7 @@ impl Setup {
                     packed: None,
                     info: Ok(info),
                     custom: false,
+                    gguf: false,
                 };
                 let custom_index = self.models.iter().position(|m| m.custom);
                 let insert_at = custom_index.unwrap_or(self.models.len());

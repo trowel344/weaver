@@ -26,12 +26,18 @@ pub(crate) struct ModelEntry {
     pub(crate) packed: Option<(PathBuf, PathBuf)>,
     pub(crate) info: Result<ModelInfo, String>,
     pub(crate) custom: bool,
+    /// A GGUF download: listed so it does not silently vanish, but it cannot
+    /// load, and the profile says why and what to get instead.
+    pub(crate) gguf: bool,
 }
 
 impl ModelEntry {
     pub(crate) fn tag(&self) -> (&'static str, &'static str) {
         if self.custom {
             return ("Custom", GRAY);
+        }
+        if self.gguf {
+            return ("GGUF", FAINT);
         }
         if self.packed.is_some() {
             return ("Packed", TEAL);
@@ -127,7 +133,7 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
     // says how many were.
     let before = out.len();
     if !std::env::var("WEAVER_SHOW_ALL").map(|v| v == "1").unwrap_or(false) {
-        out.retain(|e| e.info.is_ok() && !is_test_fixture(&e.path));
+        out.retain(|e| (e.info.is_ok() || e.gguf) && !is_test_fixture(&e.path));
     }
     let hidden = before - out.len();
     let hint = if hidden == 0 {
@@ -144,6 +150,7 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
         packed: None,
         info: Err(hint),
         custom: true,
+        gguf: false,
     });
     out
 }
@@ -174,7 +181,7 @@ pub(crate) fn scan_root(
     if !root.is_dir() {
         return;
     }
-    if push_checkpoint(root, out, seen) || depth == 0 {
+    if push_checkpoint(root, out, seen) || push_gguf(root, out, seen) || depth == 0 {
         return;
     }
 
@@ -237,6 +244,7 @@ pub(crate) fn push_dense(out: &mut Vec<ModelEntry>, seen: &mut HashSet<PathBuf>,
         path,
         packed: None,
         custom: false,
+        gguf: false,
     });
 }
 
@@ -274,6 +282,7 @@ pub(crate) fn push_packed(
         path: dense.clone(),
         packed: Some((dense, experts)),
         custom: false,
+        gguf: false,
     });
 }
 
@@ -469,3 +478,58 @@ pub(crate) fn selected_model(opts: &Opts, models: &[ModelEntry]) -> usize {
 // ---------------------------------------------------------------------------
 // Chat screen
 // ---------------------------------------------------------------------------
+
+/// GGUF files in `dir` (a Hugging Face snapshot of a `*-GGUF` repository, or
+/// any folder holding them), listed as entries that explain themselves. Weaver
+/// reads safetensors; without this, a GGUF download was skipped without a
+/// word and looked like a discovery bug. Each file is listed once, however
+/// many snapshots hold it.
+pub(crate) fn push_gguf(dir: &Path, out: &mut Vec<ModelEntry>, seen: &mut HashSet<PathBuf>) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .collect();
+    if files.is_empty() {
+        return false;
+    }
+    files.sort();
+    // The repository's name, from the HF cache layout `models--org--name`.
+    let repo = dir
+        .ancestors()
+        .find_map(|a| a.file_name()?.to_str()?.strip_prefix("models--").map(str::to_string))
+        .map(|r| r.replacen("--", "/", 1));
+    let base = repo
+        .as_deref()
+        .and_then(|r| r.rsplit('/').next())
+        .map(|n| n.trim_end_matches("-GGUF").trim_end_matches("-gguf").to_string());
+    for file in files {
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let key = PathBuf::from(format!("gguf:{}:{stem}", repo.as_deref().unwrap_or("")));
+        if !seen.insert(key) {
+            continue;
+        }
+        let (name, quant) = match &base {
+            Some(b) if stem.starts_with(b.as_str()) => {
+                (b.clone(), stem[b.len()..].trim_start_matches(['-', '.', '_']).to_string())
+            }
+            _ => (stem.clone(), String::new()),
+        };
+        let name = if quant.is_empty() { name } else { format!("{name} · {quant}") };
+        let original = base.clone().unwrap_or_else(|| "the model".into());
+        out.push(ModelEntry {
+            name,
+            path: file.clone(),
+            packed: None,
+            info: Err(format!(
+                "GGUF is llama.cpp's format; Weaver reads safetensors. Get the original weights (the same model without -GGUF): weaver pull <author>/{original}"
+            )),
+            custom: false,
+            gguf: true,
+        });
+    }
+    true
+}

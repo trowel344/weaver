@@ -15,9 +15,25 @@ impl Setup {
         let entry = self.models.get(self.model_sel);
         let packed = entry.is_some_and(|e| e.packed.is_some());
         let Some(info) = entry.filter(|e| !e.custom).and_then(|e| e.info.as_ref().ok()) else {
-            pane_row(c, r, r.y + 1, PANEL_SOFT, BORDER, |row| {
-                row.t(FAINT, "Pick a checkpoint to see it here.");
-            });
+            // Something that cannot load says why, in full: a GGUF download
+            // names its format and the command that gets usable weights.
+            let why = entry
+                .filter(|e| !e.custom)
+                .and_then(|e| e.info.as_ref().err())
+                .cloned()
+                .unwrap_or_else(|| "Pick a checkpoint to see it here.".into());
+            let mut y = r.y + 1;
+            for (i, part) in why.split(": weaver pull").enumerate() {
+                let (text, ink) = if i == 0 { (part.to_string(), GRAY) } else { (format!("weaver pull{part}"), TEXT) };
+                for line in wrap(&text, inner) {
+                    if y > last {
+                        return;
+                    }
+                    pane_row(c, r, y, PANEL_SOFT, BORDER, |row| row.t(ink, &line));
+                    y += 1;
+                }
+                y += 1;
+            }
             return;
         };
         let moe = info.arch.starts_with("MoE");
