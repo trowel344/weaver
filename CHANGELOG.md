@@ -9,6 +9,8 @@ what actually passes.
 
 ### Added
 
+- **Inkling experts run as the GGUF's own blocks.** `weaver import` of an `inkling2_loop` GGUF whose experts are IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q2_0 / NVFP4 no longer re-packs them to int3: `loopedtrans_pack --native` copies the quantized rows (7.25 GB against 10.7 GB) and new CUDA kernels decode them in the dot product (relative error against the host decoders about 1e-6). Decode on the 8 GB card: 10.5 -> 17.0 tok/s at 96 tokens, 6.5 -> 13.3 at 4k; NLL 2.0458 -> 2.0446. See GOALS.md, 2026-12-02.
+
 - **GGUF models.** `weaver pull org/name-GGUF:QUANT` downloads one GGUF file (without
   `:QUANT` it lists the files and sizes), and `weaver import FILE.gguf` makes any GGUF
   on disk runnable; both put the result in the model list. A dense model is imported in
@@ -65,6 +67,8 @@ what actually passes.
 ## [0.3.0] — 2026-12-02
 
 ### Added
+
+- **Inkling experts run as the GGUF's own blocks.** `weaver import` of an `inkling2_loop` GGUF whose experts are IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q2_0 / NVFP4 no longer re-packs them to int3: `loopedtrans_pack --native` copies the quantized rows (7.25 GB against 10.7 GB) and new CUDA kernels decode them in the dot product (relative error against the host decoders about 1e-6). Decode on the 8 GB card: 10.5 -> 17.0 tok/s at 96 tokens, 6.5 -> 13.3 at 4k; NLL 2.0458 -> 2.0446. See GOALS.md, 2026-12-02.
 
 - **One-line install.** `install.sh` (`curl -fsSL …/install.sh | sh`) picks the CUDA
   or CPU build from `nvidia-smi`, checks the archive's SHA-256, and installs `weaver`
@@ -236,6 +240,8 @@ The first published release. `0.1.0` was the internal v1 baseline (a paged
 release paperwork. The single release check is `bench/gate.sh`.
 
 ### Added
+
+- **Inkling experts run as the GGUF's own blocks.** `weaver import` of an `inkling2_loop` GGUF whose experts are IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q2_0 / NVFP4 no longer re-packs them to int3: `loopedtrans_pack --native` copies the quantized rows (7.25 GB against 10.7 GB) and new CUDA kernels decode them in the dot product (relative error against the host decoders about 1e-6). Decode on the 8 GB card: 10.5 -> 17.0 tok/s at 96 tokens, 6.5 -> 13.3 at 4k; NLL 2.0458 -> 2.0446. See GOALS.md, 2026-12-02.
 
 - **v2 device-resident decode.** Expert sets staged into VRAM, an 8-bit KV cache
   in VRAM, and a GPU prefill path. A 35B hybrid runs 131k tokens end to end,

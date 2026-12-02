@@ -13,6 +13,9 @@
 //! `config.json`, `tokenizer.json`, the chat template and a `model.safetensors`
 //! of the dense tensors (plus expert stubs), and `<dir>-q3.bin` / `<dir>-q3.json`
 //! the int3 experts, so `<dir>` loads like the checkpoint it came from.
+//! With `--native` (what `weaver import` passes) the experts are the GGUF's own
+//! quantized blocks, `<dir>-nat.bin` / `.json`, run as they are on the card; a type
+//! without a kernel falls back to int3. `--native-only` writes just that container.
 //! `--check` writes nothing: it compares the GGUF-derived tensors with a
 //! checkpoint's.
 //!

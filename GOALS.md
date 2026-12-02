@@ -1656,3 +1656,71 @@ speed within 0.2%.) k=2 does not win at long context: its 3-row verify is a pair
 single (about 2 steps) and the batched GEMV costs 2.3-2.5x one row at n=4, which this
 change does not touch. k=1 stays the recommendation; at 90k it went from +6.5% to
 +15% on the 9B.
+
+### 2026-12-02: Inkling experts run as the GGUF's own blocks: decode 10.5 -> 17.0 tok/s at 96, 6.5 -> 13.3 at 4k
+
+`gguf_import` used to dequantize the GGUF's experts (1.6-2.6 bits per weight) and
+re-pack them to int3 (3.5 MB a blob, 10.7 GB). `loopedtrans_pack --gguf F --out D --native`
+now writes the GGUF's quantized rows as they are (`D-nat.bin` / `D-nat.json`, 7.25 GB;
+gate/up rows interleaved at pack time, the per-expert `.scale` folded into a per-blob
+scalar, a 256-byte header naming the ggml type of each matrix), and the engine runs them:
+`nat_gemv_kernel` (decode) and `nat_tc_kernel` (grouped, tensor cores) in `bench/weaver_gpu.cu`,
+codebooks from `bench/weaver_gpu_nat_tables.cuh` (copied from `weaver_model::gguf`). Types:
+IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0, NVFP4. A GGUF with another expert type
+falls back to int3. `WEAVER_LOOP_NATIVE=0` turns the native container off for A/B.
+
+Blob sizes per layer (a layer's experts share a type; the file mixes them):
+
+| layers | gate_up / down | MiB per expert |
+|---|---|---|
+| 0-4, 6 | IQ1_S / Q2_0 | 1.701 |
+| 7, 12, 13, 14 | IQ2_XXS / Q2_0 | 2.017 |
+| 10, 15, 22 | IQ2_XS / Q2_0 | 2.176 |
+| 16, 20, 21, 23 | IQ2_S / Q2_0 | 2.334 |
+| 5, 8, 18 | IQ2_XXS / NVFP4 | 2.729 |
+| 9, 11, 17 | IQ2_XS / NVFP4 | 2.887 |
+| 19 | IQ2_S / NVFP4 | 3.046 |
+
+Mean 2.25 MiB against int3's 3.5. Slots are not one size: the cache keeps one pool per
+distinct blob size (7), each sized by its share of the bytes, so every expert has the same
+chance of being resident. `cudaMalloc` hands out 2 MiB granules (a 2.1 MiB request takes 4, measured), so
+native slots are carved 16 to an allocation; the int3 baseline keeps one allocation a slot
+(it would gain about 14% slots from carving too; not applied, to keep the baseline as it was).
+
+Kernel exactness, device against `weaver_model::gguf::dequantize` x activations, relative to the
+largest output (decode kernel; random blocks in every position, 3 experts, and the real file):
+
+| type | decode kernel | grouped (fp16 tensor cores) |
+|---|---|---|
+| IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, Q2_0, NVFP4 | 4e-7 .. 1.1e-6 | 3e-4 .. 1.2e-3 |
+
+On the real file, every layer (7 type pairs, one expert each, with the model's gate and up caps):
+1.1e-6 .. 2.0e-6, and the blob's matrices equal `GgufModel::expert_matrix` (de-interleave and
+`.scale` included) to 1e-6. IQ3_XXS and IQ3_S are not in this file; they are checked on random
+blocks only. Tests: `native_decode_matches_host_every_type`, `native_grouped_matches_host_every_type`,
+`native_real_gguf_layers` (`WEAVER_TEST_GGUF=<file>`).
+
+Interleaved A/B, one session, int3 repack against native, Inkling-2-Mini-UD-IQ2_XXS, 64 generated
+tokens, `--ctx N+512`:
+
+| prompt | arm | decode tok/s (2 runs) | slots | misses/token | MB/token |
+|---|---|---|---|---|---|
+| 96 | int3 | 10.19, 10.89 | 1620 | 12.4 | 43.2 |
+| 96 | native | 17.08, 16.89 | 2386 | 2.9 | 6.4 |
+| 4096 | int3 | 6.37, 6.69 | 1515 | 29.9 | 104.0 |
+| 4096 | native | 13.28, 13.33 | 2232 | 13.3 | 29.8 |
+
+Prefill is not the point here (96 tokens: 15.5, 17.6 against 30.8, 30.3 tok/s, which is load time;
+4096: 67.7, 51.1 against 49.1, 67.6, inside the box's noise: the `rest` stage swings 35 to 53 s
+between identical runs). Native grouped GEMM runs on the tensor cores with fp16 weights that carry
+their block scales; it is not tuned.
+
+Quality, NLL over 511 scored tokens of the corpus: int3 repack 2.045841 (ppl 7.7357), native
+2.044632 (ppl 7.7263). Native is 0.12% lower perplexity: removing the second rounding does not
+hurt, and it is not a measurable gain either (one 511-token sample).
+
+Left: native expert hit rate at 4k is 88.8% (45376 / 5720) with 2232 of 3072 slots; the pinned
+host-RAM tier another agent is building would take the remaining 686 experts (about 1.5 GB) at 96 tokens, 840 (1.9 GB) at 4k, and is
+blob-size agnostic (it holds `Vec<u8>` blobs), so it needs nothing from this format. The grouped
+kernel's weight decode is repeated for every 32-token tile; caching decoded fp16 tiles would help
+long prefill. The int3 carving above is a free 14% for the int3 path.
