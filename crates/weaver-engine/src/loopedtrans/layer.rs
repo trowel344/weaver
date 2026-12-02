@@ -292,15 +292,26 @@ impl Controller {
             return self.apply(dest, msg);
         }
         let d = dest.len() / n;
-        let mut cat = Vec::with_capacity(2 * n * d);
-        for t in 0..n {
-            cat.extend(rms(&dest[t * d..(t + 1) * d], None, 1e-6));
-            cat.extend(rms(&msg[t * d..(t + 1) * d], None, 1e-6));
-        }
+        let mut ft = std::time::Instant::now();
+        let mut cat = vec![0.0f32; 2 * n * d];
+        par_rows(&mut cat, 2 * d, |t, o| {
+            o[..d].copy_from_slice(&rms(&dest[t * d..(t + 1) * d], None, 1e-6));
+            o[d..].copy_from_slice(&rms(&msg[t * d..(t + 1) * d], None, 1e-6));
+        });
+        fine_add(14, &mut ft);
         let h = self.down.mm(&cat, n);
         let g = self.gain.mm(&h, n);
         let f = self.forget.mm(&h, n);
-        (0..n * d).map(|i| (1.0 - f[i].tanh()) * dest[i] + g[i].tanh() * msg[i]).collect()
+        fine_add(15, &mut ft);
+        let mut r = vec![0.0f32; n * d];
+        par_rows(&mut r, d, |t, o| {
+            for (j, v) in o.iter_mut().enumerate() {
+                let i = t * d + j;
+                *v = (1.0 - f[i].tanh()) * dest[i] + g[i].tanh() * msg[i];
+            }
+        });
+        fine_add(14, &mut ft);
+        r
     }
 
     fn apply(&self, dest: &[f32], msg: &[f32]) -> Vec<f32> {

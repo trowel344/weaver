@@ -132,3 +132,22 @@ pub(crate) fn prof_add(i: usize, t: std::time::Instant) {
 pub(crate) fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
+
+/// Fine prefill timers (nanoseconds), see [`FINE_NAMES`]. Only filled when
+/// `WEAVER_LOOP_FINE=1` (it adds nothing otherwise but an atomic load).
+pub(crate) static FINE: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+pub const FINE_NAMES: [&str; 16] = ["mix_attn", "msg+ctrl", "norm", "proj", "kvconv", "clip", "attn_core", "wo+gate", "attn_conv", "mix_mlp", "router+topk", "moe_run", "mlp_conv", "residual", "ctrl_host", "ctrl_gemm"];
+pub fn fine_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WEAVER_LOOP_FINE").is_ok_and(|v| v == "1"))
+}
+pub fn fine() -> Vec<(&'static str, f64)> {
+    FINE_NAMES.iter().zip(&FINE).map(|(n, a)| (*n, a.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)).collect()
+}
+pub(crate) fn fine_add(i: usize, t: &mut std::time::Instant) {
+    if fine_on() {
+        crate::gpu::pf_sync();
+        FINE[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    *t = std::time::Instant::now();
+}

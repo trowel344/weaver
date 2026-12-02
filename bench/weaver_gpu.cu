@@ -8001,3 +8001,407 @@ int wg_loop_kv_put(void *dst, const uint8_t *src, size_t bytes) {
 }
 
 }  // extern "C"
+
+// ============================================================================
+// Inkling 2 prefill on the card, device-resident (wg_pf_*)
+// ============================================================================
+//
+// A prefill chunk used to bounce between host and card at every op: the depth
+// mixture, the controllers, the convolutions, the L2 clips and the residual
+// adds ran on the CPU over n x 2304 floats, once per layer application, and
+// were the bulk of the time. These entry points take *device* buffers (floats,
+// row-major, one row per token) and launch on the compute stream without
+// synchronising (except the explicit copies out), so a whole layer application
+// is a train of launches. Every kernel mirrors its host counterpart in
+// loopedtrans/{kv,layer,model}.rs operation for operation.
+
+#define PF_MAXSRC 12
+
+struct PfSrcs {
+    const float *p[PF_MAXSRC];
+};
+
+static int pf_rc(void) { return cudaGetLastError() == cudaSuccess ? 0 : -1; }
+
+// One block per row: score each source (blocks, then the partial) against each
+// of `nq` queries on its RMS-normalised row, softmax, and mix.
+__global__ __launch_bounds__(256) void pf_mix_kernel(PfSrcs sr, int S, const float *qs, int nq, int normalize, int n,
+                                                     int d, float *out) {
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float acc[PF_MAXSRC * 5];
+#pragma unroll
+    for (int j = 0; j < PF_MAXSRC * 5; j++) acc[j] = 0.f;
+    for (int i = tid; i < d; i += 256) {
+#pragma unroll
+        for (int s = 0; s < PF_MAXSRC; s++) {
+            if (s < S) {
+                const float x = sr.p[s][(size_t)t * d + i];
+                acc[s * 5] += x * x;
+#pragma unroll
+                for (int k = 0; k < 4; k++)
+                    if (k < nq) acc[s * 5 + 1 + k] += x * qs[(size_t)k * d + i];
+            }
+        }
+    }
+    __shared__ float red[8][PF_MAXSRC * 5];
+#pragma unroll
+    for (int j = 0; j < PF_MAXSRC * 5; j++) {
+        float v = acc[j];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) red[warp][j] = v;
+    }
+    __syncthreads();
+    __shared__ float tot[PF_MAXSRC * 5];
+    if (tid < PF_MAXSRC * 5) {
+        float v = 0.f;
+        for (int w = 0; w < 8; w++) v += red[w][tid];
+        tot[tid] = v;
+    }
+    __syncthreads();
+    __shared__ float wgt[4][PF_MAXSRC];
+    __shared__ float inv[PF_MAXSRC];
+    if (tid == 0) {
+        for (int s = 0; s < S; s++) inv[s] = 1.0f / sqrtf(tot[s * 5] / (float)d + 1e-6f);
+        const float isq = 1.0f / sqrtf((float)d);
+        for (int k = 0; k < nq; k++) {
+            float m = -INFINITY;
+            for (int s = 0; s < S; s++) {
+                float v = tot[s * 5 + 1 + k] * inv[s] * isq;
+                wgt[k][s] = v;
+                m = fmaxf(m, v);
+            }
+            float z = 0.f;
+            for (int s = 0; s < S; s++) {
+                float e = expf(wgt[k][s] - m);
+                wgt[k][s] = e;
+                z += e;
+            }
+            for (int s = 0; s < S; s++) wgt[k][s] /= z;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < d; i += 256) {
+        for (int k = 0; k < nq; k++) {
+            float o = 0.f;
+            for (int s = 0; s < S; s++) {
+                const float x = sr.p[s][(size_t)t * d + i];
+                o += wgt[k][s] * (normalize ? x * inv[s] : x);
+            }
+            out[((size_t)k * n + t) * d + i] = o;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void pf_rms_kernel(const float *x, long ldx, float *out, long ldo, const float *w,
+                                                     int d, float eps) {
+    const int t = blockIdx.x;
+    const float *xr = x + (long)t * ldx;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < d; i += 256) ss += xr[i] * xr[i];
+    __shared__ float red[8];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float tot = 0.f;
+    for (int i = 0; i < 8; i++) tot += red[i];
+    const float inv = 1.0f / sqrtf(tot / (float)d + eps);
+    float *o = out + (long)t * ldo;
+    for (int i = threadIdx.x; i < d; i += 256) o[i] = w ? xr[i] * inv * w[i] : xr[i] * inv;
+}
+
+__global__ void pf_ctrl_tail_kernel(const float *dest, const float *msg, const float *g, const float *f, float *out,
+                                    long cnt) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cnt) out[i] = (1.0f - tanhf(f[i])) * dest[i] + tanhf(g[i]) * msg[i];
+}
+
+__global__ void pf_add_kernel(const float *a, const float *b, float *out, long cnt) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cnt) out[i] = a[i] + b[i];
+}
+
+__global__ void pf_gate_kernel(float *ctx, const float *gate, long cnt) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cnt) ctx[i] *= 1.0f / (1.0f + expf(-gate[i]));
+}
+
+// Width-W causal convolutions over [history ++ x]. Static taps (`gen` NULL):
+// w[c * W + j], oldest tap first. Dynamic taps: static_w[lag * C + c] plus the
+// per-head generated coefficient.
+__global__ void pf_conv_kernel(const float *x, const float *hist, const float *w, const float *gen, int C, int W,
+                               int heads, int n, float *out) {
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n * C) return;
+    const int t = (int)(idx / C), i = (int)(idx % C), h = W - 1;
+    float f = 0.f, scale;
+    if (!gen) {
+        for (int j = 0; j < W; j++) {
+            const int e = t + j;
+            const float v = e < h ? hist[(long)e * C + i] : x[(long)(e - h) * C + i];
+            f += w[i * W + j] * v;
+        }
+        scale = 1.0f / sqrtf((float)(W + 1));
+    } else {
+        const int per = C / heads, hd = i / per, gw = heads * W;
+        for (int l = 0; l < W; l++) {
+            const int e = h + t - l;
+            const float v = e < h ? hist[(long)e * C + i] : x[(long)(e - h) * C + i];
+            f += v * (w[l * C + i] + gen[(long)t * gw + hd * W + l]);
+        }
+        scale = 1.0f / sqrtf((float)(2 * W + 1));
+    }
+    out[idx] = (x[idx] + f) * scale;
+}
+
+// The last W-1 rows of [history ++ x].
+__global__ void pf_hist_kernel(const float *hist, const float *x, int n, int C, int W, float *nh) {
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int h = W - 1;
+    if (idx >= (long)h * C) return;
+    const int r = (int)(idx / C), i = (int)(idx % C), e = n + r;
+    nh[idx] = e < h ? hist[(long)e * C + i] : x[(long)(e - h) * C + i];
+}
+
+// Per-vector ops, one warp each, over x[n][nvec][vlen]. mode 0: scale by the
+// optional per-channel `scale`, clip to L2 norm `thr`, multiply by tau (the
+// length scaling of full layers when `tau_on`). mode 1: RMS-normalise.
+__global__ void pf_vec_kernel(float *x, int nvec, int vlen, const float *scale, float thr, int mode, int tau_on, int p0,
+                              float log_alpha, float log_floor, float eps, long total) {
+    const long wid = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (wid >= total) return;
+    const int t = (int)(wid / nvec), v = (int)(wid % nvec);
+    float *p = x + wid * vlen;
+    float ss = 0.f;
+    for (int i = lane; i < vlen; i += 32) {
+        float a = p[i];
+        if (mode == 0 && scale) a *= scale[v * vlen + i];
+        ss += a * a;
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    float f;
+    if (mode == 0) {
+        float tau = 1.0f;
+        if (tau_on) {
+            float r = ((float)(p0 + t) + 1.0f) / log_floor;
+            tau = 1.0f + log_alpha * logf(fmaxf(r, 1.0f));
+        }
+        f = fminf(thr / (sqrtf(ss) + 1e-6f), 1.0f) * tau;
+    } else {
+        f = 1.0f / sqrtf(ss / (float)vlen + eps);
+    }
+    for (int i = lane; i < vlen; i += 32) {
+        float a = p[i];
+        if (mode == 0 && scale) a *= scale[v * vlen + i];
+        p[i] = a * f;
+    }
+}
+
+__global__ void pf_kv_put_f16_kernel(const float *k, const float *v, __half *dk, __half *dv, int n, int kv, long slot0,
+                                     int cap) {
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n * kv) return;
+    const int t = (int)(idx / kv), i = (int)(idx % kv);
+    const long slot = (slot0 + t) % cap;
+    dk[slot * kv + i] = __float2half_rn(k[idx]);
+    dv[slot * kv + i] = __float2half_rn(v[idx]);
+}
+
+__device__ void pf_q4_pack(const float *x, unsigned char *blk) {
+    float amax = 0.f;
+    for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(x[j]));
+    const float d = amax / 7.0f;
+    const float inv = d > 0.f ? 1.0f / d : 0.f;
+    for (int j = 0; j < 16; j++) {
+        int a = (int)roundf(x[2 * j] * inv), b = (int)roundf(x[2 * j + 1] * inv);
+        a = min(max(a, -8), 7) + 8;
+        b = min(max(b, -8), 7) + 8;
+        blk[j] = (unsigned char)(a | (b << 4));
+    }
+    *reinterpret_cast<__half *>(blk + 16) = __float2half_rn(d);
+}
+
+__global__ void pf_kv_put_q4_kernel(const float *k, const float *v, unsigned char *dk, unsigned char *dv, int n, int kv,
+                                    long slot0, int cap) {
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int nb = kv / 32;
+    if (idx >= (long)n * nb) return;
+    const int t = (int)(idx / nb), b = (int)(idx % nb);
+    const long slot = (slot0 + t) % cap;
+    const long off = slot * (long)nb * 18 + (long)b * 18;
+    pf_q4_pack(k + (long)t * kv + b * 32, dk + off);
+    pf_q4_pack(v + (long)t * kv + b * 32, dv + off);
+}
+
+static __half *g_pf_xh = NULL;
+static size_t c_pf_xh = 0;
+static float *g_pf_xs = NULL;
+static size_t c_pf_xs = 0;
+
+extern "C" {
+
+int wg_pf_mix(const float *const *srcs, int S, const float *qs, int nq, int normalize, int n, int d, float *out) {
+    if (wg_streams() != 0 || S < 1 || S > PF_MAXSRC || nq < 1 || nq > 4) return -2;
+    PfSrcs sr;
+    for (int i = 0; i < PF_MAXSRC; i++) sr.p[i] = i < S ? srcs[i] : NULL;
+    pf_mix_kernel<<<n, 256, 0, g_stream>>>(sr, S, qs, nq, normalize, n, d, out);
+    return pf_rc();
+}
+
+int wg_pf_rms(const float *x, long ldx, float *out, long ldo, const float *w, int n, int d, float eps) {
+    if (wg_streams() != 0) return -2;
+    pf_rms_kernel<<<n, 256, 0, g_stream>>>(x, ldx, out, ldo, w, d, eps);
+    return pf_rc();
+}
+
+int wg_pf_ctrl_tail(const float *dest, const float *msg, const float *g, const float *f, float *out, long cnt) {
+    if (wg_streams() != 0) return -2;
+    pf_ctrl_tail_kernel<<<(unsigned)((cnt + 255) / 256), 256, 0, g_stream>>>(dest, msg, g, f, out, cnt);
+    return pf_rc();
+}
+
+int wg_pf_add(const float *a, const float *b, float *out, long cnt) {
+    if (wg_streams() != 0) return -2;
+    pf_add_kernel<<<(unsigned)((cnt + 255) / 256), 256, 0, g_stream>>>(a, b, out, cnt);
+    return pf_rc();
+}
+
+int wg_pf_gate(float *ctx, const float *gate, long cnt) {
+    if (wg_streams() != 0) return -2;
+    pf_gate_kernel<<<(unsigned)((cnt + 255) / 256), 256, 0, g_stream>>>(ctx, gate, cnt);
+    return pf_rc();
+}
+
+// `gen` NULL: static taps. `nh` receives the next history (W-1 rows).
+int wg_pf_conv(const float *x, const float *hist, const float *w, const float *gen, int C, int W, int heads, int n,
+               float *out, float *nh) {
+    if (wg_streams() != 0) return -2;
+    pf_conv_kernel<<<(unsigned)(((long)n * C + 255) / 256), 256, 0, g_stream>>>(x, hist, w, gen, C, W, heads, n, out);
+    pf_hist_kernel<<<(unsigned)(((long)(W - 1) * C + 255) / 256), 256, 0, g_stream>>>(hist, x, n, C, W, nh);
+    return pf_rc();
+}
+
+int wg_pf_vec(float *x, int n, int nvec, int vlen, const float *scale, float thr, int mode, int tau_on, int p0,
+              float log_alpha, float log_floor, float eps) {
+    if (wg_streams() != 0) return -2;
+    long total = (long)n * nvec;
+    pf_vec_kernel<<<(unsigned)((total * 32 + 255) / 256), 256, 0, g_stream>>>(x, nvec, vlen, scale, thr, mode, tau_on,
+                                                                              p0, log_alpha, log_floor, eps, total);
+    return pf_rc();
+}
+
+int wg_pf_kv_put(const float *k, const float *v, void *dk, void *dv, int n, int kv, long slot0, int cap, int q4) {
+    if (wg_streams() != 0) return -2;
+    if (q4) {
+        long cnt = (long)n * (kv / 32);
+        pf_kv_put_q4_kernel<<<(unsigned)((cnt + 127) / 128), 128, 0, g_stream>>>(k, v, (unsigned char *)dk,
+                                                                                 (unsigned char *)dv, n, kv, slot0, cap);
+    } else {
+        long cnt = (long)n * kv;
+        pf_kv_put_f16_kernel<<<(unsigned)((cnt + 255) / 256), 256, 0, g_stream>>>(k, v, (__half *)dk, (__half *)dv, n,
+                                                                                 kv, slot0, cap);
+    }
+    return pf_rc();
+}
+
+// fp16 copy of n x cols activations for the GEMMs that follow.
+int wg_pf_xprep(const float *x, int n, int cols) {
+    if (wg_streams() != 0 || n <= 0 || (cols & 31) != 0) return -2;
+    if (loop_grow((void **)&g_pf_xh, &c_pf_xh, (size_t)n * cols * sizeof(__half)) ||
+        loop_grow((void **)&g_pf_xs, &c_pf_xs, (size_t)n * sizeof(float)))
+        return -3;
+    wg_x_prep(n, x, g_pf_xh, g_pf_xs, cols);
+    return pf_rc();
+}
+
+// out[n x rows] = W . x for the activations last given to wg_pf_xprep. kind 0:
+// 4-bit weights (w, scales, log2group); kind 1: bf16 weights mirrored in VRAM.
+int wg_pf_gemm(int kind, const void *w, const float *scales, int rows, int cols, int log2group, int n, float *out) {
+    if (wg_streams() != 0 || !g_pf_xh || (cols & 31) != 0 || (size_t)n * rows > 0x7fffffffu) return -2;
+    if (kind == 0) {
+        const int group = 1 << log2group;
+        if ((group & 31) != 0) return -2;
+        wg_q4_gemm_launch(w, scales, g_pf_xh, g_pf_xs, out, NULL, rows, cols, n, (cols + group - 1) / group, log2group);
+    } else {
+        dim3 grid((unsigned)((rows + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
+        wg_gemm_tc<false><<<grid, 128, 0, g_stream>>>(w, NULL, g_pf_xh, g_pf_xs, out, NULL, rows, cols, n, 0, 0);
+    }
+    return pf_rc();
+}
+
+// wg_loop_attn on device buffers: no copies in or out, no sync.
+int wg_pf_attn(const float *q, const float *r, const float *sink, const void *kc, const void *vc, const float *table,
+               int n, int h, int kvh, int hd, int dr, int ext, int window, int cap, int pos0, int first_kept,
+               float scale, float *ctx, int q4) {
+    if (hd != 128 || ext > LT_PROF || n <= 0 || h % kvh != 0) return -2;
+    if (wg_streams() != 0) return -6;
+    if (g_loop_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_loop_attn_tiled == 1 || window > 0 || n <= 8)) {
+        dim3 grid((n + LT_T_QR - 1) / LT_T_QR, kvh);
+        loop_attn_tiled_kernel<<<grid, 256, 0, g_stream>>>(q, r, sink, (const __half *)kc, (const __half *)vc, table, n,
+                                                           h, kvh, dr, ext, window, cap, pos0, first_kept, scale, ctx,
+                                                           q4);
+    } else {
+        int jobs = n * h;
+        loop_attn_kernel<<<(jobs + LT_AW - 1) / LT_AW, LT_AW * 32, 0, g_stream>>>(
+            q, r, sink, (const __half *)kc, (const __half *)vc, table, n, h, kvh, dr, ext, window, cap, pos0,
+            first_kept, scale, ctx, q4);
+    }
+    return pf_rc();
+}
+
+// wg_loop_rows_begin with the rows already on the card.
+int wg_pf_moe_begin(const float *x_dev, int n, int d, int inter, int k, const int *x_index, const float *wts,
+                    const int *asg) {
+    size_t total = (size_t)n * k;
+    if (wg_reserve((size_t)n * d, (size_t)n * d) != 0) return -1;
+    if (cudaMemcpyAsync(g_x, x_dev, (size_t)n * d * sizeof(float), cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess)
+        return -1;
+    if (loop_grow((void **)&d_loop_idx, &c_loop_idx, total * sizeof(int)) ||
+        loop_grow((void **)&d_loop_asg, &c_loop_asg, total * sizeof(int)) ||
+        loop_grow((void **)&d_loop_wts, &c_loop_wts, total * sizeof(float)) ||
+        loop_grow((void **)&d_loop_rgu, &c_loop_gu, total * 2 * inter * sizeof(float)) ||
+        loop_grow((void **)&d_loop_ract, &c_loop_act, total * inter * sizeof(float)) ||
+        loop_grow((void **)&d_loop_ry, &c_loop_y, total * d * sizeof(float)))
+        return -1;
+    if (cudaMemcpyAsync(d_loop_idx, x_index, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_loop_asg, asg, total * sizeof(int), cudaMemcpyHostToDevice, g_stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_loop_wts, wts, total * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess)
+        return -1;
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -1;
+    g_loop_total = (int)total;
+    return 0;
+}
+
+// The combine of wg_loop_rows_end, into a device buffer.
+int wg_pf_moe_end(int n, int k, int d, float *out_dev) {
+    loop_combine_kernel<<<(n * d + 255) / 256, 256, 0, g_stream>>>(n, k, d, d_loop_asg, d_loop_ry, out_dev);
+    return pf_rc();
+}
+
+int wg_pf_copy(void *dst, const void *src, size_t bytes) {
+    if (wg_streams() != 0) return -2;
+    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_stream) == cudaSuccess ? 0 : -1;
+}
+int wg_pf_h2d(void *dst, const void *host, size_t bytes) {
+    if (wg_streams() != 0) return -2;
+    return cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, g_stream) == cudaSuccess ? 0 : -1;
+}
+int wg_pf_d2h(void *host, const void *src, size_t bytes) {
+    if (wg_streams() != 0) return -2;
+    if (cudaMemcpyAsync(host, src, bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
+    return cudaStreamSynchronize(g_stream) == cudaSuccess ? 0 : -1;
+}
+int wg_pf_sync(void) {
+    if (wg_streams() != 0) return -2;
+    return cudaStreamSynchronize(g_stream) == cudaSuccess ? 0 : -1;
+}
+void wg_pf_release(void) {
+    cudaFree(g_pf_xh);
+    cudaFree(g_pf_xs);
+    g_pf_xh = NULL;
+    g_pf_xs = NULL;
+    c_pf_xh = c_pf_xs = 0;
+}
+
+}  // extern "C"
