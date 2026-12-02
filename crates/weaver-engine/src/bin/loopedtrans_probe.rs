@@ -124,7 +124,7 @@ fn main() {
     let mut pos = 0usize;
     let step_chunk = if flag(&args, "--decode") { 1 } else { chunk };
     // Without per-row scores the whole prompt goes in at once: the model groups it layer-major.
-    let feed = if all || step_chunk == 1 { step_chunk } else { ids.len().max(1) };
+    let feed = arg(&args, "--feed").map_or(if all || step_chunk == 1 { step_chunk } else { ids.len().max(1) }, |v| v.parse().unwrap());
     for part in ids.chunks(feed) {
         let rows = m.forward_chunked(&mut st, part, all, step_chunk).expect("forward");
         if all {

@@ -8452,13 +8452,21 @@ static int loop_attn_launch(const float *dq, const float *dr, const float *ds, c
         if (klo < first_kept) klo = first_kept;
         if (klo < 0) klo = 0;
         int span = pos0 + n - klo;
-        int ksplit = (window > 0 || n > 8) ? 1 : (span + 2047) / 2048;
-        if (ksplit > 16) ksplit = 16;
+        // 512 keys a split, at most 64 (was 2048 and 16: 0.73 -> 0.54 ms a layer at 16k,
+        // 2.8 -> 2.0 ms at 64k; the card wants ~190 blocks, not 8 x 8).
+        static int sk = 0, smax = 0;
+        if (!sk) {
+            const char *e = getenv("WEAVER_LOOP_ATTN_SPLIT_KEYS"), *m = getenv("WEAVER_LOOP_ATTN_KSPLIT_MAX");
+            sk = e && atoi(e) > 0 ? atoi(e) : 512;
+            smax = m && atoi(m) > 0 ? atoi(m) : 64;
+        }
+        int ksplit = (window > 0 || n > 8) ? 1 : (span + sk - 1) / sk;
+        if (ksplit > smax) ksplit = smax;
         // `WEAVER_LOOP_ATTN_KSPLIT` pins the split count (1 disables it); it exists
         // so the split path can be A/B'd and compared with the tiled one.
         if (const char *ks = getenv("WEAVER_LOOP_ATTN_KSPLIT")) ksplit = atoi(ks);
         if (ksplit < 1) ksplit = 1;
-        if (ksplit > 16) ksplit = 16;
+        if (ksplit > 128) ksplit = 128;
         if (ksplit > 1 && loop_grow((void **)&d_loop_part, &c_loop_part, (size_t)n * h * ksplit * LT_T_PART * 4) == 0) {
             dim3 gs((n + LT_T_QR - 1) / LT_T_QR, kvh, ksplit);
             loop_attn_split_kernel<<<gs, 256, 0, g_stream>>>(dq, dr, ds, (const __half *)kc,
@@ -9215,7 +9223,7 @@ __device__ __forceinline__ unsigned pf_pack(float lo, float hi) {
 __global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const float *r, const float *sink,
                                                           const __half *kc, const __half *vc, const float *table, int n,
                                                           int h, int kvh, int dr, int ext, int window, int cap,
-                                                          int pos0, int first_kept, float scale, float *ctx) {
+                                                          int pos0, int first_kept, float scale, float *ctx, int q4) {
     __shared__ __align__(16) __half sK[AM_KT][AM_LD];
     __shared__ __align__(16) __half sV[AM_KT][AM_LD];
     __shared__ __align__(16) float sR[AM_QR][3][16];
@@ -9262,9 +9270,26 @@ __global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const 
             int p = k0 + key;
             uint4 kz = make_uint4(0, 0, 0, 0), vz = kz;
             if (p <= pos_last) {
-                size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + c * 8;
-                kz = *reinterpret_cast<const uint4 *>(kc + row);
-                vz = *reinterpret_cast<const uint4 *>(vc + row);
+                if (q4) {
+                    // 4-bit ring: 32-value blocks of 16 nibble bytes + f16 scale; this
+                    // thread's eight values are four bytes of block c >> 2.
+                    const size_t row = (size_t)(p % cap) * (kvh * 4 * LT_Q4B) + (size_t)(kh * 4 + (c >> 2)) * LT_Q4B;
+                    const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
+                    const float kd = loop_q4_scale(kb), vd = loop_q4_scale(vb);
+                    __half2 kh2[4], vh2[4];
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const unsigned kx = kb[(c & 3) * 4 + j], vx = vb[(c & 3) * 4 + j];
+                        kh2[j] = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
+                        vh2[j] = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
+                    }
+                    kz = *reinterpret_cast<uint4 *>(kh2);
+                    vz = *reinterpret_cast<uint4 *>(vh2);
+                } else {
+                    size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + c * 8;
+                    kz = *reinterpret_cast<const uint4 *>(kc + row);
+                    vz = *reinterpret_cast<const uint4 *>(vc + row);
+                }
             }
             *reinterpret_cast<uint4 *>(&sK[key][c * 8]) = kz;
             *reinterpret_cast<uint4 *>(&sV[key][c * 8]) = vz;
@@ -9485,10 +9510,10 @@ int wg_pf_attn(const float *q, const float *r, const float *sink, const void *kc
                float scale, float *ctx, int q4) {
     if (hd != 128 || ext > LT_PROF || n <= 0 || h % kvh != 0) return -2;
     if (wg_streams() != 0) return -6;
-    if (pf_attn_mma_on() && !q4 && h / kvh == 3 && dr == 16 && n > 8) {
+    if (pf_attn_mma_on() && h / kvh == 3 && dr == 16 && n > 8) {
         dim3 grid((n + AM_QR - 1) / AM_QR, kvh);
         pf_attn_mma_kernel<<<grid, 192, 0, g_stream>>>(q, r, sink, (const __half *)kc, (const __half *)vc, table, n, h,
-                                                       kvh, dr, ext, window, cap, pos0, first_kept, scale, ctx);
+                                                       kvh, dr, ext, window, cap, pos0, first_kept, scale, ctx, q4);
         return pf_rc();
     }
     if (g_loop_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_loop_attn_tiled == 1 || window > 0 || n <= 8)) {
