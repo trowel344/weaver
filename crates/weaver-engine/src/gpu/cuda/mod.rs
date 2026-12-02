@@ -124,6 +124,34 @@ pub fn copy_in_async(dst: u64, src: &[u8]) -> bool {
     unsafe { ffi::wg_copy_in_async(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
 }
 
+/// Page-lock `[p, p+bytes)` (a buffer the caller keeps alive until
+/// [`host_unregister`]). Counts against the machine's RAM, not RLIMIT_MEMLOCK.
+pub fn host_register(p: *mut u8, bytes: usize) -> bool {
+    init() && unsafe { ffi::wg_host_register(p, bytes) == 0 }
+}
+
+pub fn host_unregister(p: *mut u8) {
+    unsafe { ffi::wg_host_unregister(p) }
+}
+
+/// Queue a copy from page-locked `src` (see [`host_register`]) into the slot at
+/// `dst`: a straight DMA, no staging. Retire with [`copy_wait`].
+///
+/// # Safety
+/// `src` must stay registered and unmodified until the wait.
+pub unsafe fn copy_in_pinned(dst: u64, src: *const u8, bytes: usize) -> bool {
+    dst != 0 && bytes != 0 && unsafe { ffi::wg_copy_in_direct(dst as *mut u8, src, bytes) == 0 }
+}
+
+/// Queue a copy of the slot at `src` into page-locked `dst`, ordered before any
+/// later queued copy. Retire with [`copy_wait`].
+///
+/// # Safety
+/// `dst` must stay registered and unread until the wait.
+pub unsafe fn copy_out_pinned(dst: *mut u8, src: u64, bytes: usize) -> bool {
+    src != 0 && bytes != 0 && unsafe { ffi::wg_copy_out_async(dst, src as *const u8, bytes) == 0 }
+}
+
 /// Wait for the copies queued by [`copy_in_async`].
 pub fn copy_wait() -> bool {
     unsafe { wg_copy_wait() == 0 }

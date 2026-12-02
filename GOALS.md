@@ -1287,6 +1287,53 @@ GEMM throughput; and steady anonymous RSS is ~4.2 GB (2 GB bf16 embedding + the
 host KV planned for 131k), with the long prefill's transient pushing MemAvailable to
 1.57 GB. Both are the next work on this model.
 
+### 2026-12-02: Inkling decode reads - the page cache was the wall; pinned exclusive RAM tier
+
+**The "drive wall" was the read path, not the drive.** `Q3Store` opened the container
+with plain `File::open`, so every expert miss went through the page cache (the task
+brief said O_DIRECT; the code did not). Raw microbenchmark on the real q3 bin, random
+3.4 MB blobs, ext4 on a Micron 3400 (128 KB max request, 134 extents, scheduler none):
+
+| read | QD1 | QD2 | QD4 | QD8 | QD16 |
+|---|---|---|---|---|---|
+| O_DIRECT, threads of pread | 2.00 GB/s | 3.20 | 3.19 | 3.18 | 2.69 |
+| O_DIRECT, io_uring (raw syscalls) | - | - | 3.20 | - | 3.12 |
+| O_DIRECT, 512 KB sub-reads, 4 / 8 threads | - | - | 2.65 | 3.20 | - |
+| buffered pread | 0.89 | - | 1.43 | - | - |
+
+Ceiling ~3.2 GB/s, reached at QD 2; io_uring and splitting add nothing. So the 1.1 GB/s
+was buffered reads (page-cache copy, 128 KB readahead), and the old "FS serializes
+concurrent reads" was buffered-read behaviour. Q3Store now also opens the file O_DIRECT
+(512-aligned slots go straight into the Vec; `WEAVER_LOOP_Q3_DIRECT=0` to compare).
+
+**Exclusive pinned host-RAM tier** (`RamTier` in `loopedtrans/cache.rs`, replaces the
+pageable inclusive one). Slots in `cudaHostRegister`ed chunks (~128 MiB each, taken only as
+the tier fills, only while MemAvailable stays above 3 GiB + chunk + 256 MiB; top chunks
+are returned when MemAvailable falls under 3 GiB). A VRAM eviction is saved down with an
+async device-to-host copy queued before the refill of that slot on the same stream; a miss
+found in the tier is a direct pinned host-to-device DMA, no read, no staging memcpy.
+Blob-size agnostic (slot = the encoding's blob). Prefetch skips experts the tier holds.
+`WEAVER_LOOP_RAM_TIER_MIB=0` turns it off. cudaHostRegister does not count against
+RLIMIT_MEMLOCK here (limit 2 GB, 4-5 GB pinned fine).
+
+A/B, interleaved, same session, old = tier off and buffered reads (the 56b9492 behaviour),
+new = default; output text identical in every run. Box was shared (load 6-14 from other
+agents' builds), so only runs with matching load are quoted:
+
+| ctx | build | decode | ms/tok | misses/tok | loading (reading + copy) | from RAM | min MemAvailable |
+|---|---|---|---|---|---|---|---|
+| 96 | old | 11.1 / 11.3 tok/s | 90 / 89 | 15.4 | 35.5 (27.8 + 7.6) / 33.8 | 0 | 7.9 / 8.3 GiB |
+| 96 | new | **14.7 / 14.7** | 67.7 / 68.0 | 15.4 | 15.0 (5.1 + 9.9) / 15.1 | 859 of 3167 | 5.7 / 5.7 GiB |
+| 4096 | old | 6.1 / 5.4 | 163 / 186 | 28.8 | 83 (68 + 15) / 108 | 0 | 6.6 / 5.8 GiB |
+| 4096 | new | **11.9** / 5.6 (load 11, CPU-bound, not comparable) | 83.8 / 179 | 28.8 | 22.3 (4.8 + 17.4) | 1761 | 3.16 / 3.11 GiB |
+
+Min MemAvailable is system-wide (other agents included) and stayed above 3 GiB. At 4096
+the tier holds ~4.8 GiB (1450 blobs) and is still filling: it only gets blobs by eviction,
+so hits grow with run length. Left: the copy half (10-17 ms) is the D2H saves plus
+waits; batching the whole layer's misses instead of 8 at a time, and reading disk misses
+straight into free tier slots, would cut it. Not tried: io_uring in the engine (the
+microbenchmark says no gain over QD >= 2 threads).
+
 ### 2026-11-30: the 35B in a real agent loop at ~95k does not warm up
 
 The open question above was whether a served agent session settles above the

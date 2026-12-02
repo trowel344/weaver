@@ -219,8 +219,8 @@ fn main() {
         let rate = hits as f64 / (hits + misses).max(1) as f64;
         println!("vram experts: {slots} slots, hit rate {rate:.3} ({hits} hits, {misses} misses), {:.0} MB uploaded", bytes as f64 / 1e6);
     }
-    if let Some((held, cap, hits)) = m.ram_tier_stats() {
-        println!("ram tier: {hits} hits, {:.0} of {:.0} MiB held", held as f64 / 1048576.0, cap as f64 / 1048576.0);
+    if let Some((held, cap, hits, saves, min_avail)) = m.ram_tier_stats() {
+        println!("ram tier: {hits} hits (served from pinned RAM), {saves} saved from the card, {:.0} of {:.0} MiB held, min MemAvailable seen {:.2} GiB", held as f64 / 1048576.0, cap as f64 / 1048576.0, min_avail as f64 / 1073741824.0);
     }
     if let Some((issued, used, dropped)) = m.prefetch_stats() {
         println!("read-ahead: {issued} issued, {used} used by a miss, {dropped} dropped unused");
