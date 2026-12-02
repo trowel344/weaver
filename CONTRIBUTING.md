@@ -1,7 +1,7 @@
 # Contributing to Weaver
 
-Thanks for looking. Weaver is research software tuned for one machine (see the
-README's Requirements), so the most useful contributions are bug reports with numbers,
+Thanks for looking. Weaver is research software tuned for one machine (see
+the Requirements in docs/USAGE.md), so the most useful contributions are bug reports with numbers,
 and changes that move a measured number in `GOALS.md` without breaking a gate.
 
 ## Setting up

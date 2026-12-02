@@ -1,0 +1,103 @@
+# Benchmarks
+
+Every number here was measured on one machine: RTX 4060 Laptop (8 GiB), 15 GiB RAM, NVMe.
+
+## Against llama.cpp
+
+Same laptop, same model (Ornith-1.5-35B-A3B, a 35B mixture of experts), both at
+4 bits with an 8-bit KV cache. Decode speed after the context has been filled with
+that many tokens:
+
+| context | llama.cpp | Weaver | |
+|---|---|---|---|
+| short prompt | **27.5 tok/s** | 25.1 tok/s | llama.cpp 9% ahead |
+| 32k | 11.7 tok/s | **20.8 tok/s** | **1.8×** |
+| 98k | 8.3 tok/s | **13.6 tok/s** | **1.6×** |
+
+Reading the 98k-token prompt took Weaver 3.8 minutes; llama.cpp spent roughly half an
+hour on its fill (wall clock, so treat it as rough). On a short prompt llama.cpp is
+the faster engine. Once an agent has a real working context, Weaver is.
+
+How it was run, so anyone can check it:
+
+- **llama.cpp** (`llama-bench`, CUDA build): `-ngl 99 -fa 1 -t 6 -ctk q8_0 -ctv q8_0
+  -d <depth> -p 0 -n 64`, Q4_K_M GGUF, the best of two `-ncmoe` splits at each depth
+  (`29` short, `34` at 32k, `37` at 98k; fewer experts on the CPU did not fit).
+- **Weaver**: `bench_a2` with `WEAVER_GPU=1 WEAVER_DENSE_Q4=1 WEAVER_HOST_BF16=1
+  WEAVER_RAM_GIB=auto WEAVER_KV_WIDTH=i8`, the prompt being WikiText-2 (real text,
+  no repeats), 64 tokens generated.
+- One run of each, back to back, each in an 11 GiB memory cgroup. Expect ~10% run to
+  run on this box.
+
+The llama.cpp model is ~22 GB and memory-mapped, so on a 15 GiB machine the
+desktop stalls while it runs. Weaver reads experts with `O_DIRECT` and its RAM tier
+gives memory back when the machine needs it; in these runs the desktop stayed usable
+(observed, not measured).
+
+## What runs here
+
+Measured on the box, one fresh process per run, real prompts, prefill included:
+
+| model | total / active | on disk | decode |
+|---|---|---|---|
+| Qwen2.5-0.5B, dense | 0.5 B | 1.0 G | 97 tok/s |
+| Qwen3.5-4B, dense hybrid | 4.2 B | 8.8 G | 42–46 tok/s |
+| Ornith-1.5-9B, dense hybrid | 9.0 B | 19 G | 46–50 tok/s short, 32–35 at 120k; 58 with `WEAVER_MTP=1` |
+| Qwen3.5-35B-A3B, MoE + GDN | 35 B / 3 B | 25 G | 21 tok/s, 88 % disk-free |
+| Qwen3.5-122B-A10B, MoE | 122 B / 10 B | 79 G packed | see `bench/MODELS.md` |
+
+`bench/MODELS.md` has the whole ladder, the exact commands, and what each row
+proves.
+
+## Gates
+
+`bench/gate.sh` is the single check. It runs the test suite, compares decode speed
+against a torch bf16 baseline, measures **quality** as perplexity against the same model
+in f32, and — when the large checkpoints are present on disk — decodes a 30B MoE and a
+35B hybrid from cold. Gates whose checkpoints are absent print `NOT RUN` and never count
+as a pass. It exits non-zero if any gate fails.
+
+Requires no network and no crates.io access: the workspace has **zero external
+dependencies**. JSON parsing, safetensors reading, byte-level BPE, f16/bf16 conversion,
+and the whole CUDA FFI are hand-written.
+
+### Current state
+
+| gate | result |
+|---|---|
+| A1 — beat torch bf16 on models that fit | **PASS** — 4.06× / 1.78× |
+| B — agree with HF on 8 families | **PASS** — 302 tests, ~3e-7 on fixtures |
+| C — quality within the perplexity bar | **PASS** — 10.0323 vs 9.4014 f32, **+6.7%** against +8% (was +33%) |
+| D — context: 32k without OOM | **PASS** — 0.009% cost for a narrow cache; attention 0.37 ms/layer at 18k |
+| A2 — 30B MoE from disk | **PASS** — 48.0 tok/s at 98.8% disk-free |
+| V3-A — 35B hybrid | **PASS** — 26.2 tok/s at 94.3% disk-free |
+
+The bar is set by GPTQ-class 4-bit (+5.3%). Weaver's dense half is solved with the
+error-compensated quantizer in `crates/weaver-engine/src/gptq_solve.rs`, at group 32
+with 64 calibration windows: +6.7% on Qwen2.5-0.5B, with the token table quantized too
+(the GPTQ anchor leaves it in f32, so this comparison is not flattering to us).
+`bench/QUALITY.md` has the sweep behind the recipe. The CLI reads the same cached
+payload (`WEAVER_DENSE_Q4=1` for `weaver chat`/`serve`, `--dense-payload FILE` for
+`weaver generate`), so a served f32 checkpoint is not silently falling back to
+round-to-nearest.
+
+For a checkpoint that is *already* GPTQ the question does not arise: the rounding its
+author chose is recovered rather than replaced, which took the 30B from 14.4 to
+25.8 tok/s and from 93.5% to 98.8% disk-free.
+
+## Context
+
+The KV cache is the only thing that grows with the context, and at 32k on the 30B it
+was 6.00 GiB of f32 — enough to get the process OOM-killed mid-prefill. The engine
+now sizes the cache against the memory the box actually has and narrows it if it has
+to: on the 30B at 32k it picks `f16` by itself, 6.00 → 3.00 GiB.
+
+That costs almost nothing: **-0.02% perplexity at 16384 tokens**, and the
+disagreement with the wide cache does not grow with the context (KL slope -1.6e-7
+nats/token, r² 0.03). Below ~2k the narrow cache is *slower* — the conversion is not
+amortised against a memory stall, because there is none at that length.
+
+The 35B ran **32768 tokens end to end** on this box with no OOM, keeping `f32` — its
+whole cache is 1.25 GiB, so nothing was traded. What limits a long context now is
+prefill *time*: the 32k prefill took 39 minutes, because the attention scan is
+O(context²) on the host. `bench/CONTEXT32K.md` has the whole story.

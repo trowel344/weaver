@@ -3,3 +3,6 @@ contact_links:
   - name: Security vulnerability
     url: https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
     about: Report it privately through the repository's Security tab (see SECURITY.md).
+  - name: Question or idea
+    url: https://github.com/trowel344/weaver/discussions
+    about: Ask in Discussions; issues are for bugs and concrete improvements.

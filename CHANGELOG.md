@@ -7,6 +7,22 @@ what actually passes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The host-RAM expert tier could starve the machine on a long prompt.** Its arena
+  was allocated zeroed, which commits every page up front (7.25 GiB at once), and its
+  3 GiB headroom was only checked when it was sized. A 98k-token prefill then took the
+  memory the headroom had promised and a capped run was killed. The arena is now a
+  lazy mapping that fills as experts land, and every 32 claims the tier checks
+  `MemAvailable`: under 3 GiB it stops growing and hands its top slots back to the OS
+  (`madvise(MADV_DONTNEED)`), growing again only with 512 MiB to spare. On the 35B at
+  98k tokens free memory now stays at 3.0-3.2 GiB and the run completes at 13.6 tok/s;
+  at 32k the tier settles near 5 GiB instead of 7.6 and decode is 20.8 tok/s.
+
+### Added
+
+- README: a measured comparison against llama.cpp at short, 32k and 98k context.
+
 ## [0.3.0] — 2026-12-02
 
 ### Added
