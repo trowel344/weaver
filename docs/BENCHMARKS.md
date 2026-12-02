@@ -10,11 +10,11 @@ that many tokens:
 
 | context | llama.cpp | Weaver | |
 |---|---|---|---|
-| short prompt | **27.5 tok/s** | 25.1 tok/s | llama.cpp 9% ahead |
-| 32k | 11.7 tok/s | **20.8 tok/s** | **1.8×** |
-| 98k | 8.3 tok/s | **13.6 tok/s** | **1.6×** |
+| short prompt | **27.5 tok/s** | 23.9 tok/s | llama.cpp 15% ahead |
+| 32k | 11.7 tok/s | **20.4 tok/s** | **1.7×** |
+| 98k | 8.3 tok/s | **13.2 tok/s** | **1.6×** |
 
-Reading the 98k-token prompt took Weaver 3.8 minutes; llama.cpp spent roughly half an
+Reading the 98k-token prompt took Weaver 3.7 minutes; llama.cpp spent roughly half an
 hour on its fill (wall clock, so treat it as rough). On a short prompt llama.cpp is
 the faster engine. Once an agent has a real working context, Weaver is.
 
@@ -26,8 +26,9 @@ How it was run, so anyone can check it:
 - **Weaver**: `bench_a2` with `WEAVER_GPU=1 WEAVER_DENSE_Q4=1 WEAVER_HOST_BF16=1
   WEAVER_RAM_GIB=auto WEAVER_KV_WIDTH=i8`, the prompt being WikiText-2 (real text,
   no repeats), 64 tokens generated.
-- One run of each, back to back, each in an 11 GiB memory cgroup. Expect ~10% run to
-  run on this box.
+- llama.cpp: one run per setting. Weaver: the mean of three runs at short and 32k
+  context (23.8-24.4 and 19.8-21.1 tok/s), one at 98k. Each run in an 11 GiB memory
+  cgroup. Expect ~10% run to run on this box.
 
 The llama.cpp model is ~22 GB and memory-mapped, so on a 15 GiB machine the
 desktop stalls while it runs. Weaver reads experts with `O_DIRECT` and its RAM tier

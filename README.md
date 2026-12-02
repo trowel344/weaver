@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="assets/weaver-card.png" alt="Weaver: 1.8× faster than llama.cpp at 32k context" width="100%">
+  <img src="assets/weaver-card.png" alt="Weaver: 1.7× faster than llama.cpp at 32k context" width="100%">
 </p>
 
 # Weaver
 
 Run mixture-of-experts models that are bigger than your RAM and VRAM. Weaver keeps the
 experts a model actually uses in VRAM, streams the rest from your SSD, and hides the
-streaming behind the compute. A 35B model runs on an 8 GB laptop GPU at 25 tok/s,
-and still at 14 tok/s with 98k tokens in context.
+streaming behind the compute. A 35B model runs on an 8 GB laptop GPU at 24 tok/s,
+and still at 13 tok/s with 98k tokens in context.
 
 Rust + CUDA, zero dependencies, Linux.
 
@@ -29,9 +29,9 @@ Same laptop (RTX 4060 8 GB, 15 GB RAM), same 35B model, both at 4 bits:
 
 | context | llama.cpp | Weaver | |
 |---|---|---|---|
-| short prompt | **27.5 tok/s** | 25.1 tok/s | llama.cpp 9% ahead |
-| 32k | 11.7 tok/s | **20.8 tok/s** | **1.8×** |
-| 98k | 8.3 tok/s | **13.6 tok/s** | **1.6×** |
+| short prompt | **27.5 tok/s** | 23.9 tok/s | llama.cpp 15% ahead |
+| 32k | 11.7 tok/s | **20.4 tok/s** | **1.7×** |
+| 98k | 8.3 tok/s | **13.2 tok/s** | **1.6×** |
 
 Short chats favour llama.cpp. Agents with a real working context favour Weaver.
 [How it was measured](docs/BENCHMARKS.md)

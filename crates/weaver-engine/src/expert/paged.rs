@@ -113,6 +113,26 @@ struct RamTier {
     since_check: usize,
     /// Reads `MemAvailable`. `None` turns the guard off (unit tests).
     probe: Option<fn() -> Option<u64>>,
+    /// Slots `0..populated` have been handed to the helper to fault in ahead of
+    /// use. A lazy arena faults ~400 pages the first time a 1.6 MB slot is
+    /// written, and on the decode path that cost 8% on the 35B (24.2 -> 22.3
+    /// tok/s, interleaved A/B); faulting `AHEAD` slots in advance on a helper
+    /// thread takes it off that path. The helper stops while `room` is false.
+    populated: usize,
+    ahead: Option<(std::sync::mpsc::Sender<(usize, usize)>, thread::JoinHandle<()>)>,
+    room_flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+const AHEAD: usize = 64;
+
+impl Drop for RamTier {
+    fn drop(&mut self) {
+        // The helper holds raw addresses into the arena: it must be gone first.
+        if let Some((tx, join)) = self.ahead.take() {
+            drop(tx);
+            let _ = join.join();
+        }
+    }
 }
 
 const CHECK_EVERY: usize = 32;
@@ -131,7 +151,44 @@ impl RamTier {
             room: true,
             since_check: usize::MAX,
             probe: if cfg!(test) { None } else { Some(crate::budget::mem_available_bytes) },
+            populated: 0,
+            ahead: None,
+            room_flag: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    /// Keep `AHEAD` slots beyond `grown` faulted in, on a helper thread.
+    fn prefault(&mut self) {
+        if self.probe.is_none() || !self.room || !self.arena.is_mapped() {
+            return;
+        }
+        if self.populated >= self.grown + AHEAD / 2 || self.populated >= self.cap() {
+            return;
+        }
+        if self.ahead.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+            let room = self.room_flag.clone();
+            let join = thread::Builder::new()
+                .name("weaver-ram-prefault".into())
+                .spawn(move || {
+                    for (addr, len) in rx {
+                        if room.load(std::sync::atomic::Ordering::Relaxed) {
+                            weaver_pager::align::populate_range(addr, len, true);
+                        }
+                    }
+                })
+                .ok();
+            match join {
+                Some(j) => self.ahead = Some((tx, j)),
+                None => return,
+            }
+        }
+        let from = self.populated.max(self.grown);
+        let to = (from + AHEAD).min(self.cap());
+        if let Some((tx, _)) = &self.ahead {
+            let _ = tx.send((self.addr(from) as usize, (to - from) * self.blob));
+        }
+        self.populated = to;
     }
 
     /// Slots that hold memory (handed out at least once).
@@ -145,6 +202,7 @@ impl RamTier {
             return None;
         }
         self.grown += 1;
+        self.prefault();
         Some(self.grown - 1)
     }
 
@@ -161,9 +219,11 @@ impl RamTier {
         let head = crate::budget::RAM_TIER_HEADROOM;
         if avail < head {
             self.room = false;
+            self.room_flag.store(false, std::sync::atomic::Ordering::Relaxed);
             self.shrink((head - avail + SHRINK_SLACK) as usize);
         } else if avail >= head + REGROW_MARGIN {
             self.room = true;
+            self.room_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -183,6 +243,13 @@ impl RamTier {
             self.grown -= 1;
             dropped += 1;
         }
+        // Faulted-in slots beyond the top are memory too. The whole tail, not just
+        // `grown..populated`: a prefault already running when `room` went false
+        // can land after this, and the next shrink must catch it.
+        if self.grown < self.cap() {
+            self.arena.discard(self.grown * self.blob, (self.cap() - self.grown) * self.blob);
+        }
+        self.populated = self.grown;
         dropped
     }
 

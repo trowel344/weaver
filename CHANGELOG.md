@@ -16,8 +16,11 @@ what actually passes.
   lazy mapping that fills as experts land, and every 32 claims the tier checks
   `MemAvailable`: under 3 GiB it stops growing and hands its top slots back to the OS
   (`madvise(MADV_DONTNEED)`), growing again only with 512 MiB to spare. On the 35B at
-  98k tokens free memory now stays at 3.0-3.2 GiB and the run completes at 13.6 tok/s;
-  at 32k the tier settles near 5 GiB instead of 7.6 and decode is 20.8 tok/s.
+  98k tokens free memory now stays above 3.0 GiB and the run completes at 13.2 tok/s;
+  at 32k decode is 20.4 tok/s. A helper thread faults the next 64 slots in ahead of
+  use, so first-touch page faults stay off the decode path: without it the lazy arena
+  cost 8% on a short prompt (24.2 -> 22.3 tok/s), with it 23.9 (interleaved A/B,
+  three rounds). Transparent huge pages were tried and lost (17.9 tok/s).
 
 ### Added
 

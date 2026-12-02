@@ -97,6 +97,14 @@ impl AlignedBuf {
         false
     }
 
+    /// Fault in `off..off + len` now (`MADV_POPULATE_WRITE`, Linux 5.14+), so a
+    /// later write lands on memory that is already mapped. Pages already present
+    /// are left as they are. Returns `false` if the kernel refused or this is not
+    /// a lazy mapping; callers treat it as a hint.
+    pub fn populate(&self, off: usize, len: usize) -> bool {
+        populate_range(self.ptr as usize + off, len.min(self.len().saturating_sub(off)), self.mapped)
+    }
+
     pub fn len(&self) -> usize {
         self.layout.size()
     }
@@ -139,6 +147,29 @@ impl AlignedBuf {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: as above, and &mut self guarantees exclusivity.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+/// [`AlignedBuf::populate`] on a raw range, for a helper thread that holds only
+/// the address. The caller keeps the mapping alive for the duration.
+pub fn populate_range(addr: usize, len: usize, mapped: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    if mapped && len > 0 {
+        const MADV_POPULATE_WRITE: i32 = 23;
+        let start = addr / 4096 * 4096;
+        let end = (addr + len).next_multiple_of(4096);
+        // SAFETY: a range inside a live private anonymous mapping; populating
+        // faults pages in without changing the contents of present ones.
+        return unsafe { madvise(start as *mut core::ffi::c_void, end - start, MADV_POPULATE_WRITE) } == 0;
+    }
+    let _ = (addr, len, mapped);
+    false
+}
+
+impl AlignedBuf {
+    /// Whether this buffer is a lazy mapping (see [`AlignedBuf::lazy`]).
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
     }
 }
 
@@ -203,6 +234,12 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(b.discard(0, len));
             assert!(b.as_slice().iter().step_by(4096).all(|&x| x == 0), "discarded pages must read as zero");
+        }
+        // Populate commits pages without changing their contents.
+        b.as_mut_slice()[5] = 9;
+        if cfg!(target_os = "linux") {
+            assert!(b.populate(0, len));
+            assert_eq!(b.as_slice()[5], 9);
         }
         // A heap buffer cannot release memory and says so.
         assert!(!AlignedBuf::new(8192).discard(0, 8192));
