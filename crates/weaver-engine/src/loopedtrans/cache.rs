@@ -905,8 +905,12 @@ impl GpuExperts {
             });
             a0 = a1;
         }
+        let tk = std::time::Instant::now();
         if !crate::gpu::loop_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap) {
             return Ok(None);
+        }
+        if fine_on() {
+            FINE[16].fetch_add(tk.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some((_, od)) = dev {
             return Ok(crate::gpu::pf_moe_end(n, k, d, od).then(Vec::new));

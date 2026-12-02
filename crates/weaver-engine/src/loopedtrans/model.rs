@@ -604,6 +604,17 @@ impl LoopModel {
             chunk = chunk.min(Self::dev_chunk());
         }
         let mut out = Vec::new();
+        if self.dev_ok() && ids.len() > 1 {
+            // Layer-major within a group of rows (see `forward_group_dev`).
+            let group = Self::dev_group().max(chunk);
+            let groups = ids.len().div_ceil(group);
+            for (gi, part) in ids.chunks(group).enumerate() {
+                let want = all || gi + 1 == groups;
+                let mut got = if part.len() > chunk { self.forward_group_dev(st, part, all, want, chunk)? } else { self.forward_chunk(st, part, all, want)? };
+                out.append(&mut got);
+            }
+            return Ok(out);
+        }
         for (ci, part) in ids.chunks(chunk).enumerate() {
             let last_chunk = (ci + 1) * chunk >= ids.len();
             let mut got = self.forward_chunk(st, part, all, all || last_chunk)?;
