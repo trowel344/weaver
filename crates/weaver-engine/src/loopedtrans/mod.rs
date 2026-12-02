@@ -140,8 +140,8 @@ pub(crate) fn bad(msg: impl Into<String>) -> io::Error {
 
 /// Fine prefill timers (nanoseconds), see [`FINE_NAMES`]. Only filled when
 /// `WEAVER_LOOP_FINE=1` (it adds nothing otherwise but an atomic load).
-pub(crate) static FINE: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
-pub const FINE_NAMES: [&str; 16] = ["mix_attn", "msg+ctrl", "norm", "proj", "kvconv", "clip", "attn_core", "wo+gate", "attn_conv", "mix_mlp", "router+topk", "moe_run", "mlp_conv", "residual", "ctrl_host", "ctrl_gemm"];
+pub(crate) static FINE: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+pub const FINE_NAMES: [&str; 18] = ["mix_attn", "msg+ctrl", "norm", "proj", "kvconv", "clip", "attn_core", "wo+gate", "attn_conv", "mix_mlp", "router+topk", "moe_run", "mlp_conv", "residual", "ctrl_host", "ctrl_gemm", "moe_kernels", "moe_prep"];
 pub fn fine_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WEAVER_LOOP_FINE").is_ok_and(|v| v == "1"))

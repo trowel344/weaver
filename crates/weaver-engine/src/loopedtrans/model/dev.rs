@@ -61,6 +61,69 @@ struct DDepth {
     partial: B,
 }
 
+/// A host buffer of `n` floats for a chunk's depth state between layer
+/// applications: page-locked, so the copies to and from the card run at the
+/// bus rate. Recycled by size; [`hpool_flush`] gives the memory back.
+struct HBuf {
+    inner: Option<HMem>,
+    n: usize,
+}
+
+#[cfg(cuda)]
+type HMem = crate::gpu::dev::Pinned;
+#[cfg(not(cuda))]
+type HMem = Vec<f32>;
+
+static HPOOL: Mutex<Option<HashMap<usize, Vec<HMem>>>> = Mutex::new(None);
+
+impl HBuf {
+    fn new(n: usize) -> io::Result<HBuf> {
+        if let Some(m) = HPOOL.lock().expect("hpool").get_or_insert_with(HashMap::new).get_mut(&n).and_then(|v| v.pop()) {
+            return Ok(HBuf { inner: Some(m), n });
+        }
+        #[cfg(cuda)]
+        let m = HMem::new(n).ok_or_else(|| bad("device prefill: no pinned host memory for the depth state"))?;
+        #[cfg(not(cuda))]
+        let m = vec![0.0f32; n];
+        Ok(HBuf { inner: Some(m), n })
+    }
+
+    fn as_slice(&self) -> &[f32] {
+        #[cfg(cuda)]
+        return self.inner.as_ref().expect("hbuf").as_slice();
+        #[cfg(not(cuda))]
+        return self.inner.as_ref().expect("hbuf");
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        #[cfg(cuda)]
+        return self.inner.as_mut().expect("hbuf").as_mut_slice();
+        #[cfg(not(cuda))]
+        return self.inner.as_mut().expect("hbuf");
+    }
+}
+
+impl Drop for HBuf {
+    fn drop(&mut self) {
+        if let Some(m) = self.inner.take() {
+            HPOOL.lock().expect("hpool").get_or_insert_with(HashMap::new).entry(self.n).or_default().push(m);
+        }
+    }
+}
+
+fn hpool_flush() {
+    if let Some(m) = HPOOL.lock().expect("hpool").as_mut() {
+        m.clear();
+    }
+}
+
+/// The depth state of one sub-chunk between layer applications, in host RAM.
+#[derive(Clone)]
+struct HState {
+    blocks: Vec<Rc<HBuf>>,
+    partial: Rc<HBuf>,
+}
+
 struct Cx<'a> {
     m: &'a LoopModel,
     n: usize,
@@ -203,16 +266,11 @@ impl LoopModel {
         Ok(out)
     }
 
-    pub(super) fn forward_chunk_dev(&self, st: &mut LoopState, ids: &[u32], all: bool, want: bool) -> io::Result<Vec<Vec<f32>>> {
+
+    /// KV rings first, while the card still has room: the expert cache gives
+    /// way when it does not.
+    fn ensure_dev_kv(&self, st: &mut LoopState) -> io::Result<()> {
         let c = &self.cfg;
-        let n = ids.len();
-        let d = c.hidden;
-        if st.pos + n > st.ctx {
-            return Err(bad(format!("context full ({} tokens)", st.ctx)));
-        }
-        let cx = Cx { m: self, n, d };
-        // KV rings first, while the card still has room: the expert cache gives
-        // way when it does not.
         for (a, &(i, _)) in st.apps.iter_mut().zip(&c.schedule()) {
             let (_, kvh, hd) = c.geom(i);
             let mut tries = 0;
@@ -224,6 +282,18 @@ impl LoopModel {
                 tries += 1;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn forward_chunk_dev(&self, st: &mut LoopState, ids: &[u32], all: bool, want: bool) -> io::Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let n = ids.len();
+        let d = c.hidden;
+        if st.pos + n > st.ctx {
+            return Err(bad(format!("context full ({} tokens)", st.ctx)));
+        }
+        let cx = Cx { m: self, n, d };
+        self.ensure_dev_kv(st)?;
         let mut hists: Vec<Option<[B; 4]>> = (0..st.apps.len()).map(|_| None).collect();
         let r = self.run_chunk_dev(&cx, st, ids, all, want, &mut hists);
         // Convolution history back to the host (decode continues from it).
@@ -240,6 +310,122 @@ impl LoopModel {
         drop(hists);
         pool_flush();
         r
+    }
+
+
+    /// Rows per layer-major group (`WEAVER_LOOP_DEV_GROUP`). A group's depth
+    /// state lives in host RAM: about 12 f32 buffers of 9 KB a token worst case.
+    pub(super) fn dev_group() -> usize {
+        std::env::var("WEAVER_LOOP_DEV_GROUP").ok().and_then(|v| v.parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(16384)
+    }
+
+    /// Prefill `ids` layer-major: each layer application runs over every
+    /// sub-chunk of the group before the next application starts, so its
+    /// experts are read once per group, not once per chunk. The depth state of
+    /// each sub-chunk waits in host RAM between applications; the KV rings and
+    /// convolution histories are already per application, so chunk order inside
+    /// an application is all that changes (the arithmetic is the chunk path's).
+    pub(super) fn forward_group_dev(&self, st: &mut LoopState, ids: &[u32], all: bool, want: bool, sub: usize) -> io::Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let d = c.hidden;
+        let n = ids.len();
+        if st.pos + n > st.ctx {
+            return Err(bad(format!("context full ({} tokens)", st.ctx)));
+        }
+        #[cfg(cuda)]
+        super::devstep::hists_to_host(st);
+        self.ensure_dev_kv(st)?;
+        let chunks: Vec<(usize, usize)> = (0..n).step_by(sub).map(|s| (s, (s + sub).min(n))).collect();
+        let nch = chunks.len();
+        let mut hs: Vec<HState> = Vec::with_capacity(nch);
+        for &(s, e) in &chunks {
+            let mut x = HBuf::new((e - s) * d)?;
+            for (r, &id) in ids[s..e].iter().enumerate() {
+                x.as_mut_slice()[r * d..(r + 1) * d].copy_from_slice(&rms(&self.embed_row(id)?, Some(&self.embed_norm), c.eps));
+            }
+            hs.push(HState { blocks: Vec::new(), partial: Rc::new(x) });
+        }
+        let p_base = st.pos;
+        let sched = c.schedule();
+        let mut prelude: Vec<HState> = Vec::new();
+        let mut bank: Vec<Option<HState>> = (0..nch).map(|_| None).collect();
+        let (mq_a, mq_kv) = if c.looped.is_some() { (self.dw(&self.msg_q)?, self.dw(&self.msg_kv_q)?) } else { (0, 0) };
+        for (a, &(i, pass)) in sched.iter().enumerate() {
+            let tl = std::time::Instant::now();
+            let mut mq = None;
+            if let Some(l) = &c.looped {
+                if i == l.start && pass == 0 {
+                    prelude = hs.clone();
+                }
+                if i == l.start && pass > 0 {
+                    for j in 0..nch {
+                        let skip = prelude[j].blocks.len() + 1;
+                        bank[j] = Some(HState { blocks: hs[j].blocks[skip..].to_vec(), partial: hs[j].partial.clone() });
+                        hs[j] = prelude[j].clone();
+                    }
+                }
+                if pass > 0 && (l.start..l.end).contains(&i) {
+                    let offs = i - l.start;
+                    let (x, y) = (2 * offs, 2 * offs + 1);
+                    let w = |base: u64, k: usize| base + (k * d * 4) as u64;
+                    mq = Some([w(mq_a, x), w(mq_kv, x), w(mq_kv, y), w(mq_a, y)]);
+                }
+            }
+            let next = [sched.get(a + 1).map(|&(j, _)| j), sched.get(a + 2).map(|&(j, _)| j)];
+            let l = &self.layers[i];
+            let mut hist: Option<[B; 4]> = None;
+            for (j, &(s, e)) in chunks.iter().enumerate() {
+                let cx = Cx { m: self, n: e - s, d };
+                let mut dst = DDepth { blocks: hs[j].blocks.iter().map(|b| cx.up(b.as_slice())).collect::<io::Result<_>>()?, partial: cx.up(hs[j].partial.as_slice())? };
+                let dbank = match &bank[j] {
+                    Some(b) if mq.is_some() => Some(DDepth { blocks: b.blocks.iter().map(|x| cx.up(x.as_slice())).collect::<io::Result<_>>()?, partial: cx.up(b.partial.as_slice())? }),
+                    _ => None,
+                };
+                let app = &mut st.apps[a];
+                if hist.is_none() {
+                    hist = Some([cx.up(&app.k_hist)?, cx.up(&app.v_hist)?, cx.up(&app.attn_hist)?, cx.up(&app.mlp_hist)?]);
+                }
+                self.layer_dev(&cx, i, app, hist.as_mut().expect("hist"), &mut dst, dbank.as_ref(), mq, p_base + s, next, j == nch / 2)?;
+                let mut v = HBuf::new((e - s) * d)?;
+                ok(crate::gpu::pf_d2h(v.as_mut_slice(), dst.partial.ptr), "state download")?;
+                if l.boundary {
+                    let sealed = hs[j].partial.clone();
+                    hs[j].blocks.push(sealed);
+                }
+                hs[j].partial = Rc::new(v);
+            }
+            if let Some(h) = hist {
+                let app = &mut st.apps[a];
+                let dst: [&mut Vec<f32>; 4] = [&mut app.k_hist, &mut app.v_hist, &mut app.attn_hist, &mut app.mlp_hist];
+                for (v, b) in dst.into_iter().zip(&h) {
+                    ok(crate::gpu::pf_d2h(v, b.ptr), "history download")?;
+                }
+            }
+            pool_flush();
+            prof_add(2, tl);
+        }
+        st.pos += n;
+        drop((prelude, bank));
+        if !want {
+            drop(hs);
+            hpool_flush();
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for (j, &(s, e)) in chunks.iter().enumerate() {
+            if !all && j + 1 < nch {
+                continue;
+            }
+            let m = e - s;
+            let first = if all { 0 } else { m - 1 };
+            let rows = if all { m } else { 1 };
+            let cut = |b: &HBuf| b.as_slice()[first * d..(first + rows) * d].to_vec();
+            let host = Depth { blocks: hs[j].blocks.iter().map(|b| cut(b)).collect(), partial: cut(&hs[j].partial) };
+            out.extend(self.tail(&host, &(0..rows).collect::<Vec<_>>())?);
+        }
+        drop(hs);
+        hpool_flush();
+        Ok(out)
     }
 
     fn run_chunk_dev(&self, cx: &Cx, st: &mut LoopState, ids: &[u32], all: bool, want: bool, hists: &mut [Option<[B; 4]>]) -> io::Result<Vec<Vec<f32>>> {
@@ -261,7 +447,7 @@ impl LoopModel {
             if hists[*app].is_none() {
                 hists[*app] = Some([cx.up(&a.k_hist)?, cx.up(&a.v_hist)?, cx.up(&a.attn_hist)?, cx.up(&a.mlp_hist)?]);
             }
-            let r = self.layer_dev(cx, i, a, hists[*app].as_mut().expect("hist"), state, bank, mq, p0, next);
+            let r = self.layer_dev(cx, i, a, hists[*app].as_mut().expect("hist"), state, bank, mq, p0, next, true);
             prof_add(2, tl);
             *app += 1;
             r
@@ -316,10 +502,10 @@ impl LoopModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer_dev(&self, cx: &Cx, i: usize, app: &mut AppState, hist: &mut [B; 4], state: &mut DDepth, bank: Option<&DDepth>, mq: Option<[u64; 4]>, p0: usize, next: [Option<usize>; 2]) -> io::Result<()> {
+    fn layer_dev(&self, cx: &Cx, i: usize, app: &mut AppState, hist: &mut [B; 4], state: &mut DDepth, bank: Option<&DDepth>, mq: Option<[u64; 4]>, p0: usize, next: [Option<usize>; 2], pf_now: bool) -> io::Result<()> {
         // Read the next application's experts while this one computes: a chunk
         // this size routes to nearly all of them.
-        if let (Some(pf), Some(g)) = (&self.prefetch, &self.gpu_experts) {
+        if let (true, Some(pf), Some(g)) = (pf_now, &self.prefetch, &self.gpu_experts) {
             let ahead = std::env::var("WEAVER_LOOP_PF_AHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).min(1); // 2 measured slower: its reads queue behind the first
             super::super::cache::prefetch_cap((self.cfg.n_experts + 32) * ahead.max(1));
             for j in next.into_iter().flatten().take(ahead) {

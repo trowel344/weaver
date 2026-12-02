@@ -9,6 +9,8 @@ what actually passes.
 
 ### Added
 
+- **Inkling long context.** Prefill runs layer-major over groups of 16k rows (each layer's experts are read once per group, not per 4096-row chunk), the native expert GEMM decodes weights once per 64 tokens, and the 4-bit KV ring goes through the tensor-core prefill attention. Prefill at 16k 380 -> 540 tok/s, at 64k 384 -> 486 (518 with q4 KV); decode split-K uses 512 keys a split. With `WEAVER_LOOP_KV_Q4=1` (+0.46% NLL at 8k) 64k decodes at 12.6 tok/s and 100k at 11.4. Outputs identical to the previous order. See GOALS.md, 2026-12-02.
+
 - **Inkling experts run as the GGUF's own blocks.** `weaver import` of an `inkling2_loop` GGUF whose experts are IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q2_0 / NVFP4 no longer re-packs them to int3: `loopedtrans_pack --native` copies the quantized rows (7.25 GB against 10.7 GB) and new CUDA kernels decode them in the dot product (relative error against the host decoders about 1e-6). Decode on the 8 GB card: 10.5 -> 17.0 tok/s at 96 tokens, 6.5 -> 13.3 at 4k; NLL 2.0458 -> 2.0446. See GOALS.md, 2026-12-02.
 
 - **GGUF models.** `weaver pull org/name-GGUF:QUANT` downloads one GGUF file (without

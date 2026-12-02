@@ -7726,6 +7726,151 @@ static int nat_tc(int ty, int g, int which, int rows, int cols, const WgLoopGrou
 }
 // === NATIVE EXPERTS (end) ===
 
+// === NATIVE EXPERTS TC2 (begin): the grouped GEMM with fp16 activations and 64-token tiles ===
+//
+// `nat_tc_kernel` re-decoded a weight tile for every 32 tokens and staged the
+// activations a float at a time with a barrier every k16. This one decodes a 64 x 64
+// slab of weights once for 64 tokens, takes the activations as fp16 rows (converted
+// once per call: `loop_x2h_kernel`, and the activation kernel writes fp16 directly)
+// in 16-byte loads, and runs four k16 steps between barriers. The fp16 values and the
+// k order of the accumulation are the old kernel's, so the result is bit-identical.
+#define NT2_BM 64
+#define NT2_BN 64
+#define NT2_BK 64
+#define NT2_LD 72  // halves per smem row (64 + 8): fragment loads stay off one bank
+
+__global__ void loop_x2h_kernel(const float *x, __half *xh, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) xh[i] = __float2half(x[i]);
+}
+
+__global__ void loop_act_rows_h_kernel(int total, int inter, const float *gu, const float *wts, float gc, float uc,
+                                      __half *act) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total * inter) return;
+    int a = i / inter, j = i % inter;
+    float g = gu[(size_t)a * 2 * inter + 2 * j], u = gu[(size_t)a * 2 * inter + 2 * j + 1];
+    float sg = 1.0f / (1.0f + expf(-g));
+    act[i] = __float2half(gc * tanhf(g / gc) * sg * (uc * tanhf(u / uc)) * wts[a]);
+}
+
+template <int TY>
+__global__ __launch_bounds__(256) void nat_tc2_kernel(const WgLoopGroup *groups, int which, int rows, int cols,
+                                                     const __half *x, const int *x_index, float *out) {
+    __shared__ __align__(16) __half sA[NT2_BM][NT2_LD];
+    __shared__ __align__(16) __half sB[NT2_BN][NT2_LD];
+    __shared__ uint64_t sg[NAT_NG(TY)];
+    __shared__ uint32_t sg3[NAT_NG3(TY)];
+    __shared__ uint8_t ss[128];
+    nat_load_tabs<TY>(sg, sg3, ss);
+    __syncthreads();
+    const WgLoopGroup gr = groups[blockIdx.y];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+    const int wrow = (warp & 3) * 16, wtok = (warp >> 2) * 32;
+    const int r0 = blockIdx.x * NT2_BM;
+    const uint8_t *p = which ? gr.p2 : gr.p13;
+    const float outer = which ? gr.o2 : gr.o13;
+    const size_t rb = (size_t)(cols / NAT_BE(TY)) * NAT_BB(TY);
+    const int arow = tid >> 2, ar = r0 + arow;
+    for (int t0 = 0; t0 < gr.cnt; t0 += NT2_BN) {
+        const int tn = gr.cnt - t0 < NT2_BN ? gr.cnt - t0 : NT2_BN;
+        float acc[4][4];
+#pragma unroll
+        for (int a = 0; a < 4; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) acc[a][b] = 0.0f;
+        for (int k0 = 0; k0 < cols; k0 += NT2_BK) {
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const int h = (tid & 3) + 4 * i;
+                float w[8];
+                if (ar < rows) {
+                    nat_dec8<TY>(p + (size_t)ar * rb, (k0 >> 3) + h, sg, sg3, ss, w);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; j++) w[j] = 0.0f;
+                }
+                __half2 h2[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) h2[j] = __floats2half2_rn(w[2 * j], w[2 * j + 1]);
+                *reinterpret_cast<uint4 *>(&sA[arow][h * 8]) = *reinterpret_cast<const uint4 *>(h2);
+            }
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const int idx = tid + 256 * i, tk = idx >> 3, c8 = idx & 7;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (tk < tn) {
+                    const int a = gr.a0 + t0 + tk;
+                    const int row = x_index ? x_index[a] : a;
+                    v = *reinterpret_cast<const uint4 *>(x + (size_t)row * cols + k0 + c8 * 8);
+                }
+                *reinterpret_cast<uint4 *>(&sB[tk][c8 * 8]) = v;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < NT2_BK; kk += 16) {
+                uint32_t af[4];
+                af[0] = *reinterpret_cast<const uint32_t *>(&sA[wrow + g][kk + 2 * t4]);
+                af[1] = *reinterpret_cast<const uint32_t *>(&sA[wrow + g + 8][kk + 2 * t4]);
+                af[2] = *reinterpret_cast<const uint32_t *>(&sA[wrow + g][kk + 2 * t4 + 8]);
+                af[3] = *reinterpret_cast<const uint32_t *>(&sA[wrow + g + 8][kk + 2 * t4 + 8]);
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+                    uint32_t bf[2];
+                    bf[0] = *reinterpret_cast<const uint32_t *>(&sB[wtok + nt * 8 + g][kk + 2 * t4]);
+                    bf[1] = *reinterpret_cast<const uint32_t *>(&sB[wtok + nt * 8 + g][kk + 2 * t4 + 8]);
+                    wg_mma16816(acc[nt], af, bf);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = r0 + wrow + g + (e >= 2 ? 8 : 0);
+                const int tk = wtok + nt * 8 + 2 * t4 + (e & 1);
+                if (r < rows && tk < tn) out[(size_t)(gr.a0 + t0 + tk) * rows + r] = acc[nt][e] * outer;
+            }
+        }
+    }
+}
+
+#define NAT_DISPATCH_H(ty, K, grid, blk, ...)                                       \
+    switch (ty) {                                                                   \
+        case 16: K<16><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 17: K<17><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 18: K<18><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 19: K<19><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 21: K<21><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 22: K<22><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 40: K<40><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 42: K<42><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        default: return -1;                                                         \
+    }
+
+static int nat_tc2(int ty, int g, int which, int rows, int cols, const WgLoopGroup *groups, const __half *x,
+                   const int *x_index, float *out) {
+    if (cols % NT2_BK != 0) return -1;
+    dim3 grid((rows + NT2_BM - 1) / NT2_BM, g);
+    NAT_DISPATCH_H(ty, nat_tc2_kernel, grid, 256, groups, which, rows, cols, x, x_index, out);
+    return 0;
+}
+
+static int g_nat_tc2 = -1;
+static int nat2_on(void) {
+    if (g_nat_tc2 < 0) {
+        const char *e = getenv("WEAVER_LOOP_NAT_TC2");
+        g_nat_tc2 = !(e && e[0] == '0');
+    }
+    return g_nat_tc2;
+}
+static int g_loop_nrows = 0;
+static __half *d_loop_xh = NULL, *d_loop_acth = NULL;
+static size_t c_loop_xh = 0, c_loop_acth = 0;
+extern "C" void wg_loop_set_nat2(int on) { g_nat_tc2 = on; }
+// === NATIVE EXPERTS TC2 (end) ===
+
 static int g_loop_tc = 1;
 
 extern "C" {
@@ -7761,6 +7906,7 @@ extern "C" {
 int wg_loop_rows_begin(const float *x_host, int n, int d, int inter, int k, const int *x_index, const float *wts,
                       const int *asg) {
     size_t total = (size_t)n * k;
+    g_loop_nrows = n;
     if (wg_reserve((size_t)n * d, (size_t)n * d) != 0) return -1;
     memcpy(h_x, x_host, (size_t)n * d * sizeof(float));
     if (cudaMemcpyAsync(g_x, h_x, (size_t)n * d * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess)
@@ -7801,7 +7947,13 @@ int wg_loop_rows_groups(int fmt, const WgLoopGroup *groups, int g, int d, int in
     int rows13 = 2 * inter;
     const int tc = g_loop_tc;
     const int nat = fmt & 0x10000;
-    if (nat) {
+    const int nat2 = nat && nat2_on() && d % NT2_BK == 0 && inter % NT2_BK == 0;
+    if (nat2) {
+        const size_t nx = (size_t)g_loop_nrows * d;
+        if (loop_grow((void **)&d_loop_xh, &c_loop_xh, nx * sizeof(__half))) return -1;
+        loop_x2h_kernel<<<(unsigned)((nx + 255) / 256), 256, 0, g_stream>>>(g_x, d_loop_xh, nx);
+        if (nat_tc2((fmt >> 8) & 255, g, 0, rows13, d, d_loop_groups, d_loop_xh, d_loop_idx, d_loop_rgu)) return -1;
+    } else if (nat) {
         if (nat_tc((fmt >> 8) & 255, g, 0, rows13, d, d_loop_groups, g_x, d_loop_idx, d_loop_rgu)) return -1;
     } else if (tc) {
         dim3 t1((rows13 + LT_TC_BM - 1) / LT_TC_BM, g);
@@ -7811,6 +7963,12 @@ int wg_loop_rows_groups(int fmt, const WgLoopGroup *groups, int g, int d, int in
         loop_gemm_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_groups, 0, rows13, d, g_x, d_loop_idx, d_loop_rgu);
     }
     int total = g_loop_total;
+    if (nat2) {
+        if (loop_grow((void **)&d_loop_acth, &c_loop_acth, (size_t)total * inter * sizeof(__half))) return -1;
+        loop_act_rows_h_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_loop_rgu, d_loop_wts,
+                                                                                 gc, uc, d_loop_acth);
+        if (nat_tc2(fmt & 255, g, 1, d, inter, d_loop_groups, d_loop_acth, NULL, d_loop_ry)) return -1;
+    } else {
     loop_act_rows_kernel<<<(total * inter + 255) / 256, 256, 0, g_stream>>>(total, inter, d_loop_rgu, d_loop_wts, gc,
                                                                            uc, d_loop_ract);
     if (nat) {
@@ -7821,6 +7979,7 @@ int wg_loop_rows_groups(int fmt, const WgLoopGroup *groups, int g, int d, int in
     } else {
         dim3 g2((d + 7) / 8, g);
         loop_gemm_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_groups, 1, d, inter, d_loop_ract, NULL, d_loop_ry);
+    }
     }
     if (cudaGetLastError() != cudaSuccess) return -1;
     return (int)cudaStreamSynchronize(g_stream);
@@ -8293,13 +8452,21 @@ static int loop_attn_launch(const float *dq, const float *dr, const float *ds, c
         if (klo < first_kept) klo = first_kept;
         if (klo < 0) klo = 0;
         int span = pos0 + n - klo;
-        int ksplit = (window > 0 || n > 8) ? 1 : (span + 2047) / 2048;
-        if (ksplit > 16) ksplit = 16;
+        // 512 keys a split, at most 64 (was 2048 and 16: 0.73 -> 0.54 ms a layer at 16k,
+        // 2.8 -> 2.0 ms at 64k; the card wants ~190 blocks, not 8 x 8).
+        static int sk = 0, smax = 0;
+        if (!sk) {
+            const char *e = getenv("WEAVER_LOOP_ATTN_SPLIT_KEYS"), *m = getenv("WEAVER_LOOP_ATTN_KSPLIT_MAX");
+            sk = e && atoi(e) > 0 ? atoi(e) : 512;
+            smax = m && atoi(m) > 0 ? atoi(m) : 64;
+        }
+        int ksplit = (window > 0 || n > 8) ? 1 : (span + sk - 1) / sk;
+        if (ksplit > smax) ksplit = smax;
         // `WEAVER_LOOP_ATTN_KSPLIT` pins the split count (1 disables it); it exists
         // so the split path can be A/B'd and compared with the tiled one.
         if (const char *ks = getenv("WEAVER_LOOP_ATTN_KSPLIT")) ksplit = atoi(ks);
         if (ksplit < 1) ksplit = 1;
-        if (ksplit > 16) ksplit = 16;
+        if (ksplit > 128) ksplit = 128;
         if (ksplit > 1 && loop_grow((void **)&d_loop_part, &c_loop_part, (size_t)n * h * ksplit * LT_T_PART * 4) == 0) {
             dim3 gs((n + LT_T_QR - 1) / LT_T_QR, kvh, ksplit);
             loop_attn_split_kernel<<<gs, 256, 0, g_stream>>>(dq, dr, ds, (const __half *)kc,
@@ -9056,7 +9223,7 @@ __device__ __forceinline__ unsigned pf_pack(float lo, float hi) {
 __global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const float *r, const float *sink,
                                                           const __half *kc, const __half *vc, const float *table, int n,
                                                           int h, int kvh, int dr, int ext, int window, int cap,
-                                                          int pos0, int first_kept, float scale, float *ctx) {
+                                                          int pos0, int first_kept, float scale, float *ctx, int q4) {
     __shared__ __align__(16) __half sK[AM_KT][AM_LD];
     __shared__ __align__(16) __half sV[AM_KT][AM_LD];
     __shared__ __align__(16) float sR[AM_QR][3][16];
@@ -9103,9 +9270,26 @@ __global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const 
             int p = k0 + key;
             uint4 kz = make_uint4(0, 0, 0, 0), vz = kz;
             if (p <= pos_last) {
-                size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + c * 8;
-                kz = *reinterpret_cast<const uint4 *>(kc + row);
-                vz = *reinterpret_cast<const uint4 *>(vc + row);
+                if (q4) {
+                    // 4-bit ring: 32-value blocks of 16 nibble bytes + f16 scale; this
+                    // thread's eight values are four bytes of block c >> 2.
+                    const size_t row = (size_t)(p % cap) * (kvh * 4 * LT_Q4B) + (size_t)(kh * 4 + (c >> 2)) * LT_Q4B;
+                    const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
+                    const float kd = loop_q4_scale(kb), vd = loop_q4_scale(vb);
+                    __half2 kh2[4], vh2[4];
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const int kx = kb[(c & 3) * 4 + j], vx = vb[(c & 3) * 4 + j];
+                        kh2[j] = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
+                        vh2[j] = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
+                    }
+                    kz = *reinterpret_cast<uint4 *>(kh2);
+                    vz = *reinterpret_cast<uint4 *>(vh2);
+                } else {
+                    size_t row = (size_t)(p % cap) * kv + (size_t)kh * 128 + c * 8;
+                    kz = *reinterpret_cast<const uint4 *>(kc + row);
+                    vz = *reinterpret_cast<const uint4 *>(vc + row);
+                }
             }
             *reinterpret_cast<uint4 *>(&sK[key][c * 8]) = kz;
             *reinterpret_cast<uint4 *>(&sV[key][c * 8]) = vz;
@@ -9326,10 +9510,10 @@ int wg_pf_attn(const float *q, const float *r, const float *sink, const void *kc
                float scale, float *ctx, int q4) {
     if (hd != 128 || ext > LT_PROF || n <= 0 || h % kvh != 0) return -2;
     if (wg_streams() != 0) return -6;
-    if (pf_attn_mma_on() && !q4 && h / kvh == 3 && dr == 16 && n > 8) {
+    if (pf_attn_mma_on() && h / kvh == 3 && dr == 16 && n > 8) {
         dim3 grid((n + AM_QR - 1) / AM_QR, kvh);
         pf_attn_mma_kernel<<<grid, 192, 0, g_stream>>>(q, r, sink, (const __half *)kc, (const __half *)vc, table, n, h,
-                                                       kvh, dr, ext, window, cap, pos0, first_kept, scale, ctx);
+                                                       kvh, dr, ext, window, cap, pos0, first_kept, scale, ctx, q4);
         return pf_rc();
     }
     if (g_loop_attn_tiled && h / kvh <= 3 && dr <= 16 && (g_loop_attn_tiled == 1 || window > 0 || n <= 8)) {
@@ -9350,6 +9534,7 @@ int wg_pf_attn(const float *q, const float *r, const float *sink, const void *kc
 int wg_pf_moe_begin(const float *x_dev, int n, int d, int inter, int k, const int *x_index, const float *wts,
                     const int *asg) {
     size_t total = (size_t)n * k;
+    g_loop_nrows = n;
     if (wg_reserve((size_t)n * d, (size_t)n * d) != 0) return -1;
     if (cudaMemcpyAsync(g_x, x_dev, (size_t)n * d * sizeof(float), cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess)
         return -1;
