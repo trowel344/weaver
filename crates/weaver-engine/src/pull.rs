@@ -27,10 +27,12 @@ use crate::locate::home_dir;
 
 const HUB: &str = "https://huggingface.co";
 
-const USAGE: &str = "usage: weaver pull <org/name> [--revision REV] [--dir DIR] [--keep-source]
+const USAGE: &str = "usage: weaver pull <org/name>[:QUANT] [--revision REV] [--dir DIR] [--keep-source]
 
-Downloads a safetensors checkpoint from Hugging Face. Mixture-of-experts models
-are packed for the expert pager afterwards. Gated or private repos need HF_TOKEN
+Downloads a checkpoint from Hugging Face: safetensors, or one GGUF file from a
+GGUF repository (`weaver pull unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS`; without
+:QUANT it lists the files). Mixture-of-experts models are packed for the
+expert pager afterwards. Gated or private repos need HF_TOKEN
 (or a token saved by `hf auth login`).
 
   --revision REV   branch, tag or commit (default: main)
@@ -77,6 +79,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let repo = repo.ok_or_else(|| USAGE.to_string())?;
+    // `org/name-GGUF:QUANT` picks one file of a GGUF repository.
+    let (repo, quant) = match repo.rsplit_once(':') {
+        Some((r, q)) if !r.ends_with("https") && !r.ends_with("http") => (r.to_string(), Some(q.to_string())),
+        _ => (repo, None),
+    };
     let repo = parse_repo(&repo)?;
     if !valid_part(&revision) {
         return Err(format!("{revision:?} is not a valid revision"));
@@ -108,6 +115,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("Hugging Face gave no commit for that revision")?
         .to_string();
+    let ggufs = gguf_files(&meta);
+    let has_safetensors = meta
+        .get("siblings")
+        .and_then(|s| s.as_array())
+        .is_some_and(|s| s.iter().any(|f| f.get("rfilename").and_then(|n| n.as_str()).is_some_and(|n| n.ends_with(".safetensors"))));
+    if quant.is_some() || (!has_safetensors && !ggufs.is_empty()) {
+        return pull_gguf(&repo, &sha, &ggufs, quant.as_deref(), &root, token.as_deref());
+    }
     let files = select_files(&meta)?;
     let total: u64 = files.iter().map(|f| f.size).sum();
 
@@ -178,6 +193,86 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     eprintln!("\nweaver: ready. Start it with:\n\n  weaver --model {repo}\n");
+    Ok(())
+}
+
+/// Top-level `.gguf` files of a repository listing (split files left out).
+fn gguf_files(meta: &Json) -> Vec<RepoFile> {
+    let Some(siblings) = meta.get("siblings").and_then(|s| s.as_array()) else { return Vec::new() };
+    let mut out: Vec<RepoFile> = siblings
+        .iter()
+        .filter_map(|s| {
+            let name = s.get("rfilename")?.as_str()?;
+            if !valid_part(name) || !name.ends_with(".gguf") || name.contains("-of-0") || name.starts_with("mmproj") {
+                return None;
+            }
+            let size = s.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let sha256 = s
+                .get_path(&["lfs", "sha256"])
+                .and_then(|v| v.as_str())
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_string);
+            Some(RepoFile { name: name.to_string(), size, sha256 })
+        })
+        .collect();
+    out.sort_by(|a, b| a.size.cmp(&b.size));
+    out
+}
+
+/// The GGUF to take: the one whose name contains `quant` (case-insensitive),
+/// or the only one. Otherwise an error listing what there is.
+fn choose_gguf<'a>(repo: &str, files: &'a [RepoFile], quant: Option<&str>) -> Result<&'a RepoFile, String> {
+    let listing = || {
+        files
+            .iter()
+            .map(|f| {
+                let q = f.name.trim_end_matches(".gguf").rsplit(['-', '.']).next().unwrap_or(&f.name);
+                format!("  weaver pull {repo}:{q:<12} {}", gib(f.size))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if files.is_empty() {
+        return Err(format!("{repo} has no .gguf files"));
+    }
+    let hits: Vec<&RepoFile> = match quant {
+        Some(q) => {
+            let q = q.to_ascii_lowercase();
+            let exact: Vec<&RepoFile> = files
+                .iter()
+                .filter(|f| f.name.to_ascii_lowercase().trim_end_matches(".gguf").ends_with(&q))
+                .collect();
+            if exact.is_empty() {
+                files.iter().filter(|f| f.name.to_ascii_lowercase().contains(&q)).collect()
+            } else {
+                exact
+            }
+        }
+        None if files.len() == 1 => files.iter().collect(),
+        None => return Err(format!("{repo} has {} GGUF files; pick one:\n{}", files.len(), listing())),
+    };
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("no GGUF in {repo} matches {:?}; there is:\n{}", quant.unwrap_or(""), listing())),
+        _ => Err(format!("{:?} matches several GGUF files in {repo}; be more specific:\n{}", quant.unwrap_or(""), listing())),
+    }
+}
+
+/// Download one GGUF and make it runnable (`gguf_import::install`).
+fn pull_gguf(repo: &str, sha: &str, files: &[RepoFile], quant: Option<&str>, root: &Path, token: Option<&str>) -> Result<(), String> {
+    let file = choose_gguf(repo, files, quant)?;
+    let dest = root.join(format!("models--{}", repo.replace('/', "--")));
+    fs::create_dir_all(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    if let Some(free) = free_bytes(&dest) {
+        // A mixture of experts is repacked beside the file.
+        if free < file.size * 2 + (1 << 30) {
+            return Err(format!("not enough disk space in {}: need about {}, {} free", dest.display(), gib(file.size * 2), gib(free)));
+        }
+    }
+    eprintln!("weaver: {repo} @ {} — {} ({})", &sha[..12.min(sha.len())], file.name, gib(file.size));
+    download(repo, sha, file, &dest, token)?;
+    let ready = crate::gguf_import::install(&dest.join(&file.name), root)?;
+    eprintln!("\nweaver: ready. Start it with:\n\n  weaver --model {}\n", ready.display());
     Ok(())
 }
 

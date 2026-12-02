@@ -54,7 +54,7 @@ jobs:
             mkdir -p "$RUNNER_TEMP/nonvcc" && printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/nonvcc/nvcc"
             chmod +x "$RUNNER_TEMP/nonvcc/nvcc" && export PATH="$RUNNER_TEMP/nonvcc:$PATH"
           fi
-          cargo build --release --offline -p weaver-engine --bin weaver --bin pack_q4 2>&1 | tee build.log
+          cargo build --release --offline -p weaver-engine --bin weaver --bin pack_q4 --bin loopedtrans_pack 2>&1 | tee build.log
           if [ "${{ matrix.variant }}" = cuda ]; then
             # build.rs falls back to CPU-only quietly; a CUDA release must not.
             if grep -q "building without CUDA" build.log; then echo "::error::nvcc failed; not a CUDA build"; exit 1; fi
@@ -70,8 +70,8 @@ jobs:
         run: |
           name=weaver-x86_64-linux-${{ matrix.variant }}
           mkdir "$name"
-          cp target/release/weaver target/release/pack_q4 LICENSE README.md CHANGELOG.md "$name/"
-          strip "$name/weaver" "$name/pack_q4"
+          cp target/release/weaver target/release/pack_q4 target/release/loopedtrans_pack LICENSE README.md CHANGELOG.md "$name/"
+          strip "$name/weaver" "$name/pack_q4" "$name/loopedtrans_pack"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 

@@ -26,8 +26,8 @@ pub(crate) struct ModelEntry {
     pub(crate) packed: Option<(PathBuf, PathBuf)>,
     pub(crate) info: Result<ModelInfo, String>,
     pub(crate) custom: bool,
-    /// A GGUF download: listed so it does not silently vanish, but it cannot
-    /// load, and the profile says why and what to get instead.
+    /// A GGUF file not imported yet: listed so it does not silently vanish; the
+    /// profile gives the `weaver import` command that makes it runnable.
     pub(crate) gguf: bool,
 }
 
@@ -519,13 +519,13 @@ pub(crate) fn push_gguf(dir: &Path, out: &mut Vec<ModelEntry>, seen: &mut HashSe
             _ => (stem.clone(), String::new()),
         };
         let name = if quant.is_empty() { name } else { format!("{name} · {quant}") };
-        let original = base.clone().unwrap_or_else(|| "the model".into());
         out.push(ModelEntry {
             name,
             path: file.clone(),
             packed: None,
             info: Err(format!(
-                "GGUF is llama.cpp's format; Weaver reads safetensors. Get the original weights (the same model without -GGUF): weaver pull <author>/{original}"
+                "Not imported yet. Importing reads the GGUF's own config and tokenizer, and packs a mixture of experts for the pager (minutes); the model then appears in this list: weaver import {}",
+                file.display()
             )),
             custom: false,
             gguf: true,

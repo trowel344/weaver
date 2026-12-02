@@ -44,6 +44,8 @@ weaver --model Qwen/Qwen3.5-4B           # skip the setup screen
 weaver --prompt "Why is the sky blue?"   # one answer, then exit
 weaver serve --port 8080                 # OpenAI-compatible API at /v1/chat/completions
 weaver pull <org/name>                   # download (and pack) a model
+weaver pull <org/name>-GGUF:Q4_K_M       # or one file of a GGUF repo
+weaver import model.gguf                 # use a GGUF you already have
 weaver inspect <model>                   # show a model's architecture
 ```
 

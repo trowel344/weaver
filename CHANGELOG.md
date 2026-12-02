@@ -9,14 +9,38 @@ what actually passes.
 
 ### Added
 
-- **GGUF checkpoints.** `weaver import FILE.gguf [DIR]` (or passing the `.gguf` itself
-  as the model) writes a checkpoint directory: `config.json`, `tokenizer.json`,
-  `tokenizer_config.json` synthesized from the file's metadata, and a symlink to the
-  GGUF. The weights are not copied; the loader serves HuggingFace tensor names straight
-  from the file, inverting llama.cpp's converter (Q/K unpermute, stacked experts, `+1`
-  norms, `-exp(A_log)`, V-head regroup). Supported: `llama`, `qwen2`, `qwen3`,
-  `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`. Checked tensor by tensor against the
-  checkpoints the GGUFs were converted from, and greedy tokens agree.
+- **GGUF models.** `weaver pull org/name-GGUF:QUANT` downloads one GGUF file (without
+  `:QUANT` it lists the files and sizes), and `weaver import FILE.gguf` makes any GGUF
+  on disk runnable; both put the result in the model list. A dense model is imported in
+  seconds: `config.json`, `tokenizer.json` and `tokenizer_config.json` are synthesized
+  from the file's metadata and the weights are read straight from the GGUF, with
+  llama.cpp's conversion inverted (Q/K unpermute, fused and stacked tensors, `+1` norms,
+  `-exp(A_log)`, V-head regroup). A mixture of experts is then packed for the pager
+  (Ornith-1.5-35B IQ4_XS: 2 min 42 s, 4 GB peak RSS). Architectures: `llama`, `qwen2`,
+  `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, and `inkling2_loop`
+  (Inkling-2-Mini, through `loopedtrans_pack --gguf`, now shipped with the release).
+  Every ggml quantization type 0..=42 decodes, bit-exact against llama.cpp's reference
+  (`gguf-py`) on real blocks, including the IQ1/IQ2/IQ3 codebook types, NVFP4, MXFP4,
+  Q1_0 and Q2_0. Checked tensor by tensor against the checkpoints the GGUFs were made
+  from, with identical greedy tokens on the small models; Inkling-2-Mini UD-IQ2_XXS
+  reaches perplexity 4.39 against 3.98 for its original weights.
+- `weaver --version` prints the build (commit, `+dirty`, time).
+- README: a measured comparison against llama.cpp at short, 32k and 98k context.
+
+### Changed
+
+- **The terminal UI was redesigned.** Monochrome, to match the project's look; a slowly
+  drifting dot-field backdrop; selection, tabs and profile meters move on springs, and
+  keys get a short visual response. The conversation sits on the plain backdrop with
+  the user's turns as raised bubbles, per-turn numbers under each reply, folded
+  reasoning, and a composer that wraps and grows. The model profile now answers "will
+  it run here": size against this machine's VRAM and RAM and the loader's own verdict,
+  instead of relative bars and speed guesses. `WEAVER_MOTION=0` turns motion off.
+  `tui.rs` was split into a module per concern.
+- Frames are sent as the cells that changed, not whole screens: VTE terminals (GNOME
+  Terminal, Black Box) have no synchronized output and showed torn frames. The screen
+  is painted by its own thread during generation, so the clock and spinner no longer
+  follow the token rate.
 
 ### Fixed
 
@@ -32,10 +56,11 @@ what actually passes.
   use, so first-touch page faults stay off the decode path: without it the lazy arena
   cost 8% on a short prompt (24.2 -> 22.3 tok/s), with it 23.9 (interleaved A/B,
   three rounds). Transparent huge pages were tried and lost (17.9 tok/s).
-
-### Added
-
-- README: a measured comparison against llama.cpp at short, 32k and 98k context.
+- **Engine messages could scroll the TUI.** stderr now goes to
+  `~/.local/state/weaver/tui.log` while the screens are up (its tail is shown on exit if
+  it holds an error), the terminal background is set to the backdrop, and the
+  bottom-right cell is no longer cleared to the terminal's colour.
+- Checkpoint sizes follow symlinks, so a Hugging Face snapshot no longer reads 0 B.
 
 ## [0.3.0] — 2026-12-02
 

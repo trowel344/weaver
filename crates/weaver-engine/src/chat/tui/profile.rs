@@ -23,8 +23,8 @@ impl Setup {
                 .cloned()
                 .unwrap_or_else(|| "Pick a checkpoint to see it here.".into());
             let mut y = r.y + 1;
-            for (i, part) in why.split(": weaver pull").enumerate() {
-                let (text, ink) = if i == 0 { (part.to_string(), GRAY) } else { (format!("weaver pull{part}"), TEXT) };
+            for (i, part) in why.split(": weaver ").enumerate() {
+                let (text, ink) = if i == 0 { (part.to_string(), GRAY) } else { (format!("weaver {part}"), TEXT) };
                 for line in wrap(&text, inner) {
                     if y > last {
                         return;

@@ -4,8 +4,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/trowel344/weaver/master/install.sh | sh
 #
 # Picks the CUDA build when an NVIDIA GPU (sm_80 or newer) is present and the CPU
-# build otherwise, checks the download against its SHA-256, and puts `weaver` and
-# `pack_q4` in ~/.local/bin. Nothing runs as root and nothing outside that
+# build otherwise, checks the download against its SHA-256, and puts `weaver`,
+# `pack_q4` and `loopedtrans_pack` (the packers `weaver pull` / `weaver import`
+# run) in ~/.local/bin. Nothing runs as root and nothing outside that
 # directory is touched.
 #
 # Settings (environment variables):
@@ -96,7 +97,7 @@ fi
 
 tar -xzf "$tmp/$asset.tar.gz" -C "$tmp"
 mkdir -p "$BIN_DIR"
-for b in weaver pack_q4; do
+for b in weaver pack_q4 loopedtrans_pack; do
     [ -f "$tmp/$asset/$b" ] || die "the archive has no $b"
     # Write beside the target and rename, so a running weaver is never overwritten in place.
     cp "$tmp/$asset/$b" "$BIN_DIR/.$b.new"
@@ -104,7 +105,7 @@ for b in weaver pack_q4; do
     mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"
 done
 
-say "Installed weaver and pack_q4 to $BIN_DIR"
+say "Installed weaver, pack_q4 and loopedtrans_pack to $BIN_DIR"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *)

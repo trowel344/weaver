@@ -90,21 +90,12 @@ fn usage() -> Result<(), String> {
 /// `weaver import FILE.gguf [OUT_DIR]`: write a checkpoint directory (config,
 /// tokenizer, a symlink to the GGUF) that every other command accepts.
 fn import_cmd(args: &[String]) -> Result<(), String> {
-    let Some(file) = args.first() else { return usage() };
-    let file = Path::new(file);
-    let out = match args.get(1) {
-        Some(o) => PathBuf::from(o),
-        None => file.with_extension(""),
+    let Some(file) = args.first().filter(|a| !a.starts_with('-')) else {
+        return Err("usage: weaver import FILE.gguf [--dir LIBRARY]\n  makes a GGUF runnable and adds it to the model list".into());
     };
-    let rep = weaver_engine::gguf_import::import(file, &out)?;
-    if rep.up_to_date {
-        println!("{} is up to date", out.display());
-    } else {
-        println!("{} ({}): wrote {}", out.display(), rep.arch, rep.written.join(", "));
-    }
-    for w in &rep.warnings {
-        eprintln!("warning: {w}");
-    }
+    let library = flag(args, "--dir").map(PathBuf::from).unwrap_or_else(weaver_engine::gguf_import::library_dir);
+    let dest = weaver_engine::gguf_import::install(Path::new(file), &library)?;
+    println!("ready: {}\n  weaver --model {}", dest.display(), dest.display());
     Ok(())
 }
 

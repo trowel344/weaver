@@ -488,6 +488,6 @@ fn a_gguf_download_is_listed_and_explains_itself() {
     assert_eq!(e.name, "Inkling-2-Mini · UD-IQ2_XXS");
     assert!(e.gguf && e.tag().0 == "GGUF");
     let why = e.info.as_ref().err().expect("a GGUF entry cannot load");
-    assert!(why.contains("safetensors") && why.contains("weaver pull") && why.contains("Inkling-2-Mini"), "{why}");
+    assert!(why.contains("weaver import") && why.contains("Inkling-2-Mini-UD-IQ2_XXS.gguf"), "{why}");
     let _ = fs::remove_dir_all(&root);
 }

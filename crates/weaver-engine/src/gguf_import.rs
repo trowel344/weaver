@@ -18,6 +18,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use weaver_model::gguf::{Gguf, GgufValue};
 
@@ -462,4 +463,93 @@ fn generation_config_json(g: &Gguf) -> String {
         o.f("top_p", v);
     }
     o.render() + "\n"
+}
+
+/// Make a GGUF runnable and put it in `library` (the folder `weaver pull`
+/// uses, which the picker scans), in one step:
+///
+/// - a dense model is imported in place: config and tokenizer are written and
+///   the weights are read from the `.gguf` when the model loads (seconds);
+/// - a mixture of experts is imported to `<dest>/.source`, then `pack_q4`
+///   repacks its experts for the pager, as `weaver pull` does (minutes);
+/// - `inkling2_loop` (Inkling-2-Mini) goes through `loopedtrans_pack --gguf`.
+///
+/// Returns the directory to run.
+pub fn install(gguf: &Path, library: &Path) -> Result<PathBuf, String> {
+    let g = weaver_model::gguf::Gguf::open(gguf).map_err(|e| format!("{}: {e}", gguf.display()))?;
+    let arch = g.meta("general.architecture").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let stem = gguf.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+    let dest = library.join(&stem);
+    fs::create_dir_all(library).map_err(|e| format!("{}: {e}", library.display()))?;
+    let experts = g.meta(&format!("{arch}.expert_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+    drop(g);
+
+    if arch == "inkling2_loop" {
+        let packer = sibling_tool("loopedtrans_pack")?;
+        eprintln!("weaver: packing {stem} (Inkling, experts to 3 bits; this takes a few minutes)");
+        run(Command::new(&packer).arg("--gguf").arg(gguf).arg("--out").arg(&dest))?;
+        return Ok(dest);
+    }
+    if experts == 0 {
+        let rep = import(gguf, &dest)?;
+        for w in &rep.warnings {
+            eprintln!("weaver: {w}");
+        }
+        return Ok(dest);
+    }
+
+    // A mixture of experts: import beside the result, then pack.
+    let src = dest.join(".source");
+    let rep = import(gguf, &src)?;
+    for w in &rep.warnings {
+        eprintln!("weaver: {w}");
+    }
+    if dest.join("experts.q4").is_file() && dest.join("dense").is_dir() && rep.up_to_date {
+        return Ok(dest);
+    }
+    let packer = sibling_tool("pack_q4")?;
+    eprintln!("weaver: packing {stem}'s {experts} experts per layer for the pager (one pass over the weights; this takes a while)");
+    run(Command::new(&packer)
+        .arg("--src")
+        .arg(&src)
+        .arg("--dense")
+        .arg(dest.join("dense"))
+        .arg("--container")
+        .arg(dest.join("experts.q4")))?;
+    // The tokenizer and configs sit beside dense/, where the loader looks.
+    for f in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"] {
+        if src.join(f).is_file() {
+            fs::copy(src.join(f), dest.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
+        }
+    }
+    Ok(dest)
+}
+
+/// A helper binary shipped beside `weaver` (or on PATH).
+fn sibling_tool(name: &str) -> Result<PathBuf, String> {
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(name)));
+    if let Some(p) = here.filter(|p| p.is_file()) {
+        return Ok(p);
+    }
+    std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
+        .ok_or_else(|| format!("{name} was not found next to weaver or on PATH; reinstall Weaver"))
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let status = cmd.status().map_err(|e| format!("run {:?}: {e}", cmd.get_program()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{:?} failed (exit {})", cmd.get_program(), status.code().unwrap_or(-1)))
+    }
+}
+
+/// The folder `weaver pull` downloads into: `$WEAVER_PULL_DIR`, else
+/// `~/.local/share/weaver/models`.
+pub fn library_dir() -> PathBuf {
+    std::env::var_os("WEAVER_PULL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/weaver/models")))
+        .unwrap_or_else(|| PathBuf::from("models"))
 }

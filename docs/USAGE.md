@@ -23,6 +23,25 @@ deleted afterwards unless you pass `--keep-source`). Gated models need `HF_TOKEN
 a token from `hf auth login`. `weaver` then lists the model on its setup screen, or
 `weaver --model Qwen/Qwen3.5-4B` starts it directly.
 
+## GGUF models
+
+Weaver runs GGUF files, the format llama.cpp uses, as well as safetensors.
+
+```sh
+weaver pull unsloth/Inkling-2-Mini-GGUF            # lists the quantizations and sizes
+weaver pull unsloth/Inkling-2-Mini-GGUF:IQ2_XXS    # downloads one and makes it runnable
+weaver import ~/models/some-model-Q4_K_M.gguf      # a GGUF already on disk
+```
+
+A dense model is ready in seconds: its config and tokenizer are read from the file's
+own metadata and its weights straight from the GGUF. A mixture of experts is then packed
+for the expert pager, one pass over the weights (a 35B model takes about three minutes).
+The result appears in the model list. Every llama.cpp quantization type decodes,
+including the IQ1/IQ2/IQ3 codebook types. Supported architectures: `llama`, `qwen2`,
+`qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe` and `inkling2_loop`; other GGUFs
+are refused with a message naming their architecture. Split GGUFs (`-00001-of-0000N`)
+and tokenizers other than byte-level BPE are not supported yet.
+
 ## Requirements
 
 Weaver is research software tuned for one machine, and every number in this repository
