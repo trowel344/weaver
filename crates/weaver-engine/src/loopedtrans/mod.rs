@@ -59,7 +59,7 @@ pub use model::{prefill_chunk, LoopLayer, LoopModel};
 pub(crate) use cache::{nat_store, q3_autoload, q3_store, read_blob, slot_layout, GpuExperts, Prefetch};
 pub(crate) use experts::expert_forward;
 pub(crate) use kv::{
-    kv_q4_row_bytes, l2clip, mix, mix_rows, par_rows, rms, rms_rows, Depth,
+    DevHist, kv_q4_row_bytes, l2clip, mix, mix_rows, par_rows, rms, rms_rows, Depth,
 };
 pub(crate) use model::{cores, ATTN_ROWS, GEMM_ROWS, MOE_ROWS};
 

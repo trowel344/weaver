@@ -1091,6 +1091,46 @@ page cache does the same 112 MB at 15-20 GB/s while the demand path reads at
 3.3 GB/s, so the time is in cold reads, not in a read/copy ordering. Prefetch
 on remains right: 9.34 / 9.60 against 8.42 / 8.48 off, same session.
 
+**Device-resident dense decode (2026-12-02, `WEAVER_LOOP_DEVSTEP=0` keeps the host glue).**
+The residual stream (depth-mixture blocks), the four convolution histories per application,
+the loop's message bank, controllers, norms, K/V convolutions + clipping + ring write, the
+sigmoid gate, routing top-k and the final mix/unembed/softcap all run as kernels
+(`loopedtrans/devstep.rs`, `ink_*` section of `weaver_gpu.cu`). A layer is queued without
+waiting; the one readback is the router's picks (16 words, plus the read-ahead's), one sync per
+layer. Per token, counted with an LD_PRELOAD shim on cudaLaunchKernel/cudaMemcpyAsync/
+cudaStreamSynchronize (decode-only, difference of 8 and 40 generated tokens):
+
+| per token | host glue | device step, first cut | device step, grouped |
+|---|---|---|---|
+| kernel launches | 1022 | 1669 | **1283** |
+| stream syncs | ~800 | ~58 | **~58** (48 layer syncs + expert-load copies) |
+| async memcpys | ~1640 | ~117 | **~117** |
+
+Launches go *up* (every elementwise op is its own kernel now) while the round trips fall 14x;
+the host queues a token's dense half in ~1.3 ms, so the card, not launch overhead, is the limit.
+Grouping (`wg_d_q4_grouped`: wq+wg, wk+wv, tap projections, gain+forget, all routers of a layer
+and its read-ahead in one grid + one top-k launch) removed 386 launches and moved time by less
+than the noise. GPU time per token by stage (`WEAVER_DEVSTEP_PROF=1`): dense ~12-13 ms
+(projections 3.7, mixtures+controllers 2.9, routing 1.8, attention 1.35, gate+wo 1.0, final 1.1);
+the routed MoE kernels another ~13 ms; the rest of the token is expert loading.
+
+A/B, one session, alternating, 64 decode tokens, identical continuation text in all runs:
+
+| context | host glue ms/token (tok/s) | device step ms/token (tok/s) |
+|---|---|---|
+| 96 | 110.2 / 92.9 (9.1 / 10.8) | **64.3 / 68.5 (15.6 / 14.6)** |
+| 4096 | 144.0 / 154.1 (6.9 / 6.5) | **123.2 / 129.9 (8.1 / 7.7)** |
+
+Parity (`device_step_matches_host_*`, same card, host-glue path as reference, per layer
+application and logits): equal to ~1e-7 after one layer, ~1e-4 by the seventh and 1e-3 at worst
+by 36 applications. That growth is fp32 reordering (CUDA block sums, `expf`, FMA contraction)
+amplified by the fixtures' random weights, not a glue error; a router near-tie (two experts
+3e-5 apart at the cut) flips an expert once the paths differ, after which the comparison stops
+(12 and 20 of 46 tokens on the loop fixture, all 46 on the flat one). The 1e-4 target holds for
+the first layers and for logits on the flat fixture (1.1e-4); it does not for the looped one.
+Not done: CUDA graph capture (the host already queues a layer in ~25 us), fusing the
+unembedding with softcap, a one-launch controller.
+
 **Layout (2026-11-26): one folder, no family names in the code.** The decoder
 lives in `src/loopedtrans/`, split by concern: `mod.rs` (module doc, stage
 profiling, re-exports), `config.rs` (family recognition), `layer.rs` (dense

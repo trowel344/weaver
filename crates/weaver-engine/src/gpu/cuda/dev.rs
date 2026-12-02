@@ -517,3 +517,111 @@ pub fn prof_between(a: usize, b: usize) -> f32 {
 pub fn sync() -> bool {
     unsafe { wg_d_sync() == 0 }
 }
+
+// ---------------------------------------------------------------------------
+// Inkling 2 device-resident decode: launch-only wrappers (device pointers in,
+// nothing returned; see the `ink` section of `bench/weaver_gpu.cu`).
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn cf(p: u64) -> *const f32 {
+    p as *const f32
+}
+
+pub fn ink_mix(src: u64, nsrc: usize, d: usize, queries: u64, nq: usize, normv: bool, nw: u64, eps: f32, out: u64) -> bool {
+    unsafe { wg_ink_mix(cf(src), nsrc as i32, d as i32, cf(queries), nq as i32, normv as i32, cf(nw), eps, f(out)) == 0 }
+}
+
+pub fn ink_rmsw(x: u64, w: u64, d: usize, nv: usize, eps: f32, out: u64) -> bool {
+    unsafe { wg_ink_rmsw(cf(x), cf(w), d as i32, nv as i32, eps, f(out)) == 0 }
+}
+
+pub fn ink_cat(dest: u64, msg: u64, d: usize, cat: u64) -> bool {
+    unsafe { wg_ink_cat(cf(dest), cf(msg), d as i32, f(cat)) == 0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ink_ctrl_comb(dest: u64, msg: u64, g: u64, fg: u64, d: usize, nw: u64, eps: f32, out: u64) -> bool {
+    unsafe { wg_ink_ctrl_comb(cf(dest), cf(msg), cf(g), cf(fg), d as i32, cf(nw), eps, f(out)) == 0 }
+}
+
+/// `mode` 0 writes `out`, 1 adds to it.
+pub fn ink_conv_static(x: u64, hist: u64, w: u64, c: usize, width: usize, mode: i32, out: u64) -> bool {
+    unsafe { wg_ink_conv_static(cf(x), f(hist), cf(w), c as i32, width as i32, mode, f(out)) == 0 }
+}
+
+/// Everything `ink_qkv` needs that is not a pointer.
+#[derive(Clone, Copy)]
+pub struct InkQkv {
+    pub h: usize,
+    pub kvh: usize,
+    pub hd: usize,
+    pub dr: usize,
+    pub width: usize,
+    pub dynamic: bool,
+    pub q4: bool,
+    pub value_norm: bool,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub tau: f32,
+    pub eps: f32,
+    pub slot: usize,
+    pub cap: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ink_qkv(
+    p: &InkQkv, q: u64, qscale: u64, r: u64, rscale: u64, kraw: u64, vraw: u64, genk: u64, genv: u64, kw: u64, vw: u64,
+    khist: u64, vhist: u64, kring: u64, vring: u64,
+) -> bool {
+    unsafe {
+        wg_ink_qkv(
+            p.h as i32, p.kvh as i32, p.hd as i32, p.dr as i32, p.width as i32, p.dynamic as i32, p.q4 as i32, p.value_norm as i32,
+            p.qk_clip, p.rel_clip, p.tau, p.eps, p.slot as i32, p.cap as i32, f(q), cf(qscale), f(r), cf(rscale), cf(kraw), cf(vraw),
+            cf(genk), cf(genv), cf(kw), cf(vw), f(khist), f(vhist), kring as *mut u8, vring as *mut u8,
+        ) == 0
+    }
+}
+
+/// `geom` is `[h, kvh, hd, dr, extent, window (0 = full), cap, pos0, first_kept, q4]`, as `loop_attn`.
+#[allow(clippy::too_many_arguments)]
+pub fn ink_attn(q: u64, r: u64, sink: u64, kc: u64, vc: u64, table: u64, geom: [usize; 10], scale: f32, ctx: u64) -> bool {
+    let [h, kvh, hd, dr, ext, window, cap, pos0, first_kept, q4] = geom;
+    let rc = unsafe {
+        wg_ink_attn(cf(q), cf(r), cf(sink), kc as *const u8, vc as *const u8, cf(table), h as i32, kvh as i32, hd as i32, dr as i32, ext as i32, window as i32, cap as i32, pos0 as i32, first_kept as i32, scale, f(ctx), q4 as i32)
+    };
+    rc == 0
+}
+
+pub fn ink_gate(ctx: u64, gate: u64, n: usize) -> bool {
+    unsafe { wg_ink_gate(f(ctx), cf(gate), n as i32) == 0 }
+}
+
+/// Router top-k of `bias.len()` score vectors (`ne` each, back to back) into
+/// `out` (per vector `k` indices then `k` weights, 32-bit words), vector `v`
+/// selected with `bias[v]`.
+pub fn ink_route(scores: u64, bias: &[u64], ne: usize, k: usize, scale: f32, use_bias: bool, out: u64) -> bool {
+    let b = |i: usize| cf(bias.get(i).copied().unwrap_or(bias[0]));
+    unsafe { wg_ink_route(cf(scores), b(0), b(1), b(2), bias.len() as i32, ne as i32, k as i32, scale, use_bias as i32, out as *mut u32) == 0 }
+}
+
+/// `n` 4-bit matrices of one shape (`rows x cols`), outputs back to back; `xs`
+/// is the one shared input (`per_x` false) or `n` inputs `cols` apart.
+#[allow(clippy::too_many_arguments)]
+pub fn q4_group(qb: u64, sb: u64, n: usize, rows: usize, cols: usize, group: usize, x: u64, per_x: bool, out: u64) -> bool {
+    if per_x { q4_grouped_x(qb, sb, n, rows, cols, group, x, out) } else { q4_grouped(qb, sb, n, rows, cols, group, x, out) }
+}
+
+pub fn ink_softcap(x: u64, n: usize, unpadded: usize, cap: f32) -> bool {
+    unsafe { wg_ink_softcap(f(x), n as i32, unpadded as i32, cap) == 0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ink_moe(fmt: i32, tab: &[super::ffi::LoopExpertDev], d: usize, inter: usize, gc: f32, uc: f32, x: u64, out: u64) -> bool {
+    !tab.is_empty() && unsafe { wg_ink_moe(fmt, tab.as_ptr(), tab.len() as i32, d as i32, inter as i32, gc, uc, cf(x), f(out)) == 0 }
+}
+
+/// Pinned host words `[at, at + n)` viewed as `u32`, for the router's output.
+pub fn d2h_words(dst: &Pinned, at: usize, src: u64, n: usize) -> bool {
+    d2h(dst, at, src, n)
+}

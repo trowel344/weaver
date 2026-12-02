@@ -165,6 +165,26 @@ pub struct LoopState {
     pub(crate) pos: usize,
     pub(crate) apps: Vec<AppState>,
     pub(crate) ctx: usize,
+    /// The convolution histories on the card, per application, for the
+    /// device-resident decode step (see `devstep`). Empty until it first runs.
+    pub(crate) dev: Vec<DevHist>,
+}
+
+/// One application's four convolution histories on the card (attention, MoE,
+/// K, V; the host's `*_hist` vectors back to back). When `on_dev` the card's
+/// copy is current and the host vectors are stale.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DevHist {
+    pub(crate) ptr: u64,
+    pub(crate) on_dev: bool,
+}
+
+impl Drop for LoopState {
+    fn drop(&mut self) {
+        for h in &self.dev {
+            crate::gpu::free_ptr(h.ptr);
+        }
+    }
 }
 
 impl LoopState {
