@@ -1,0 +1,413 @@
+use super::*;
+
+use super::*;
+
+#[test]
+fn terminal_width_counts_cells_not_chars() {
+    assert_eq!(width("abc"), 3);
+    assert_eq!(width("😊"), 2);
+    assert_eq!(width("漢"), 2);
+    assert_eq!(width("❤️"), 2);
+    assert_eq!(width("👨‍👩‍👧‍👦"), 2);
+    assert_eq!(width("🇺🇸"), 2);
+    assert_eq!(width("1️⃣"), 2);
+    assert_eq!(width("e\u{301}"), 1);
+}
+
+#[test]
+fn streaming_cancel_check_leaves_typed_ahead_keys_alone() {
+    let mut input = Input::new();
+    input.unread(Key::Char('a'));
+    input.unread(Key::Enter);
+    let mut empty: &[u8] = b"";
+    // No new bytes: the check must not hand back the queued keys. Doing so
+    // made the sink's unread loop spin forever.
+    assert_eq!(input.poll_new_from(&mut empty), None);
+    assert_eq!(input.poll_new_from(&mut empty), None);
+    assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Char('a')));
+    assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Enter));
+}
+
+#[test]
+fn streaming_cancel_check_reads_bytes_from_the_terminal() {
+    let mut input = Input::new();
+    let mut bytes: &[u8] = b"z";
+    assert_eq!(input.poll_new_from(&mut bytes), Some(Key::Char('z')));
+    assert_eq!(input.poll_new_from(&mut bytes), None);
+}
+
+#[test]
+fn keys_read_while_streaming_come_back_in_order() {
+    let mut input = Input::new();
+    input.unread(Key::Char('a'));
+    input.unread(Key::Char('b'));
+    input.unread(Key::Enter);
+    assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Char('a')));
+    assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Char('b')));
+    assert_eq!(input.read_key(Some(Duration::ZERO)), Some(Key::Enter));
+}
+
+#[test]
+fn fit_and_wrap_never_exceed_the_cell_budget() {
+    assert_eq!(fit("abc😊def", 5), "abc…");
+    for max in 4..16 {
+        for line in wrap_chat("Hello 😊 world 漢字", max) {
+            assert!(width(&line) <= max, "{line:?} exceeds {max} cells");
+        }
+    }
+}
+
+#[test]
+fn thinking_has_its_own_block_and_can_be_collapsed() {
+    let mut chat = Chat::new();
+    chat.messages.push(ChatMessage {
+        role: ChatRole::Assistant,
+        text: "Final answer.".to_string(),
+        thinking: Some("private reasoning".to_string()),
+        detail: None,
+    });
+
+    let shown: Vec<String> = chat
+        .transcript(40, None)
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    // No heading: the reasoning is a gutter, and the answer carries no label.
+    assert!(!shown.iter().any(|line| line == "REASONING" || line == "WEAVER"));
+    assert!(shown.iter().any(|line| line.contains("private reasoning")));
+    assert!(shown.iter().any(|line| line == "Final answer."));
+
+    chat.show_thinking = false;
+    let collapsed: Vec<String> = chat
+        .transcript(40, None)
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    assert!(!collapsed.iter().any(|line| line.contains("private reasoning")));
+    assert!(collapsed
+        .iter()
+        .any(|line| line.contains("reasoning · 17 chars · ctrl-t")));
+}
+
+#[test]
+fn streaming_reasoning_sits_above_a_bare_answer() {
+    let chat = Chat::new();
+    let lines = chat.transcript(40, Some(("reasoning here", "answer here")));
+    assert_eq!(lines[0].text, "reasoning here");
+    assert_eq!(lines[0].lead, Some(("▏ ", FAINT)));
+    assert_eq!(lines[1].text, "");
+    assert_eq!(lines[2].text, "answer here");
+    assert!(lines[2].lead.is_none());
+}
+
+#[test]
+fn user_turns_are_marked_with_the_composer_arrow() {
+    let mut chat = Chat::new();
+    chat.messages.push(ChatMessage {
+        role: ChatRole::User,
+        text: "hello there".to_string(),
+        thinking: None,
+        detail: None,
+    });
+    let lines = chat.transcript(40, None);
+    assert_eq!(lines[0].text, "hello there");
+    assert_eq!(lines[0].lead, Some(("❯ ", ACCENT_BOLD)));
+    assert!(!lines[0].text.contains("YOU"));
+}
+
+
+/// Visible cells only: the palette's SGR sequences carry no layout.
+fn visible(text: &str) -> String {
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in text.chars() {
+        if ch == '\x1b' {
+            esc = true;
+        } else if esc {
+            esc = ch != 'm';
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_frame_is_one_clean_column() {
+    let mut chat = Chat::new();
+    chat.messages.push(ChatMessage {
+        role: ChatRole::User,
+        text: "how do i build it with `cargo`?".to_string(),
+        thinking: None,
+        detail: None,
+    });
+    chat.messages.push(ChatMessage {
+        role: ChatRole::Assistant,
+        text: "## Build\n\nRun **this**:\n\n`cargo build --release`\n\n- one flag\n- another\n\n> it takes a minute\n\n[docs](https://x.dev)".to_string(),
+        thinking: Some("the user wants the build command".to_string()),
+        detail: Some("64 tok · 9.8 tok/s".to_string()),
+    });
+    let meta = ChatMeta {
+        name: "ornith-35b".to_string(),
+        ctx: 96000,
+        thinking: true,
+    };
+    let (w, h) = (88, 28);
+    let canvas = chat.draw(&meta, w, h, None).unwrap();
+    let rows: Vec<String> = canvas.lines.iter().map(|l| visible(&l.text)).collect();
+    for (i, row) in rows.iter().enumerate() {
+        println!("{i:>2}|{row}");
+    }
+    for (i, line) in canvas.lines.iter().enumerate() {
+        assert!(line.width <= w, "row {i} is {} cells wide", line.width);
+    }
+    let all = rows.join("\n");
+    // No role headings at all; the arrow and the gutter are the only marks.
+    for label in ["YOU", "WEAVER", "REASONING", "MODEL"] {
+        assert!(!all.contains(label), "{label} is still on screen:\n{all}");
+    }
+    assert!(all.contains("❯ how do i build it with cargo?"));
+    assert!(all.contains("▏ the user wants the build command"));
+    // Markdown: markup is gone, the blocks are there.
+    assert!(all.contains("Build") && !all.contains("## Build"), "{all}");
+    assert!(all.contains("• one flag"), "{all}");
+    assert!(all.contains("▏ it takes a minute"), "{all}");
+    assert!(all.contains("docs https://x.dev"), "{all}");
+    assert!(all.contains("cargo build --release"));
+    // Two rules close the composer bar; the header carries none.
+    let bars = rows.iter().filter(|r| r.trim_start().starts_with('─')).count();
+    assert_eq!(bars, 2, "{all}");
+    // The composer is the same arrow, on the same column.
+    assert!(all.lines().any(|r| r.trim_start().starts_with("❯ send a message")), "{all}");
+    // The composer bar is docked: its rules span the whole terminal.
+    let bars: Vec<&String> = rows.iter().filter(|r| r.starts_with('─')).collect();
+    assert_eq!(bars.len(), 2, "{all}");
+    for bar in bars {
+        assert_eq!(bar.chars().count(), w, "composer bar does not span the terminal");
+    }
+    // Header keeps only the model, context and build, and is centred.
+    let head = &rows[1];
+    assert!(!head.contains("weaver"), "{head}");
+    assert!(!head.contains('▌'), "{head}");
+    assert!(head.contains("ornith-35b"), "{head}");
+    assert!(head.contains("ctx 96,000") && head.contains("v"), "{head}");
+    let lead = head.chars().count() - head.trim_start().chars().count();
+    let centred = (w - head.trim().chars().count()) / 2;
+    assert!(lead.abs_diff(centred) <= 1, "header is not centred: {head:?}");
+    assert!(!rows[2].contains('─'), "a bar is still above the chat:\n{all}");
+    // The footer keeps a backdrop cell at the corner, so nothing is painted
+    // into the final column where an erase would drop it.
+    assert!(
+        canvas.lines[h - 2].width <= w - 1,
+        "footer reaches the corner"
+    );
+    assert!(canvas.lines[h - 2].text.contains(GRAY), "footer stats lost their colour");
+}
+
+#[test]
+fn markdown_blocks_and_inline_spans() {
+    let rows = wrap_md("## Title\n\n- one\n- two\n\n> quoted\n\n---\n\nplain", 40);
+    assert!(rows.iter().any(|(t, md)| *md == Md::Heading && t == "Title"), "{rows:?}");
+    assert!(rows.iter().any(|(t, md)| *md == Md::Prose && t == "• one"), "{rows:?}");
+    assert!(rows.iter().any(|(t, md)| *md == Md::Quote && t == "▏ quoted"), "{rows:?}");
+    assert!(rows.iter().any(|(_, md)| *md == Md::Rule), "{rows:?}");
+    // Markers never reach the screen.
+    let shown: String = rows.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!shown.contains("##") && !shown.contains("- one") && !shown.contains("> quoted"));
+
+    let runs = inline_runs("see [docs](https://x.dev) and *soft* dawn");
+    assert!(runs.iter().any(|(t, k)| t == "docs" && matches!(k, Kind::Link)), "{runs:?}");
+    assert!(runs.iter().any(|(t, k)| t.trim() == "https://x.dev" && matches!(k, Kind::Url)), "{runs:?}");
+    assert!(runs.iter().any(|(t, k)| t == "soft" && matches!(k, Kind::Italic)), "{runs:?}");
+    assert!(runs.iter().any(|(t, _)| t == "see "), "{runs:?}");
+}
+
+#[test]
+fn prose_marks_up_code_and_bold_only() {
+    let runs = inline_runs("call `foo()` and **stop**");
+    let kinds: Vec<Kind> = runs.iter().map(|(_, k)| *k).collect();
+    assert!(matches!(kinds[1], Kind::Code));
+    assert!(matches!(kinds[3], Kind::Bold));
+    assert_eq!(runs[1].0, "foo()");
+    assert_eq!(runs[3].0, "stop");
+    // An unclosed marker is literal text, not a half-applied style.
+    assert_eq!(inline_runs("a `b").len(), 1);
+}
+
+#[test]
+fn fade_starts_at_the_backdrop_and_keeps_bold() {
+    let dim = fade_style(TEXT, 0.0);
+    assert!(dim.contains("38;2;5;6;7"), "{dim}");
+    assert_eq!(fade_style(TEXT, 1.0), TEXT);
+    assert!(fade_style(TEXT_BOLD, 0.0).starts_with("\x1b[1m"));
+    // Reverse video has no colour to blend and must survive untouched.
+    assert_eq!(fade_style(CURSOR, 0.0), CURSOR);
+}
+
+#[test]
+fn input_window_stays_within_the_input_row() {
+    let input: Vec<char> = "a😊bc".chars().collect();
+    for cursor in 0..=input.len() {
+        for max in 4..8 {
+            let (start, end) = input_window(&input, cursor, max);
+            let text: String = input[start..end].iter().collect();
+            let cursor_cell = usize::from(cursor >= input.len());
+            assert!(
+                width(&text) + cursor_cell <= max,
+                "{text:?} at cursor {cursor} exceeds {max} cells"
+            );
+        }
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "weaver-tui-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).expect("scratch dir");
+    path
+}
+
+fn checkpoint(dir: &Path) {
+    fs::create_dir_all(dir).expect("checkpoint dir");
+    fs::write(dir.join("config.json"), "{}").expect("config.json");
+}
+
+#[test]
+fn chat_wrap_keeps_code_tables_and_list_indent() {
+    let text = "Here:\n```python\ndef f(x):\n    return  x  * 2\n```\n| a  | bb |\n|----|----|\n  - a nested item that is long enough to wrap onto a second row";
+    let rows = wrap_chat(text, 24);
+    assert!(rows.contains(&"    return  x  * 2".to_string()), "{rows:?}");
+    assert!(rows.contains(&"| a  | bb |".to_string()), "{rows:?}");
+    let item: Vec<&String> = rows.iter().filter(|r| r.contains("nested") || r.contains("second")).collect();
+    assert!(item.iter().all(|r| r.starts_with("  ")), "{rows:?}");
+    assert!(rows.iter().all(|r| width(r) <= 24), "{rows:?}");
+    // A long code line is cut, not dropped.
+    let long = wrap_chat("```\nabcdefghijklmnopqrstuvwxyz\n```", 10);
+    assert_eq!(long.concat().replace("```", ""), "abcdefghijklmnopqrstuvwxyz");
+    // Control bytes are still neutralised.
+    assert!(!wrap_chat("a\x1b[2Jb", 20).concat().contains('\x1b'));
+}
+
+#[test]
+fn profile_window_opens_beside_the_setup_window() {
+    for (w, h) in [(80, 24), (100, 30), (120, 40), (160, 48)] {
+        let (main, profile) = split_rects(w, h, 0.0);
+        assert_eq!(main.w, MAIN_W, "{w}x{h}: setup holds its width at rest");
+        assert_eq!(profile.w, 0, "{w}x{h}: profile closed at rest");
+        assert_eq!(main.x, (w - main.w) / 2, "{w}x{h}: setup centred at rest");
+
+        let mut prev = (main.w, 0);
+        for step in 0..=10 {
+            let (main, profile) = split_rects(w, h, step as f64 / 10.0);
+            assert_eq!(main.w, MAIN_W, "{w}x{h}: setup width fixed at step {step}");
+            assert!(main.x + main.w <= w, "{w}x{h}: setup {main:?} off screen");
+            assert!(profile.x + profile.w <= w, "{w}x{h}: profile {profile:?} off screen");
+            assert!(main.y + main.h <= h && profile.y + profile.h <= h);
+            assert!(profile.w >= prev.1, "profile shrank at step {step}");
+            assert!(main.x + main.w <= profile.x, "{w}x{h}: windows overlap at step {step}");
+            assert!(profile.w <= PROFILE_MAX, "{w}x{h}: profile too wide");
+            prev = (main.w, profile.w);
+        }
+        let (main, profile) = split_rects(w, h, 1.0);
+        assert!(profile.w > 0 && main.w > 0, "{w}x{h}: both windows visible");
+        assert_eq!(main.y, profile.y);
+        assert_eq!(main.h, profile.h);
+        assert_eq!(main.x, (w - (profile.x + profile.w - main.x)) / 2, "group centred");
+    }
+}
+
+#[test]
+fn settings_steps_double() {
+    assert_eq!(step_doubling(4096, 1, 1024, 131072), 8192);
+    assert_eq!(step_doubling(4096, -1, 1024, 131072), 2048);
+    assert_eq!(step_doubling(131072, 1, 1024, 131072), 131072);
+    assert_eq!(step_doubling(512, 1, 64, 32768), 1024);
+}
+
+#[test]
+fn a_listed_checkpoint_must_be_loadable() {
+    let root = std::env::temp_dir().join(format!("weaver-runnable-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mk = |name: &str, files: &[&str]| {
+        let d = root.join(name);
+        fs::create_dir_all(&d).unwrap();
+        for f in files {
+            fs::write(d.join(f), "").unwrap();
+        }
+        d
+    };
+    // A test fixture: config and weights, no tokenizer.
+    let fixture = mk("fixture", &["config.json", "model.safetensors"]);
+    let e = runnable(&fixture, false).unwrap_err();
+    assert!(e.contains("no tokenizer.json"), "{e}");
+    // A GGUF download: config and tokenizer, but GGUF weights.
+    let gguf = mk("gguf", &["config.json", "tokenizer.json", "m-Q4_K_M.gguf"]);
+    let e = runnable(&gguf, false).unwrap_err();
+    assert!(e.contains("GGUF"), "{e}");
+    // A dense HF checkpoint.
+    let hf = mk("hf", &["config.json", "tokenizer.json", "model.safetensors"]);
+    assert!(runnable(&hf, false).is_ok());
+    // A packed checkpoint: weights in dense/, tokenizer beside dense/.
+    mk("packed", &["tokenizer.json"]);
+    let dense = mk("packed/dense", &["config.json", "layer000.safetensors"]);
+    assert!(runnable(&dense, true).is_ok());
+    // ...and without the tokenizer, the reason names the packed directory.
+    let bare = mk("bare/dense", &["config.json", "layer000.safetensors"]);
+    let e = runnable(&bare, true).unwrap_err();
+    assert!(e.contains("bare") && e.contains("no tokenizer.json"), "{e}");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn discovery_finds_nested_checkpoints_and_skips_cache_noise() {
+    let root = scratch("scan");
+    checkpoint(&root.join("nested/model"));
+    checkpoint(&root.join(".hidden/model"));
+    checkpoint(&root.join("blobs/abc123"));
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    scan_root(&root, 4, &mut out, &mut seen);
+
+    let names: Vec<&str> = out.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, vec!["model"]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn huggingface_snapshots_use_the_current_revision_and_a_friendly_name() {
+    let root = scratch("hf");
+    let repo = root.join("models--Qwen--Qwen2.5-0.5B-Instruct");
+    checkpoint(&repo.join("snapshots/aaa"));
+    checkpoint(&repo.join("snapshots/bbb"));
+    fs::create_dir_all(repo.join("refs")).expect("refs");
+    fs::write(repo.join("refs/main"), "bbb\n").expect("refs/main");
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    scan_root(&root, 4, &mut out, &mut seen);
+
+    assert_eq!(out.len(), 1, "only the current revision should be listed");
+    assert_eq!(out[0].name, "Qwen/Qwen2.5-0.5B-Instruct");
+    assert!(out[0].path.ends_with("snapshots/bbb"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_dense_directory_beside_an_expert_container_is_listed_as_packed() {
+    let root = scratch("packed");
+    checkpoint(&root.join("ornith/dense"));
+    fs::write(root.join("ornith/experts.q4"), b"").expect("experts.q4");
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    scan_root(&root, 4, &mut out, &mut seen);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].name, "ornith");
+    assert!(out[0].packed.is_some());
+    let _ = fs::remove_dir_all(&root);
+}

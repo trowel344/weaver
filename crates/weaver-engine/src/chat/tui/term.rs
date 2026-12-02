@@ -1,0 +1,330 @@
+#![allow(unused_imports)]
+use super::*;
+
+pub(crate) struct Terminal {
+    pub(crate) saved: Option<String>,
+}
+
+impl Terminal {
+    pub(crate) fn enter() -> Result<Terminal, String> {
+        let saved = Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let status = Command::new("stty")
+            .args(["raw", "-echo", "min", "0", "time", "0"])
+            .status()
+            .map_err(|e| format!("start terminal raw mode: {e}"))?;
+        if !status.success() {
+            return Err("start terminal raw mode: stty failed".into());
+        }
+
+        print!("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        Ok(Terminal { saved })
+    }
+
+    pub(crate) fn size() -> (usize, usize) {
+        let out = Command::new("stty")
+            .arg("size")
+            .stdin(Stdio::inherit())
+            .output()
+            .ok();
+        if let Some(out) = out.filter(|o| o.status.success()) {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut it = text.split_whitespace();
+            if let (Some(rows), Some(cols)) = (it.next(), it.next()) {
+                if let (Ok(rows), Ok(cols)) = (rows.parse(), cols.parse()) {
+                    if rows >= 10 && cols >= 20 {
+                        return (cols, rows);
+                    }
+                }
+            }
+        }
+        (80, 24)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        print!("\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = io::stdout().flush();
+        if let Some(saved) = self.saved.take() {
+            let _ = Command::new("stty").arg(saved).status();
+        } else {
+            let _ = Command::new("stty").arg("sane").status();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    BackTab,
+    Enter,
+    Esc,
+    Backspace,
+    Delete,
+    Home,
+    End,
+    Char(char),
+    CtrlC,
+    CtrlD,
+    CtrlT,
+}
+
+pub(crate) struct Input {
+    pub(crate) stdin: io::Stdin,
+    pub(crate) buf: Vec<u8>,
+    pub(crate) esc_at: Option<Instant>,
+    /// Keys read while a reply was streaming, handed back in order so typed
+    /// ahead input is not swallowed by the cancel check.
+    pub(crate) pushback: Vec<Key>,
+}
+
+impl Input {
+    pub(crate) fn new() -> Input {
+        Input {
+            stdin: io::stdin(),
+            buf: Vec::new(),
+            esc_at: None,
+            pushback: Vec::new(),
+        }
+    }
+
+    /// Hand a key back to the next [`read_key`](Self::read_key).
+    pub(crate) fn unread(&mut self, key: Key) {
+        self.pushback.push(key);
+    }
+
+    /// Take a key that has just arrived, without sleeping and without touching
+    /// keys already queued for the composer.
+    ///
+    /// This is what the streaming cancel check uses. Handing it a queued key
+    /// would put that check back where it started: the sink re-queues every
+    /// key except Esc and Ctrl-C, so one letter typed during a reply used to
+    /// spin forever and wedge the TUI until it was killed. Queued keys are
+    /// typed-ahead text, not input for this check.
+    pub(crate) fn poll_new(&mut self) -> Option<Key> {
+        let mut stdin = io::stdin();
+        self.poll_new_from(&mut stdin)
+    }
+
+    /// [`Self::poll_new`] against an arbitrary reader, so tests never read the
+    /// real terminal.
+    pub(crate) fn poll_new_from(&mut self, stdin: &mut impl io::Read) -> Option<Key> {
+        loop {
+            if let Some(key) = self.next_key() {
+                return Some(key);
+            }
+            let mut tmp = [0u8; 1];
+            match stdin.read(&mut tmp) {
+                Ok(0) => return None,
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Read one key. `Some(Duration::ZERO)` is a non-blocking poll.
+    pub(crate) fn read_key(&mut self, timeout: Option<Duration>) -> Option<Key> {
+        if !self.pushback.is_empty() {
+            return Some(self.pushback.remove(0));
+        }
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            if let Some(key) = self.next_key() {
+                return Some(key);
+            }
+            if let Some(deadline) = deadline {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+
+            // One byte at a time: bytes the user types ahead must stay in the
+            // terminal queue for the chat loop that follows these screens.
+            let mut tmp = [0u8; 1];
+            match self.stdin.read(&mut tmp) {
+                Ok(0) => {}
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Some(Key::CtrlC),
+            }
+
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(8)));
+                }
+                None => std::thread::sleep(Duration::from_millis(8)),
+            }
+        }
+    }
+
+    pub(crate) fn next_key(&mut self) -> Option<Key> {
+        if self.buf.is_empty() {
+            self.esc_at = None;
+            return None;
+        }
+
+        match self.buf[0] {
+            b'\t' => {
+                self.take(1);
+                Some(Key::Tab)
+            }
+            b'\r' | b'\n' => {
+                self.take(1);
+                Some(Key::Enter)
+            }
+            0x7f | 0x08 => {
+                self.take(1);
+                Some(Key::Backspace)
+            }
+            0x03 => {
+                self.take(1);
+                Some(Key::CtrlC)
+            }
+            0x04 => {
+                self.take(1);
+                Some(Key::CtrlD)
+            }
+            0x14 => {
+                self.take(1);
+                Some(Key::CtrlT)
+            }
+            0x1b => self.escape_key(),
+            b if b < 0x20 => {
+                self.take(1);
+                Some(Key::Char(b as char))
+            }
+            _ => self.utf8_key(),
+        }
+    }
+
+    pub(crate) fn escape_key(&mut self) -> Option<Key> {
+        let now = Instant::now();
+        let first = *self.esc_at.get_or_insert(now);
+        let expired = now.duration_since(first) >= Duration::from_millis(30);
+        let len = self.buf.len();
+
+        if len >= 3 && self.buf[1] == b'[' {
+            let key = match self.buf[2] {
+                b'A' => Some(Key::Up),
+                b'B' => Some(Key::Down),
+                b'C' => Some(Key::Right),
+                b'D' => Some(Key::Left),
+                b'H' => Some(Key::Home),
+                b'F' => Some(Key::End),
+                b'Z' => Some(Key::BackTab),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.take(3);
+                self.esc_at = None;
+                return Some(key);
+            }
+
+            if len >= 4 && self.buf[3] == b'~' {
+                let key = match self.buf[2] {
+                    b'1' | b'7' => Some(Key::Home),
+                    b'3' => Some(Key::Delete),
+                    b'4' | b'8' => Some(Key::End),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    self.take(4);
+                    self.esc_at = None;
+                    return Some(key);
+                }
+            }
+        }
+
+        if len >= 3 && self.buf[1] == b'O' {
+            let key = match self.buf[2] {
+                b'A' => Some(Key::Up),
+                b'B' => Some(Key::Down),
+                b'C' => Some(Key::Right),
+                b'D' => Some(Key::Left),
+                b'H' => Some(Key::Home),
+                b'F' => Some(Key::End),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.take(3);
+                self.esc_at = None;
+                return Some(key);
+            }
+        }
+
+        // Wait for the rest of an escape sequence. Without this, the `[` in
+        // `\x1b[A` is treated as a completed (unknown) sequence and the arrow
+        // key becomes Escape.
+        if !expired
+            && (len == 1
+                || (len == 2 && (self.buf[1] == b'[' || self.buf[1] == b'O'))
+                || (len == 3 && self.buf[1] == b'[' && self.buf[2].is_ascii_digit()))
+        {
+            return None;
+        }
+
+        // A lone Escape, or a sequence this UI does not know. Both mean "back".
+        self.buf.clear();
+        self.esc_at = None;
+        Some(Key::Esc)
+    }
+
+    pub(crate) fn utf8_key(&mut self) -> Option<Key> {
+        let b = self.buf[0];
+        let need = if b < 0x80 {
+            1
+        } else if b >> 5 == 0b110 {
+            2
+        } else if b >> 4 == 0b1110 {
+            3
+        } else if b >> 3 == 0b11110 {
+            4
+        } else {
+            1
+        };
+
+        if self.buf.len() < need {
+            return None;
+        }
+
+        let text = std::str::from_utf8(&self.buf[..need]).ok();
+        let ch = text
+            .and_then(|s| s.chars().next())
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        self.take(need);
+        Some(Key::Char(ch))
+    }
+
+    pub(crate) fn take(&mut self, n: usize) {
+        self.buf.drain(..n.min(self.buf.len()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
