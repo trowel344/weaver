@@ -22,6 +22,7 @@ use weaver_model::safetensors::SafeTensors;
 
 use crate::attn::{Attn, Gdn, Gqa, Mla};
 use crate::cfg::{ArchConfig, AttnKind, LayerKind};
+use crate::gguf_map::GgufStore;
 use crate::moe::{DenseMlp, Mlp, MoEParams};
 use crate::math::{Q4Weight, W};
 use crate::model::Layer;
@@ -39,6 +40,9 @@ pub struct Shards {
     /// `model.` for a plain checkpoint, `model.language_model.` for a multimodal
     /// one whose text stack is nested. Detected once, in `open_dir`.
     prefix: String,
+    /// A GGUF file standing in for the safetensors shards: every name below is
+    /// then served by inverting the converter's transforms ([`GgufStore`]).
+    gguf: Option<GgufStore>,
 }
 
 impl Shards {
@@ -51,7 +55,19 @@ impl Shards {
             .collect();
         paths.sort();
         if paths.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!("no *.safetensors in {}", dir.display())));
+            if let Some(g) = find_gguf(dir)? {
+                let store = GgufStore::open(&g)?;
+                return Ok(Self {
+                    list: Vec::new(),
+                    index: HashMap::new(),
+                    used: RefCell::new(HashSet::new()),
+                    payload: RefCell::new(HashMap::new()),
+                    read_bytes: std::cell::Cell::new(0),
+                    prefix: "model.".to_string(),
+                    gguf: Some(store),
+                });
+            }
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("no *.safetensors or *.gguf in {}", dir.display())));
         }
         let mut list = Vec::with_capacity(paths.len());
         let mut index = HashMap::new();
@@ -77,6 +93,7 @@ impl Shards {
             payload: RefCell::new(HashMap::new()),
             read_bytes: std::cell::Cell::new(0),
             prefix: prefix.to_string(),
+            gguf: None,
         })
     }
 
@@ -95,14 +112,29 @@ impl Shards {
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.index.contains_key(name)
+        self.index.contains_key(name) || self.gguf.as_ref().is_some_and(|g| g.has(name))
     }
 
     pub fn find(&self, cands: &[String]) -> Option<String> {
-        cands.iter().find(|c| self.index.contains_key(*c)).cloned()
+        cands.iter().find(|c| self.has(c)).cloned()
+    }
+
+    /// The GGUF behind this checkpoint, when it is one.
+    pub fn gguf(&self) -> Option<&GgufStore> {
+        self.gguf.as_ref()
+    }
+
+    fn get_gguf(&self, g: &GgufStore, name: &str) -> io::Result<Vec<f32>> {
+        let v = g.get(name)?;
+        self.used.borrow_mut().insert(name.to_string());
+        self.read_bytes.set(self.read_bytes.get() + (v.len() * 4) as u64);
+        Ok(v)
     }
 
     pub fn get(&self, name: &str) -> io::Result<Vec<f32>> {
+        if let Some(g) = &self.gguf {
+            return self.get_gguf(g, name);
+        }
         let i = *self
             .index
             .get(name)
@@ -152,6 +184,9 @@ impl Shards {
                 r.nibbles, r.scales, r.rows, r.cols, r.group, r.perm,
             )));
         }
+        if let Some(g) = &self.gguf {
+            return Ok(W::load(self.get_gguf(g, name)?));
+        }
         let i = *self
             .index
             .get(name)
@@ -190,11 +225,17 @@ impl Shards {
 
     /// Paths of the shard files, sorted.
     pub fn paths(&self) -> Vec<PathBuf> {
+        if let Some(g) = &self.gguf {
+            return vec![g.gguf().path().to_path_buf()];
+        }
         self.list.iter().map(|s| s.path().to_path_buf()).collect()
     }
 
     /// Every tensor name in the checkpoint, sorted.
     pub fn all_names(&self) -> Vec<String> {
+        if let Some(g) = &self.gguf {
+            return g.names();
+        }
         let mut v: Vec<String> = self
             .list
             .iter()
@@ -208,6 +249,9 @@ impl Shards {
     /// Integer tensor, verbatim. GPTQ packs its 4-bit weights into int32 words,
     /// so a repacker needs the raw values, not an f32 conversion.
     pub fn get_i32(&self, name: &str) -> io::Result<Vec<i32>> {
+        if self.gguf.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: a GGUF has no integer tensors")));
+        }
         let i = *self
             .index
             .get(name)
@@ -217,16 +261,28 @@ impl Shards {
     }
 
     pub fn dtype(&self, name: &str) -> Option<weaver_model::safetensors::DType> {
+        if let Some(g) = &self.gguf {
+            // Dequantized on read: callers see f32.
+            return g.has(name).then_some(weaver_model::safetensors::DType::F32);
+        }
         self.index.get(name).and_then(|&i| self.list[i].dtype(name))
     }
 
     pub fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        if let Some(g) = &self.gguf {
+            return g.shape(name);
+        }
         self.index.get(name).and_then(|&i| self.list[i].info(name)).map(|t| t.shape.clone())
     }
 
     /// Tensors present in the checkpoint that no lookup asked for.
     pub fn unused(&self) -> Vec<String> {
         let used = self.used.borrow();
+        if let Some(g) = &self.gguf {
+            // The `mtp.*` head has its own loader (`Mtp::load`), as it does in
+            // a safetensors checkpoint where it lives in a separate file.
+            return g.names().into_iter().filter(|n| !used.contains(n) && !n.starts_with("mtp.")).collect();
+        }
         let mut v: Vec<String> = self
             .list
             .iter()
@@ -236,6 +292,22 @@ impl Shards {
         v.sort();
         v.dedup();
         v
+    }
+}
+
+/// The one `*.gguf` in `dir`, if there is one. A split GGUF (`-00001-of-0000N`)
+/// is refused rather than half read.
+fn find_gguf(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "gguf"))
+        .collect();
+    v.sort();
+    match v.len() {
+        0 => Ok(None),
+        1 => Ok(v.pop()),
+        n => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{n} *.gguf files in {}; split GGUFs are not supported", dir.display()))),
     }
 }
 

@@ -7,6 +7,17 @@ what actually passes.
 
 ## [Unreleased]
 
+### Added
+
+- **GGUF checkpoints.** `weaver import FILE.gguf [DIR]` (or passing the `.gguf` itself
+  as the model) writes a checkpoint directory: `config.json`, `tokenizer.json`,
+  `tokenizer_config.json` synthesized from the file's metadata, and a symlink to the
+  GGUF. The weights are not copied; the loader serves HuggingFace tensor names straight
+  from the file, inverting llama.cpp's converter (Q/K unpermute, stacked experts, `+1`
+  norms, `-exp(A_log)`, V-head regroup). Supported: `llama`, `qwen2`, `qwen3`,
+  `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`. Checked tensor by tensor against the
+  checkpoints the GGUFs were converted from, and greedy tokens agree.
+
 ### Fixed
 
 - **The host-RAM expert tier could starve the machine on a long prompt.** Its arena

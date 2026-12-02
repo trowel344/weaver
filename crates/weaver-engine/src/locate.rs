@@ -41,6 +41,9 @@ fn resolve_in(roots: &[(PathBuf, usize)], spec: &str) -> Result<Checkpoint, Stri
         return Err("empty checkpoint name; pass a directory or a model name".into());
     }
     let path = Path::new(spec);
+    if path.is_file() && path.extension().is_some_and(|x| x == "gguf") {
+        return import_gguf(path);
+    }
     if path.is_dir() {
         return checkpoint_at(path).ok_or_else(|| {
             format!("{} is not a checkpoint: no config.json in it", path.display())
@@ -65,6 +68,24 @@ fn resolve_in(roots: &[(PathBuf, usize)], spec: &str) -> Result<Checkpoint, Stri
          `weaver pull org/name`, pass the checkpoint directory, or point WEAVER_MODELS at the library it is in.",
         if looked.is_empty() { "no model directories found".to_string() } else { looked.join(", ") }
     ))
+}
+
+/// A `.gguf` file as a checkpoint: import it (no weights are copied) into a
+/// directory under the cache, named after the file and a hash of its path.
+fn import_gguf(path: &Path) -> Result<Checkpoint, String> {
+    let src = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let base = std::env::var_os("WEAVER_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("weaver")))
+        .unwrap_or_else(|| PathBuf::from(".weaver-cache"));
+    let hash = src.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
+    let dir = base.join("gguf").join(format!("{stem}-{:08x}", hash as u32));
+    let rep = crate::gguf_import::import(&src, &dir)?;
+    for w in &rep.warnings {
+        eprintln!("gguf: {w}");
+    }
+    Ok(Checkpoint { dir, experts: None })
 }
 
 /// Roots searched for `--model NAME` and friends. The setup screen's picker

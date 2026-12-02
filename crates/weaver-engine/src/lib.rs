@@ -34,6 +34,10 @@ pub mod cfg;
 pub mod defer;
 pub mod expert;
 pub mod gen;
+pub mod gguf_import;
+pub mod gguf_map;
+#[cfg(test)]
+mod gguf_tests;
 pub mod gptq;
 pub mod gptq_solve;
 pub mod loopedtrans;
