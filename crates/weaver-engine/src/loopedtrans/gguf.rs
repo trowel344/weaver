@@ -750,7 +750,7 @@ mod tests {
 
 /// ggml types the card's expert kernels decode (`nat_*` in `weaver_gpu.cu`).
 pub fn native_type_ok(ty: u32) -> bool {
-    matches!(ty, 16 | 17 | 18 | 19 | 21 | 22 | 40 | 42)
+    matches!(ty, 2 | 6 | 8 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 40 | 42)
 }
 
 /// Bytes of the blob header: magic, ggml types, offsets and scales.
