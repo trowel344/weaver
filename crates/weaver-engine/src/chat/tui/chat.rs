@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[derive(Clone)]
 pub(crate) struct ChatMeta {
     pub(crate) name: String,
     pub(crate) ctx: usize,
@@ -15,6 +16,7 @@ pub(crate) enum ChatRole {
     Error,
 }
 
+#[derive(Clone)]
 pub(crate) struct ChatMessage {
     pub(crate) role: ChatRole,
     pub(crate) text: String,
@@ -30,15 +32,21 @@ pub(crate) struct ChatLine {
     pub(crate) style: &'static str,
     /// Prose gets inline `code` and **bold** runs; code rows stay literal.
     pub(crate) rich: bool,
+    /// Drawn on a raised bubble this many cells wide (the user's turns).
+    pub(crate) bubble: Option<usize>,
+    /// A bubble's soft edge: `▄` above it or `▀` below it, this wide.
+    pub(crate) cap: Option<(&'static str, usize)>,
+    /// The animated "waiting for the first token" row.
+    pub(crate) waiting: bool,
 }
 
 impl ChatLine {
     pub(crate) fn plain(text: impl Into<String>, style: &'static str) -> ChatLine {
-        ChatLine { lead: None, text: text.into(), style, rich: false }
+        ChatLine { lead: None, text: text.into(), style, rich: false, bubble: None, cap: None, waiting: false }
     }
 
     pub(crate) fn rich(text: impl Into<String>, style: &'static str) -> ChatLine {
-        ChatLine { lead: None, text: text.into(), style, rich: true }
+        ChatLine { lead: None, text: text.into(), style, rich: true, bubble: None, cap: None, waiting: false }
     }
 
     pub(crate) fn marked(
@@ -47,7 +55,15 @@ impl ChatLine {
         text: impl Into<String>,
         style: &'static str,
     ) -> ChatLine {
-        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: false }
+        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: false, bubble: None, cap: None, waiting: false }
+    }
+
+    pub(crate) fn edge(glyph: &'static str, w: usize) -> ChatLine {
+        ChatLine { cap: Some((glyph, w)), ..ChatLine::plain("", TEXT) }
+    }
+
+    pub(crate) fn waiting() -> ChatLine {
+        ChatLine { waiting: true, ..ChatLine::plain("", TEXT) }
     }
 
     /// A marked row that still gets inline `code` / **bold** runs.
@@ -57,10 +73,11 @@ impl ChatLine {
         text: impl Into<String>,
         style: &'static str,
     ) -> ChatLine {
-        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: true }
+        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: true, bubble: None, cap: None, waiting: false }
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Chat {
     pub(crate) input: Vec<char>,
     pub(crate) cursor: usize,
@@ -72,36 +89,46 @@ pub(crate) struct Chat {
     pub(crate) streaming_since: Option<Instant>,
     /// When each transcript row first appeared, for the fade-in.
     pub(crate) fade: Vec<Instant>,
+    /// Haptics: the composer lifts on each key.
+    pub(crate) keypulse: Pulse,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ChatLayout {
+    /// The conversation window: the same floating pane as the setup screen.
+    pub(crate) win: Rect,
+    /// How wide the text column inside it wraps.
     pub(crate) page_w: usize,
-    pub(crate) x: usize,
-    /// The composer bar is docked to the terminal, so it spans every cell
-    /// even when the conversation column is held to a readable width.
-    pub(crate) bar_w: usize,
     pub(crate) chat_y: usize,
     pub(crate) chat_h: usize,
-    pub(crate) input_gap_y: usize,
+    /// The composer: a raised row at the foot of the window.
     pub(crate) input_y: usize,
+    /// Keys and the last turn's numbers, under the window on the backdrop.
     pub(crate) footer_y: usize,
 }
 
 pub(crate) fn chat_layout(w: usize, h: usize) -> ChatLayout {
-    let page_w = w.saturating_sub(4).min(PAGE_MAX);
-    let x = (w.saturating_sub(page_w)) / 2;
+    // A reading column, not the whole terminal: lines stay comfortable to
+    // read and the backdrop stays visible around the window.
+    let win_w = w.saturating_sub(8).min(CHAT_W);
+    let win_x = w.saturating_sub(win_w) / 2;
     let footer_y = h.saturating_sub(2);
-    let input_y = footer_y.saturating_sub(2);
-    let input_gap_y = input_y.saturating_sub(1);
-    let chat_y = 3;
+    // Header on row 1, a cap row above and below the window, then the footer.
+    let win = Rect {
+        x: win_x,
+        y: 3,
+        w: win_w,
+        h: footer_y.saturating_sub(1).saturating_sub(3),
+    };
+    // The composer bubble: a cap row, the input row, a cap row, then the
+    // window's own last row.
+    let input_y = win.last_row().saturating_sub(2);
+    let chat_y = win.y + 1;
     ChatLayout {
-        page_w,
-        x,
-        bar_w: w,
+        win,
+        page_w: win_w.saturating_sub(6),
         chat_y,
-        chat_h: input_gap_y.saturating_sub(chat_y + 1),
-        input_gap_y,
+        chat_h: input_y.saturating_sub(2).saturating_sub(chat_y),
         input_y,
         footer_y,
     }
@@ -118,6 +145,7 @@ impl Chat {
             show_thinking: true,
             streaming_since: None,
             fade: Vec::new(),
+            keypulse: Pulse::new(180),
         }
     }
 
@@ -132,17 +160,27 @@ impl Chat {
         chat.render(&meta, size.0, size.1, None)?;
 
         loop {
-            let Some(key) = input.read_key(Some(Duration::from_millis(120))) else {
+            let wait = if chat.keypulse.active() {
+                TICK_FAST
+            } else if motion::enabled() {
+                TICK
+            } else {
+                Duration::from_millis(120)
+            };
+            let Some(key) = input.read_key(Some(wait)) else {
                 let now = Terminal::size();
                 if now != size {
                     size = now;
                     chat.render(&meta, size.0, size.1, None)?;
-                } else if chat.fading() {
+                } else if chat.fading() || motion::enabled() {
                     chat.render(&meta, size.0, size.1, None)?;
                 }
                 continue;
             };
 
+            if matches!(key, Key::Char(_) | Key::Backspace | Key::Delete | Key::Enter) {
+                chat.keypulse.fire();
+            }
             match key {
                 Key::CtrlC | Key::CtrlD => return Ok(()),
                 Key::CtrlT => chat.show_thinking = !chat.show_thinking,
@@ -248,12 +286,40 @@ impl Chat {
         self.streaming = true;
         self.streaming_since = Some(Instant::now());
 
-        let mut answer = String::new();
-        let mut reasoning = String::new();
-        self.render(meta, w, h, Some(("", "")))?;
-        let mut last_paint = Instant::now();
+        // The screen is painted by its own thread at a steady rate while the
+        // model runs, so the spinner, the clock and the backdrop move with
+        // time, not with tokens: a slow model or a long prefill no longer
+        // freezes them. The model stays on this thread (the CUDA layer is
+        // single-caller); the token callback only appends to the shared text.
+        struct Live {
+            chat: Chat,
+            reasoning: String,
+            answer: String,
+            done: bool,
+        }
+        let live = std::sync::Mutex::new(Live {
+            chat: self.clone(),
+            reasoning: String::new(),
+            answer: String::new(),
+            done: false,
+        });
         let cancel = session.cancel.clone();
-        let result = {
+        let result = std::thread::scope(|scope| {
+            let painter = scope.spawn(|| loop {
+                let frame = {
+                    let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+                    if l.done {
+                        break;
+                    }
+                    let (w, h) = Terminal::size();
+                    let Live { chat, reasoning, answer, .. } = &mut *l;
+                    chat.draw(meta, w, h, Some((reasoning.as_str(), answer.as_str())))
+                };
+                if let Ok(canvas) = frame {
+                    let _ = canvas.render();
+                }
+                std::thread::sleep(Duration::from_millis(33));
+            });
             let mut sink = |kind: StreamKind, chunk: &str| {
                 // Esc and Ctrl-C stop the reply at the next token. Any other
                 // key read here is put back, so typing ahead still lands in
@@ -264,21 +330,26 @@ impl Chat {
                         key => input.unread(key),
                     }
                 }
+                let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
                 match kind {
-                    StreamKind::Thinking => reasoning.push_str(chunk),
-                    StreamKind::Answer => answer.push_str(chunk),
-                }
-                if last_paint.elapsed() >= Duration::from_millis(35) {
-                    let _ = self.render(meta, w, h, Some((&reasoning, &answer)));
-                    last_paint = Instant::now();
+                    StreamKind::Thinking => l.reasoning.push_str(chunk),
+                    StreamKind::Answer => l.answer.push_str(chunk),
                 }
             };
-            session.turn_impl(&text, &mut sink)
-        };
+            let result = session.turn_impl(&text, &mut sink);
+            live.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+            let _ = painter.join();
+            result
+        });
+        let live = live.into_inner().unwrap_or_else(|e| e.into_inner());
+        // Rows keep the age the painter gave them, so nothing fades in twice.
+        self.fade = live.chat.fade;
+        let (reasoning, answer) = (live.reasoning, live.answer);
         self.streaming = false;
         self.streaming_since = None;
 
         let reasoning = reasoning.trim().to_string();
+        let _ = (w, h);
         let thinking = if reasoning.is_empty() {
             None
         } else {
@@ -351,47 +422,29 @@ impl Chat {
                 out.push(ChatLine::plain("", TEXT));
             }
 
-            // Reasoning sits in a quiet gutter of its own: a faint bar down the
-            // left, the text a step dimmer than an answer. No heading, so it
-            // reads as an aside rather than a second voice.
-            if let Some(thinking) = &message.thinking {
-                if self.show_thinking {
-                    let text = thinking.trim_start_matches(['\n', '\r']);
-                    for line in wrap_chat(text, width.saturating_sub(2)) {
-                        out.push(ChatLine::marked("▏ ", FAINT, line, GRAY));
-                    }
-                    if !message.text.is_empty() {
-                        out.push(ChatLine::plain("", TEXT));
-                    }
-                } else {
-                    out.push(ChatLine::marked(
-                        "▏ ",
-                        FAINT,
-                        format!(
-                            "reasoning · {} chars · ctrl-t",
-                            with_commas(thinking.chars().count())
-                        ),
-                        FAINT,
-                    ));
-                }
-            }
-
             match message.role {
-                // The arrow is the only mark a turn needs: it matches the
-                // composer, so the eye reads the exchange as one column.
+                // The user's turn is a raised bubble with soft edges, the
+                // same shape as the windows: you can see at a glance who
+                // spoke, with no labels.
                 ChatRole::User => {
-                    let rows = wrap_md(&message.text, width.saturating_sub(2));
-                    for (n, (line, md)) in rows.into_iter().enumerate() {
-                        let (glyph, glyph_style) = if n == 0 { ("❯ ", ACCENT_BOLD) } else { ("  ", FAINT) };
+                    let rows = wrap_md(&message.text, width.saturating_sub(6));
+                    let bw = rows.iter().map(|(l, _)| super::width(l)).max().unwrap_or(0) + 5;
+                    let bw = bw.min(width);
+                    out.push(ChatLine::edge("▄", bw));
+                    for (line, md) in rows {
                         let (style, rich) = md_ink(md, TEXT_BOLD);
-                        out.push(if rich {
-                            ChatLine::marked_rich(glyph, glyph_style, line, style)
+                        let mut row = if rich {
+                            ChatLine::marked_rich("▎  ", ACCENT_BOLD, line, style)
                         } else {
-                            ChatLine::marked(glyph, glyph_style, line, style)
-                        });
+                            ChatLine::marked("▎  ", ACCENT_BOLD, line, style)
+                        };
+                        row.bubble = Some(bw);
+                        out.push(row);
                     }
+                    out.push(ChatLine::edge("▀", bw));
                 }
                 ChatRole::Assistant => {
+                    self.push_reasoning(&mut out, message.thinking.as_deref(), width, false);
                     for (line, md) in wrap_md(&message.text, width) {
                         let (style, rich) = md_ink(md, TEXT);
                         out.push(if rich {
@@ -399,6 +452,10 @@ impl Chat {
                         } else {
                             ChatLine::plain(line, style)
                         });
+                    }
+                    // The turn's numbers sit quietly under the reply they belong to.
+                    if let Some(detail) = &message.detail {
+                        out.push(ChatLine::plain(fit(detail, width), FAINT));
                     }
                 }
                 ChatRole::Notice => {
@@ -426,20 +483,12 @@ impl Chat {
             }
             let thinking = thinking.trim_start_matches(['\n', '\r']);
             let answer = answer.trim_start_matches(['\n', '\r']);
-            let thinking_shown = self.show_thinking && !thinking.is_empty();
-
-            if thinking_shown {
-                for line in wrap_chat(thinking, width.saturating_sub(2)) {
-                    out.push(ChatLine::marked("▏ ", FAINT, line, GRAY));
+            self.push_reasoning(&mut out, (!thinking.is_empty()).then_some(thinking), width, answer.is_empty());
+            if answer.is_empty() {
+                if thinking.is_empty() || !self.show_thinking {
+                    out.push(ChatLine::waiting());
                 }
-                if !answer.is_empty() {
-                    out.push(ChatLine::plain("", TEXT));
-                }
-            }
-
-            // No placeholder row: the composer already carries the spinner, so
-            // an empty answer is an empty column, not a "thinking…" label.
-            if !answer.is_empty() {
+            } else {
                 for (line, md) in wrap_md(answer, width) {
                     let (style, rich) = md_ink(md, TEXT);
                     out.push(if rich {
@@ -452,6 +501,28 @@ impl Chat {
         }
 
         out
+    }
+
+    /// A reply's reasoning: one quiet line when folded, or the text in a faint
+    /// gutter when `ctrl-t` has opened it. `live` marks reasoning still being
+    /// written, which reads "reasoning…" rather than giving a final count.
+    pub(crate) fn push_reasoning(&self, out: &mut Vec<ChatLine>, thinking: Option<&str>, width: usize, live: bool) {
+        let Some(thinking) = thinking else { return };
+        let thinking = thinking.trim_start_matches(['\n', '\r']);
+        if self.show_thinking {
+            out.push(ChatLine::marked("▾ ", FAINT, "reasoning", FAINT));
+            for line in wrap_chat(thinking, width.saturating_sub(2)) {
+                out.push(ChatLine::marked("▏ ", FAINT, line, GRAY));
+            }
+        } else {
+            let what = if live {
+                "reasoning…".to_string()
+            } else {
+                format!("reasoning · {} chars", with_commas(thinking.chars().count()))
+            };
+            out.push(ChatLine::marked("▸ ", FAINT, format!("{what}  ·  ctrl-t"), FAINT));
+        }
+        out.push(ChatLine::plain("", TEXT));
     }
 
     pub(crate) fn render(
@@ -474,6 +545,9 @@ impl Chat {
     ) -> Result<Canvas, String> {
         let pal = Palette::new();
         let mut c = Canvas::new(w, h, pal);
+        if pal.on {
+            c = c.with_field(Field::new(w, h));
+        }
 
         if w < MIN_COLS || h < MIN_ROWS {
             c.center(h / 2 - 1, "Terminal too small", TEXT);
@@ -499,73 +573,121 @@ impl Chat {
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(layout.chat_h);
 
-        // Header: one centred line — the checkpoint, its context and the
-        // build. No bar under it; the conversation starts right below.
+        // Header: the same line as the setup screen. `weaver` and the model on
+        // the left, context and build on the right, over the window's edges.
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let scroll_chip = if scroll > 0 {
-            format!("↑{scroll}  ·  ")
-        } else {
-            String::new()
-        };
-        let tail = format!("ctx {}  ·  {version}", with_commas(meta.ctx));
-        let name = fit(
-            &meta.name,
-            w.saturating_sub(width(&scroll_chip) + width(&tail) + 12).max(1),
-        );
-        let head_w = width(&name) + 5 + width(&scroll_chip) + width(&tail);
+        let scroll_chip = if scroll > 0 { format!("↑{scroll}  ·  ") } else { String::new() };
+        let tail = format!("{scroll_chip}ctx {}  ·  {version}", with_commas(meta.ctx));
+        let win = layout.win;
         {
-            let mut row = PaneRow::at(&mut c, 1, w.saturating_sub(head_w) / 2, BACKDROP);
-            row.t(TEXT_BOLD, &name);
-            row.t(FAINT, "  ·  ");
-            row.t(FAINT, &scroll_chip);
+            let end = win.x + win.w;
+            let name_max = win.w.saturating_sub(width(&tail) + 14).max(1);
+            let mut row = PaneRow::at(&mut c, 1, win.x, BACKDROP);
+            row.t(ACCENT_BOLD, "weaver");
+            row.t(FAINT, "   ");
+            row.t(GRAY, &fit(&meta.name, name_max));
+            let x = end.saturating_sub(width(&tail));
+            row.pad(x);
             row.t(FAINT, &tail);
         }
 
+        let raised_fg = motion::fg(RAISED_RGB);
+        let text_x = win.x + 4;
+        let t = motion::clock();
+        let visible_rows = end - start;
         for (i, line) in lines[start..end].iter().enumerate() {
             let y = layout.chat_y + i;
-            if y >= layout.input_gap_y {
+            if y >= layout.chat_y + layout.chat_h {
                 break;
             }
-            if line.text.is_empty() && line.lead.is_none() {
+            if line.text.is_empty() && line.lead.is_none() && line.cap.is_none() && !line.waiting {
                 continue;
             }
             let age = now.saturating_duration_since(self.fade[start + i]);
             let alpha = (age.as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0);
-            let mut row = PaneRow::at(&mut c, y, layout.x, BACKDROP);
-            if let Some((glyph, glyph_style)) = line.lead {
-                row.t(&fade_style(glyph_style, alpha), glyph);
-            }
-            if line.rich {
-                for (text, kind) in inline_runs(&line.text) {
-                    let style = match kind {
-                        Kind::Code => CODE,
-                        Kind::Bold => TEXT_BOLD,
-                        Kind::Italic => ITALIC,
-                        Kind::Link => LINK,
-                        Kind::Url => FAINT,
-                        Kind::Base => line.style,
-                    };
-                    row.t(&fade_style(style, alpha), &text);
+            let last = i + 1 == visible_rows && scroll == 0;
+            pane_row(&mut c, win, y, PANEL, BORDER_LIT, |row| {
+                if let Some((glyph, w)) = line.cap {
+                    row.t(&raised_fg, &glyph.repeat(w));
+                    return;
                 }
-            } else if !line.text.is_empty() {
-                row.t(&fade_style(line.style, alpha), &line.text);
+                if line.waiting {
+                    // Three dots, lit in turn: the model is working.
+                    for k in 0..3 {
+                        let lv = ((t * 5.0 - k as f64 * 0.9).sin() * 0.5 + 0.5).powi(2);
+                        row.t(&motion::fg(mix((58, 60, 66), (236, 238, 241), lv)), "●");
+                        row.t(FAINT, "  ");
+                    }
+                    return;
+                }
+                if line.bubble.is_some() {
+                    row.set_bg(&motion::bg(RAISED_RGB));
+                }
+                if let Some((glyph, glyph_style)) = line.lead {
+                    row.t(&fade_style(glyph_style, alpha), glyph);
+                }
+                if line.rich {
+                    for (text, kind) in inline_runs(&line.text) {
+                        let style = match kind {
+                            Kind::Code => CODE,
+                            Kind::Bold => TEXT_BOLD,
+                            Kind::Italic => ITALIC,
+                            Kind::Link => LINK,
+                            Kind::Url => FAINT,
+                            Kind::Base => line.style,
+                        };
+                        row.t(&fade_style(style, alpha), &text);
+                    }
+                } else if !line.text.is_empty() {
+                    row.t(&fade_style(line.style, alpha), &line.text);
+                }
+                if let Some(bw) = line.bubble {
+                    row.pad(text_x + bw);
+                    row.set_bg(PANEL);
+                }
+                // The answer being written ends in a softly breathing cursor.
+                if last && self.streaming && line.lead.is_none() && line.bubble.is_none() {
+                    let lv = (t * 3.2).sin() * 0.5 + 0.5;
+                    row.t(&motion::fg(mix((70, 72, 78), (236, 238, 241), lv)), " ▍");
+                }
+            });
+        }
+
+        // An empty conversation: a quiet welcome in the middle of the window.
+        if self.messages.is_empty() && !self.streaming {
+            let mid = layout.chat_y + layout.chat_h / 2;
+            let col = layout.page_w;
+            for (dy, text, ink) in [
+                (0usize, meta.name.as_str(), TEXT_BOLD),
+                (2, "Ask anything.  /help for commands.", FAINT),
+            ] {
+                let text = fit(text, col);
+                let x = text_x + col.saturating_sub(super::width(&text)) / 2;
+                pane_row(&mut c, win, mid.saturating_sub(1) + dy, PANEL, BORDER_LIT, |row| {
+                    row.pad(x);
+                    row.t(ink, &text);
+                });
             }
         }
 
-        // Composer: a full-width bar docked to the bottom, so the writing
-        // surface always spans the terminal rather than the reading column.
-        {
-            let mut row = PaneRow::at(&mut c, layout.input_gap_y, 0, BACKDROP);
-            row.t(BORDER, &"─".repeat(layout.bar_w));
-        }
+        // Composer: a raised row at the foot of the window. A key press lifts
+        // it for a moment, so typing has a feel to it.
         let spin = SPIN[(self
             .streaming_since
             .map(|t| t.elapsed().as_millis() / 90)
             .unwrap_or(0) as usize)
             % SPIN.len()];
-        {
-            let mut row = PaneRow::at(&mut c, layout.input_y, 0, BACKDROP);
-            row.t(ACCENT_BOLD, "❯ ");
+        let lift_rgb = mix(RAISED_RGB, (46, 48, 54), self.keypulse.level());
+        let lift = motion::bg(lift_rgb);
+        let bar_w = layout.page_w;
+        for (y, glyph) in [(layout.input_y - 1, "▄"), (layout.input_y + 1, "▀")] {
+            pane_row(&mut c, win, y, PANEL, BORDER_LIT, |row| {
+                row.t(&motion::fg(lift_rgb), &glyph.repeat(bar_w));
+            });
+        }
+        pane_row(&mut c, win, layout.input_y, PANEL, BORDER_LIT, |row| {
+            row.set_bg(&lift);
+            row.t(ACCENT_BOLD, " ❯ ");
             if self.streaming {
                 row.t(ACCENT, spin);
                 row.t(FAINT, " generating");
@@ -581,7 +703,7 @@ impl Chat {
                     row.t(FAINT, hint.as_str());
                 }
             } else {
-                let visible = layout.bar_w.saturating_sub(4).max(1);
+                let visible = layout.page_w.saturating_sub(14).max(1);
                 let (start, end) = input_window(&self.input, self.cursor, visible);
                 let split = self.cursor.clamp(start, end);
                 let before: String = self.input[start..split].iter().collect();
@@ -599,46 +721,29 @@ impl Chat {
                     row.t(CURSOR, " ");
                 }
             }
-        }
-        {
-            let y = layout.input_y + 1;
-            if y < layout.footer_y {
-                let mut row = PaneRow::at(&mut c, y, 0, BACKDROP);
-                row.t(BORDER, &"─".repeat(layout.bar_w));
+            let hint = if self.streaming { "esc stop" } else { "↵ send" };
+            let hx = (text_x + bar_w).saturating_sub(super::width(hint) + 1);
+            if hx > row.width() + 1 {
+                row.pad(hx);
+                row.t(FAINT, hint);
             }
-        }
+            row.pad(text_x + bar_w);
+            row.set_bg(PANEL);
+        });
+        fill_body(&mut c, win, PANEL, BORDER_LIT);
 
-        // Footer: keys on the left, the last turn's measurements on the right.
-        // The measurement is dropped before the keys are shortened twice.
-        let mut hint = if self.streaming {
-            "generating · esc or ctrl-c stops"
+        // Footer: the keys, under the window. Each turn's numbers now sit
+        // under its own reply.
+        let hint = if self.streaming {
+            "generating  ·  esc or ctrl-c stops"
         } else if meta.thinking {
-            "↵ send · /help · ↑↓ scroll · ctrl-t reasoning · ctrl-c quit"
+            "↑↓ scroll  ·  ctrl-t reasoning  ·  /help  ·  ctrl-c quit"
         } else {
-            "↵ send · /help · ↑↓ scroll · ctrl-c quit"
+            "↑↓ scroll  ·  /help  ·  ctrl-c quit"
         };
-        let short = "↵ send · /help · ctrl-c quit";
-        let mut right = String::new();
-        let bar = layout.bar_w.saturating_sub(1);
-        if let Some(detail) = self.messages.iter().rev().find_map(|m| m.detail.as_deref()) {
-            let d = fit(detail, bar.saturating_sub(18));
-            if width(hint) + width(&d) + 3 <= bar {
-                right = d;
-            } else if width(short) + width(&d) + 3 <= bar {
-                hint = short;
-                right = d;
-            }
-        }
         {
-            let mut row = PaneRow::at(&mut c, layout.footer_y, 0, BACKDROP);
-            // One backdrop cell is kept at the corner: a glyph painted flush
-            // into the final column leaves the cursor in a pending wrap, and
-            // the next escape can drop its colour.
-            row.t(FAINT, &fit(hint, bar));
-            if !right.is_empty() {
-                row.pad(bar.saturating_sub(width(&right)));
-                row.t(GRAY, &right);
-            }
+            let mut row = PaneRow::at(&mut c, layout.footer_y, win.x, BACKDROP);
+            row.t(FAINT, &fit(hint, win.w));
         }
 
         Ok(c)

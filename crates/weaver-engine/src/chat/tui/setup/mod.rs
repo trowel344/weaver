@@ -214,6 +214,22 @@ pub(crate) struct Setup {
     pub(crate) profile_open: bool,
     pub(crate) profile_t: f64,
     pub(crate) frame_clock: Instant,
+    /// Haptics: the selection thumps bright and settles (`thump`), the row it
+    /// left fades out behind it (`trail`, at `trail_from`), Enter flashes the
+    /// row (`press`), a changed value nudges (`nudge`), a new tab pulses (`tab_pulse`).
+    pub(crate) thump: Pulse,
+    pub(crate) trail: Pulse,
+    pub(crate) trail_from: Option<usize>,
+    pub(crate) press: Pulse,
+    pub(crate) nudge: Pulse,
+    pub(crate) tab_pulse: Pulse,
+    /// The lit segment on the window's edge that springs to the selection.
+    pub(crate) rail: std::cell::Cell<Glide>,
+    /// The tab highlight's left edge and width, springing between tabs.
+    pub(crate) tab_x: std::cell::Cell<Glide>,
+    pub(crate) tab_w: std::cell::Cell<Glide>,
+    /// When the profile last changed checkpoint: its bars spring up from it.
+    pub(crate) bars_at: std::cell::Cell<(usize, Instant)>,
 }
 
 impl Setup {
@@ -240,6 +256,16 @@ impl Setup {
             profile_open: false,
             profile_t: 0.0,
             frame_clock: Instant::now(),
+            thump: Pulse::new(380),
+            trail: Pulse::new(320),
+            trail_from: None,
+            press: Pulse::new(260),
+            nudge: Pulse::new(280),
+            tab_pulse: Pulse::new(300),
+            rail: std::cell::Cell::new(Glide::new()),
+            tab_x: std::cell::Cell::new(Glide::new()),
+            tab_w: std::cell::Cell::new(Glide::new()),
+            bars_at: std::cell::Cell::new((usize::MAX, Instant::now())),
         }
     }
 
@@ -250,8 +276,10 @@ impl Setup {
         loop {
             // A quiet setup screen polls slowly; while the profile window is
             // opening or closing it repaints every frame.
-            let timeout = if self.animating() {
-                Duration::from_millis(16)
+            let timeout = if self.animating() || self.pulsing() || self.gliding() {
+                TICK_FAST
+            } else if motion::enabled() {
+                TICK
             } else {
                 Duration::from_millis(200)
             };
@@ -259,7 +287,7 @@ impl Setup {
             let animated = self.tick_profile();
             let Some(key) = key else {
                 let now = Terminal::size();
-                if now != size || animated {
+                if now != size || animated || motion::enabled() {
                     size = now;
                     self.render(size.0, size.1)?;
                 }
@@ -273,6 +301,7 @@ impl Setup {
                 continue;
             }
 
+            let before = (self.tab, self.current_sel());
             match key {
                 Key::CtrlC | Key::CtrlD => return Ok(None),
                 Key::Char('q') | Key::Char('Q') => return Ok(None),
@@ -289,9 +318,18 @@ impl Setup {
                 Key::Char('3') => self.tab = Tab::Advanced,
                 Key::Up => self.move_up(),
                 Key::Down => self.move_down(),
-                Key::Left => self.adjust(-1),
-                Key::Right => self.adjust(1),
+                Key::Left => {
+                    self.adjust(-1);
+                    self.nudge.fire();
+                }
+                Key::Right => {
+                    self.adjust(1);
+                    self.nudge.fire();
+                }
                 Key::Enter => {
+                    // A press you can feel: the row flashes before it acts.
+                    self.press.fire();
+                    self.play(input, Duration::from_millis(140))?;
                     if let Some(opts) = self.activate()? {
                         return Ok(Some(opts));
                     }
@@ -326,9 +364,131 @@ impl Setup {
                 _ => {}
             }
 
+            let after = (self.tab, self.current_sel());
+            if after.0 != before.0 {
+                self.tab_pulse.fire();
+                self.trail_from = None;
+            } else if after.1 != before.1 {
+                self.trail_from = Some(before.1);
+                self.trail.fire();
+                self.thump.fire();
+            }
+
             size = Terminal::size();
             self.render(size.0, size.1)?;
         }
+    }
+
+    /// The selected row's index in the current tab.
+    pub(crate) fn current_sel(&self) -> usize {
+        match self.tab {
+            Tab::Models => self.model_sel,
+            Tab::Settings => self.settings_sel,
+            Tab::Advanced => self.advanced_sel,
+        }
+    }
+
+    pub(crate) fn gliding(&self) -> bool {
+        self.rail.get().moving()
+            || self.tab_x.get().moving()
+            || self.bars_at.get().1.elapsed() < Duration::from_millis(900)
+    }
+
+    /// Where the selected row sits on screen, `(row, height in rows)`, so the
+    /// rail's mark can be placed before any row is drawn.
+    pub(crate) fn sel_span(&self, page: Page) -> Option<(usize, usize)> {
+        let r = page.main;
+        let top = page.content_top();
+        match self.tab {
+            Tab::Models => {
+                let custom = self.models.get(self.model_sel).is_some_and(|m| m.custom);
+                if matches!(self.edit, Some(EditKind::CustomPath)) || custom {
+                    return None;
+                }
+                let (list_top, stride, start, per) = self.model_geometry(page)?;
+                let off = self.model_sel.checked_sub(start)?;
+                if off >= per {
+                    return None;
+                }
+                let _ = r;
+                Some((list_top + off * stride, if stride > 1 { 2 } else { 1 }))
+            }
+            Tab::Settings | Tab::Advanced => {
+                let step = row_step(page);
+                let row_y = |i: usize| top + 1 + i * step;
+                let (sel, split) = match self.tab {
+                    Tab::Settings => (self.settings_sel, 4),
+                    _ => (self.advanced_sel, 3),
+                };
+                let y = if sel < split { row_y(sel) } else { row_y(split - 1) + step + 1 };
+                Some((y, 1))
+            }
+        }
+    }
+
+    /// The checkpoint list's geometry: `(first row, rows per entry, first
+    /// entry shown, entries shown)`. Shared by drawing and the rail's mark.
+    pub(crate) fn model_geometry(&self, page: Page) -> Option<(usize, usize, usize, usize)> {
+        let r = page.main;
+        let top = page.content_top();
+        let bottom = r.last_row().saturating_sub(1);
+        if bottom <= top + 2 {
+            return None;
+        }
+        let list_top = top + 2;
+        let stride = if r.h >= 40 { 3 } else if r.h >= 24 { 2 } else { 1 };
+        let show_path = stride == 1;
+        let list_bottom = if show_path { bottom.saturating_sub(1) } else { bottom + 1 };
+        let rows = list_bottom.saturating_sub(list_top);
+        if rows == 0 {
+            return None;
+        }
+        let per = (rows / stride).max(1);
+        let max_start = self.models.len().saturating_sub(per);
+        let start = if self.model_sel >= per {
+            (self.model_sel + 1 - per).min(max_start)
+        } else {
+            0
+        };
+        Some((list_top, stride, start, per))
+    }
+
+    pub(crate) fn pulsing(&self) -> bool {
+        [self.thump, self.trail, self.press, self.nudge, self.tab_pulse]
+            .iter()
+            .any(|p| p.active())
+    }
+
+    /// Repaint for `dur` so a pulse plays out before the screen changes.
+    pub(crate) fn play(&mut self, _input: &mut Input, dur: Duration) -> Result<(), String> {
+        if !motion::enabled() {
+            return Ok(());
+        }
+        let end = Instant::now() + dur;
+        while Instant::now() < end {
+            let (w, h) = Terminal::size();
+            self.render(w, h)?;
+            std::thread::sleep(TICK_FAST);
+        }
+        Ok(())
+    }
+
+    /// The background of list row `index`: the selection thumps and settles,
+    /// a press flashes it, and the row just left fades out behind it.
+    pub(crate) fn row_bg(&self, index: usize) -> String {
+        if index == self.current_sel() {
+            let lit = mix(RAISED_RGB, (74, 77, 84), self.thump.level());
+            motion::bg(mix(lit, (92, 95, 102), self.press.level()))
+        } else if self.trail_from == Some(index) && self.trail.active() {
+            motion::bg(mix(PANEL_RGB, RAISED_RGB, self.trail.level()))
+        } else {
+            PANEL.to_string()
+        }
+    }
+
+    /// The selection marker's ink: brighter for a moment after it lands.
+    pub(crate) fn marker_ink(&self) -> String {
+        tint(ACCENT, (255, 255, 255), self.thump.level().max(self.press.level()))
     }
 
     pub(crate) fn animating(&self) -> bool {

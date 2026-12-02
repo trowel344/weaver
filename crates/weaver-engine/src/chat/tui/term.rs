@@ -3,6 +3,75 @@ use super::*;
 
 pub(crate) struct Terminal {
     pub(crate) saved: Option<String>,
+    /// Where stderr went while the screens were up, and the real stderr to
+    /// put back. See [`StderrLog`].
+    pub(crate) log: Option<StderrLog>,
+}
+
+/// stderr, sent to a file while the TUI owns the screen.
+///
+/// Anything written to the terminal outside a frame lands on top of it, and a
+/// line that reaches the bottom row scrolls the whole screen: the engine's
+/// load messages did exactly that (`inkling: int3 experts from …`), and since
+/// frames are now sent as differences the damage stayed on screen. Muting each
+/// message by hand missed some, so the descriptor itself is redirected: the
+/// engine, CUDA and any panic all write to the log instead, and the log's tail
+/// is shown after exit if something went wrong.
+pub(crate) struct StderrLog {
+    saved_fd: i32,
+    pub(crate) path: PathBuf,
+}
+
+extern "C" {
+    fn dup(fd: i32) -> i32;
+    fn dup2(old: i32, new: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+impl StderrLog {
+    pub(crate) fn path() -> PathBuf {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("weaver").join("tui.log")
+    }
+
+    fn start() -> Option<StderrLog> {
+        use std::os::fd::AsRawFd;
+        let path = Self::path();
+        fs::create_dir_all(path.parent()?).ok()?;
+        let file = fs::File::create(&path).ok()?;
+        // SAFETY: plain descriptor calls; 2 is stderr, `file` stays open until
+        // dup2 has copied it.
+        let saved_fd = unsafe { dup(2) };
+        if saved_fd < 0 || unsafe { dup2(file.as_raw_fd(), 2) } < 0 {
+            if saved_fd >= 0 {
+                unsafe { close(saved_fd) };
+            }
+            return None;
+        }
+        Some(StderrLog { saved_fd, path })
+    }
+
+    fn stop(&mut self) {
+        // SAFETY: restores the descriptor saved in `start`.
+        unsafe {
+            dup2(self.saved_fd, 2);
+            close(self.saved_fd);
+        }
+        // Errors are not swallowed: if the session logged one, show the end.
+        if let Ok(text) = fs::read_to_string(&self.path) {
+            let lower = text.to_lowercase();
+            if lower.contains("panic") || lower.contains("error") {
+                let tail: Vec<&str> = text.lines().rev().take(12).collect();
+                eprintln!("weaver: messages from the session (full log: {}):", self.path.display());
+                for line in tail.iter().rev() {
+                    eprintln!("  {line}");
+                }
+            }
+        }
+    }
 }
 
 impl Terminal {
@@ -24,12 +93,49 @@ impl Terminal {
             return Err("start terminal raw mode: stty failed".into());
         }
 
+        present::invalidate();
         print!("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
+        // A terminal window is rarely a whole number of cells, and the pixels
+        // left over at the right and bottom show the terminal's own background
+        // (Adwaita Dark in Black Box): a lighter band around the backdrop. Set
+        // that background to the backdrop while Weaver owns the screen (OSC 11),
+        // and give the user's colour back on exit (OSC 111).
+        if Palette::new().on {
+            let (r, g, b) = BACKDROP_RGB;
+            print!("\x1b]11;rgb:{r:02x}/{g:02x}/{b:02x}\x1b\\");
+        }
         io::stdout().flush().map_err(|e| e.to_string())?;
-        Ok(Terminal { saved })
+        let log = StderrLog::start();
+        Ok(Terminal { saved, log })
     }
 
     pub(crate) fn size() -> (usize, usize) {
+        // Ask the terminal driver directly: this runs on every frame, and
+        // starting an `stty` process 60 times a second was itself a load.
+        #[cfg(target_os = "linux")]
+        {
+            #[repr(C)]
+            struct WinSize {
+                rows: u16,
+                cols: u16,
+                xpixel: u16,
+                ypixel: u16,
+            }
+            extern "C" {
+                fn ioctl(fd: i32, request: u64, ...) -> i32;
+            }
+            const TIOCGWINSZ: u64 = 0x5413;
+            let mut ws = WinSize { rows: 0, cols: 0, xpixel: 0, ypixel: 0 };
+            for fd in [1, 0, 2] {
+                // SAFETY: TIOCGWINSZ fills exactly this struct.
+                if unsafe { ioctl(fd, TIOCGWINSZ, &mut ws as *mut WinSize) } == 0
+                    && ws.rows >= 10
+                    && ws.cols >= 20
+                {
+                    return (ws.cols as usize, ws.rows as usize);
+                }
+            }
+        }
         let out = Command::new("stty")
             .arg("size")
             .stdin(Stdio::inherit())
@@ -52,8 +158,12 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        print!("\x1b[0m\x1b[?25h\x1b[?1049l");
+        present::invalidate();
+        print!("\x1b]111\x1b\\\x1b[0m\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
+        if let Some(mut log) = self.log.take() {
+            log.stop();
+        }
         if let Some(saved) = self.saved.take() {
             let _ = Command::new("stty").arg(saved).status();
         } else {

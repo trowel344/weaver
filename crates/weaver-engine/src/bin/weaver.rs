@@ -33,6 +33,10 @@ fn main() {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         help();
     }
+    if args.first().is_some_and(|a| a == "-V" || a == "--version") {
+        println!("weaver {} (build {})", env!("CARGO_PKG_VERSION"), env!("WEAVER_BUILD"));
+        return;
+    }
     let res = match args.first().map(|s| s.as_str()) {
         // Bare `weaver` is the chat loop; its options can follow directly.
         None => weaver_engine::chat::run(Vec::new()),

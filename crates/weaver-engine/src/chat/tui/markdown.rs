@@ -26,9 +26,9 @@ pub(crate) fn fade_style(style: &str, t: f32) -> String {
     format!(
         "{}\x1b[38;2;{};{};{}m",
         &style[..at],
-        mix(r, 5.0),
-        mix(g, 6.0),
-        mix(b, 7.0)
+        mix(r, BACKDROP_RGB.0 as f32),
+        mix(g, BACKDROP_RGB.1 as f32),
+        mix(b, BACKDROP_RGB.2 as f32)
     )
 }
 

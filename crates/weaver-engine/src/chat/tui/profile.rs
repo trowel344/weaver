@@ -352,6 +352,20 @@ impl Setup {
             }
         });
 
+        // The bars spring up whenever the checkpoint changes: a little
+        // overshoot, then they settle on the value.
+        let (seen, at) = self.bars_at.get();
+        if seen != self.model_sel {
+            self.bars_at.set((self.model_sel, Instant::now()));
+        }
+        let grow = if motion::enabled() && seen == self.model_sel {
+            motion::spring(at.elapsed().as_secs_f64(), 2.2, 0.55)
+        } else if motion::enabled() {
+            0.0
+        } else {
+            1.0
+        };
+
         // One pane row paints every column: a line can only be appended to, so
         // all four bars of a given row go through a single closure.
         for j in 0..h {
@@ -364,22 +378,27 @@ impl Setup {
                     row.pad(tile_x(k));
                     // A share above zero still lights one cell, so a small
                     // value never disappears into the track.
-                    let filled = data
+                    let height = data
                         .bar
                         .map(|f| {
-                            let n = (f.clamp(0.0, 1.0) * h as f64).round() as usize;
-                            n.max(usize::from(f > 0.0))
+                            let cells = f.clamp(0.0, 1.0) * h as f64;
+                            cells.max(if f > 0.0 { 1.0 } else { 0.0 }) * grow
                         })
-                        .unwrap_or(0);
-                    // Row 0 is the tip of the bar; the baseline is the bottom.
-                    let from_top = h - 1 - j;
-                    if from_top < filled {
-                        let t = if filled <= 1 {
-                            0.0
+                        .unwrap_or(0.0)
+                        .clamp(0.0, h as f64 + 0.6);
+                    // Row 0 of the bar is its base; the tip can end inside a
+                    // cell, drawn to the eighth.
+                    let from_base = (h - 1 - j) as f64;
+                    let fill = (height - from_base).clamp(0.0, 1.0);
+                    if fill > 0.0 {
+                        let t = if height <= 1.0 { 0.0 } else { from_base / (height - 1.0).max(1.0) };
+                        let glyph = motion::LOWER[((fill * 8.0).round() as usize).clamp(1, 8)];
+                        let ink = ramp_ink(ramp(k), 1.0 - t.clamp(0.0, 1.0));
+                        if glyph == "█" {
+                            row.t(&ink, &glyph.repeat(BAR_W));
                         } else {
-                            1.0 - from_top as f64 / (filled - 1) as f64
-                        };
-                        row.t(&ramp_ink(ramp(k), t), &"█".repeat(BAR_W));
+                            row.t(&format!("{ink}{}", motion::bg(PANEL_SOFT_RGB)), &glyph.repeat(BAR_W));
+                        }
                     } else {
                         row.t(BORDER, &"░".repeat(BAR_W));
                     }
@@ -538,10 +557,11 @@ pub(crate) struct BenchRow {
 /// A headline bar's ink, head to foot: bright at the tip, deep at the base.
 pub(crate) type Ramp = ((u8, u8, u8), (u8, u8, u8));
 pub(crate) const BAR_RAMPS: [Ramp; 4] = [
-    ((141, 181, 204), (58, 84, 102)), // speed: burnt blue
-    ((138, 175, 192), (52, 74, 90)),  // context: cool teal
-    ((176, 186, 192), (72, 78, 84)),  // parameters: dark silver
-    ((196, 168, 120), (84, 72, 55)),  // memory: warm graphite
+    // Monochrome: the four bars differ by tone, brightest first.
+    ((236, 238, 241), (88, 91, 97)), // speed
+    ((206, 209, 214), (76, 79, 85)), // context
+    ((176, 180, 186), (64, 67, 72)), // parameters
+    ((148, 152, 158), (54, 56, 61)), // memory
 ];
 
 pub(crate) fn ramp_ink(ramp: Ramp, t: f64) -> String {

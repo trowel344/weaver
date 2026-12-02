@@ -5,6 +5,9 @@ impl Setup {
     pub(crate) fn render(&self, w: usize, h: usize) -> Result<(), String> {
         let pal = Palette::new();
         let mut c = Canvas::new(w, h, pal);
+        if pal.on {
+            c = c.with_field(Field::new(w, h));
+        }
 
         if w < MIN_COLS || h < MIN_ROWS {
             c.center(h / 2 - 1, "Terminal too small", TEXT);
@@ -18,6 +21,13 @@ impl Setup {
         }
 
         let page = Page::with_profile(w, h, self.profile_t);
+        // The selection's mark on the window edge springs to its row.
+        if let Some((y, rows)) = self.sel_span(page) {
+            let mut g = self.rail.get();
+            g.go(y as f64);
+            self.rail.set(g);
+            c.rail_mark = Some((page.main.x, g.pos(), rows as f64));
+        }
         self.render_header(&mut c, page);
 
         self.render_tabs(&mut c, page);
@@ -93,25 +103,45 @@ impl Setup {
     pub(crate) fn render_tabs(&self, c: &mut Canvas, page: Page) {
         let r = page.main;
         let compact = r.w < 42;
-        pane_row(c, r, r.y, PANEL, BORDER_LIT, |row| {
-            for tab in [Tab::Models, Tab::Settings, Tab::Advanced] {
-                let selected = tab == self.tab;
-                if selected {
-                    row.set_bg(SEL_BG);
-                    // Every tab, lit or not, reserves the same trailing cell
-                    // so the labels sit on one rhythm.
-                    row.t(
-                        ACCENT_BOLD,
-                        &format!("{} {} ", tab.index(), tab.label()),
-                    );
-                    row.set_bg(PANEL);
-                } else {
-                    row.t(FAINT, &format!("{} ", tab.index()));
-                    row.t(GRAY, &format!("{} ", tab.label()));
-                }
-                row.t(FAINT, if compact { " " } else { "  " });
+        let gap = if compact { " " } else { "  " };
+        // Lay the labels out first: each tab is ` N Label `, and the raised
+        // highlight springs between them instead of jumping.
+        let mut cells: Vec<(char, Tab, bool)> = Vec::new();
+        let mut spans = Vec::new();
+        for tab in [Tab::Models, Tab::Settings, Tab::Advanced] {
+            let x0 = cells.len();
+            for (i, ch) in format!("{} {} ", tab.index(), tab.label()).chars().enumerate() {
+                cells.push((ch, tab, i < 2));
             }
+            spans.push((tab, x0, cells.len() - x0));
+            for ch in gap.chars() {
+                cells.push((ch, tab, false));
+            }
+        }
+        let (_, sx, sw) = spans.iter().copied().find(|s| s.0 == self.tab).unwrap_or((self.tab, 0, 0));
+        let (mut gx, mut gw) = (self.tab_x.get(), self.tab_w.get());
+        gx.go(sx as f64);
+        gw.go(sw as f64);
+        self.tab_x.set(gx);
+        self.tab_w.set(gw);
+        let (hx0, hx1) = (gx.pos(), gx.pos() + gw.pos());
+        let lit = motion::bg(mix(RAISED_RGB, (64, 66, 72), self.tab_pulse.level()));
 
+        pane_row(c, r, r.y, PANEL, BORDER_LIT, |row| {
+            for (i, (ch, tab, index)) in cells.iter().enumerate() {
+                let x = i as f64 + 0.5;
+                let on = x >= hx0 && x < hx1;
+                row.set_bg(if on { &lit } else { PANEL });
+                let ink = if *tab == self.tab {
+                    if *index { FAINT } else { ACCENT_BOLD }
+                } else if *index {
+                    FAINT
+                } else {
+                    GRAY
+                };
+                row.t(ink, &ch.to_string());
+            }
+            row.set_bg(PANEL);
             let hint = "tab";
             let x = r.x + r.w.saturating_sub(5 + width(hint));
             if x > row.width() {
@@ -150,14 +180,9 @@ impl Setup {
             return;
         }
 
-        let list_top = top + 2;
         let path_y = bottom;
-        let stride = if r.h >= 40 {
-            3
-        } else if r.h >= 24 {
-            2
-        } else {
-            1
+        let Some((list_top, stride, start, per)) = self.model_geometry(page) else {
+            return;
         };
         // Airy lists print each row's path underneath it, so the separate
         // bottom path would only repeat the selected row. Keep it for the
@@ -167,17 +192,6 @@ impl Setup {
             path_y.saturating_sub(1)
         } else {
             path_y + 1
-        };
-        let rows = list_bottom.saturating_sub(list_top);
-        if rows == 0 {
-            return;
-        }
-        let per = (rows / stride).max(1);
-        let max_start = self.models.len().saturating_sub(per);
-        let start = if self.model_sel >= per {
-            (self.model_sel + 1 - per).min(max_start)
-        } else {
-            0
         };
 
         for (offset, (index, entry)) in self
@@ -193,11 +207,12 @@ impl Setup {
                 break;
             }
             let selected = index == self.model_sel;
-            let bg = if selected { PANEL_RAISED } else { PANEL };
+            let bg = self.row_bg(index);
+            let marker = self.marker_ink();
             let (tag, tag_color) = entry.tag();
-            pane_row(c, r, y, bg, BORDER_LIT, |row| {
+            pane_row(c, r, y, &bg, BORDER_LIT, |row| {
                 row.t(
-                    if selected { ACCENT } else { FAINT },
+                    if selected { &marker } else { FAINT },
                     if selected { "▎ " } else { "  " },
                 );
                 let tag_x = r.x + r.w.saturating_sub(1 + width(tag));
@@ -211,7 +226,7 @@ impl Setup {
             });
 
             if stride > 1 && y + 1 < list_bottom {
-                pane_row(c, r, y + 1, bg, BORDER_LIT, |row| {
+                pane_row(c, r, y + 1, &bg, BORDER_LIT, |row| {
                     row.t(FAINT, "  ");
                     row.t(FAINT, &short_path(&entry.path, inner.saturating_sub(2)));
                 });
@@ -291,23 +306,23 @@ impl Setup {
         let ctx = format!("◀  {}  ▶", self.opts.ctx);
         let row_y = |i: usize| top + 1 + i * step;
 
-        self.setting_row(c, page, row_y(0), "Temperature", &temp, self.settings_sel == 0);
-        self.setting_row(c, page, row_y(1), "Top-p", &top_p, self.settings_sel == 1);
+        self.setting_row(c, page, row_y(0), "Temperature", &temp, 0);
+        self.setting_row(c, page, row_y(1), "Top-p", &top_p, 1);
         self.setting_row(
             c,
             page,
             row_y(2),
             "Max new tokens",
             &max_new,
-            self.settings_sel == 2,
+            2,
         );
-        self.setting_row(c, page, row_y(3), "Context", &ctx, self.settings_sel == 3);
+        self.setting_row(c, page, row_y(3), "Context", &ctx, 3);
 
         let convo_y = row_y(3) + step;
         pane_row(c, r, convo_y, PANEL, BORDER_LIT, |row| {
             row.t(LABEL, "CONVERSATION");
         });
-        self.system_row(c, page, convo_y + 1, self.settings_sel == 4);
+        self.system_row(c, page, convo_y + 1, 4);
 
         let note = match self.settings_sel {
             0 => "High values vary; low stay literal.",
@@ -344,15 +359,15 @@ impl Setup {
         let think = if self.opts.no_think { "off" } else { "on" };
         let row_y = |i: usize| top + 1 + i * step;
 
-        self.setting_row(c, page, row_y(0), "Device", &device, self.advanced_sel == 0);
-        self.setting_row(c, page, row_y(1), "Seed", &seed, self.advanced_sel == 1);
+        self.setting_row(c, page, row_y(0), "Device", &device, 0);
+        self.setting_row(c, page, row_y(1), "Seed", &seed, 1);
         self.setting_row(
             c,
             page,
             row_y(2),
             "Expert cache",
             &slots,
-            self.advanced_sel == 2,
+            2,
         );
 
         let behavior_y = row_y(2) + step;
@@ -365,7 +380,7 @@ impl Setup {
             behavior_y + 1,
             "Thinking",
             think,
-            self.advanced_sel == 3,
+            3,
         );
 
         let note = match self.advanced_sel {
@@ -396,16 +411,20 @@ impl Setup {
         y: usize,
         label: &str,
         value: &str,
-        selected: bool,
+        index: usize,
     ) {
         let r = page.main;
         if y >= r.last_row().saturating_sub(1) {
             return;
         }
-        let bg = if selected { PANEL_RAISED } else { PANEL };
-        pane_row(c, r, y, bg, BORDER_LIT, |row| {
+        let selected = index == self.current_sel();
+        let bg = self.row_bg(index);
+        let marker = self.marker_ink();
+        // A changed value nudges: it flashes white and settles.
+        let value_ink = tint(ACCENT, (255, 255, 255), self.nudge.level());
+        pane_row(c, r, y, &bg, BORDER_LIT, |row| {
             if selected {
-                row.t(ACCENT, "▎ ");
+                row.t(&marker, "▎ ");
             } else {
                 row.t(FAINT, "  ");
             }
@@ -416,20 +435,22 @@ impl Setup {
             } else {
                 row.t(FAINT, "  ");
             }
-            row.t(if selected { TEXT_BOLD } else { GRAY }, value);
+            row.t(if selected { &value_ink } else { GRAY }, value);
         });
     }
 
-    pub(crate) fn system_row(&self, c: &mut Canvas, page: Page, y: usize, selected: bool) {
+    pub(crate) fn system_row(&self, c: &mut Canvas, page: Page, y: usize, index: usize) {
         let r = page.main;
         if y >= r.last_row().saturating_sub(1) {
             return;
         }
         let inner = r.inner_w();
-        let bg = if selected { PANEL_RAISED } else { PANEL };
-        pane_row(c, r, y, bg, BORDER_LIT, |row| {
+        let selected = index == self.current_sel();
+        let bg = self.row_bg(index);
+        let marker = self.marker_ink();
+        pane_row(c, r, y, &bg, BORDER_LIT, |row| {
             if selected {
-                row.t(ACCENT, "▎ ");
+                row.t(&marker, "▎ ");
             } else {
                 row.t(FAINT, "  ");
             }

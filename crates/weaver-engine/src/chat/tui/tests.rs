@@ -86,22 +86,27 @@ fn thinking_has_its_own_block_and_can_be_collapsed() {
     assert!(!collapsed.iter().any(|line| line.contains("private reasoning")));
     assert!(collapsed
         .iter()
-        .any(|line| line.contains("reasoning · 17 chars · ctrl-t")));
+        .any(|line| line.contains("reasoning · 17 chars  ·  ctrl-t")));
 }
 
 #[test]
 fn streaming_reasoning_sits_above_a_bare_answer() {
     let chat = Chat::new();
     let lines = chat.transcript(40, Some(("reasoning here", "answer here")));
-    assert_eq!(lines[0].text, "reasoning here");
-    assert_eq!(lines[0].lead, Some(("▏ ", FAINT)));
-    assert_eq!(lines[1].text, "");
-    assert_eq!(lines[2].text, "answer here");
-    assert!(lines[2].lead.is_none());
+    assert_eq!(lines[0].text, "reasoning");
+    assert_eq!(lines[0].lead, Some(("▾ ", FAINT)));
+    assert_eq!(lines[1].text, "reasoning here");
+    assert_eq!(lines[1].lead, Some(("▏ ", FAINT)));
+    assert_eq!(lines[2].text, "");
+    assert_eq!(lines[3].text, "answer here");
+    assert!(lines[3].lead.is_none());
+    // Before the first token there is a live "working" row, not a blank.
+    let waiting = chat.transcript(40, Some(("", "")));
+    assert!(waiting.iter().any(|l| l.waiting));
 }
 
 #[test]
-fn user_turns_are_marked_with_the_composer_arrow() {
+fn user_turns_are_raised_bubbles() {
     let mut chat = Chat::new();
     chat.messages.push(ChatMessage {
         role: ChatRole::User,
@@ -110,9 +115,14 @@ fn user_turns_are_marked_with_the_composer_arrow() {
         detail: None,
     });
     let lines = chat.transcript(40, None);
-    assert_eq!(lines[0].text, "hello there");
-    assert_eq!(lines[0].lead, Some(("❯ ", ACCENT_BOLD)));
-    assert!(!lines[0].text.contains("YOU"));
+    // A soft cap, the text on the raised bubble with its bright edge, a cap.
+    assert_eq!(lines[0].cap.map(|c| c.0), Some("▄"));
+    assert_eq!(lines[1].text, "hello there");
+    assert_eq!(lines[1].lead, Some(("▎  ", ACCENT_BOLD)));
+    let bw = lines[1].bubble.expect("bubble");
+    assert!(bw >= width("hello there") + 3 && bw <= 40);
+    assert_eq!(lines[2].cap, Some(("▀", bw)));
+    assert!(!lines[1].text.contains("YOU"));
 }
 
 
@@ -152,7 +162,7 @@ fn a_frame_is_one_clean_column() {
         ctx: 96000,
         thinking: true,
     };
-    let (w, h) = (88, 28);
+    let (w, h) = (88, 36);
     let canvas = chat.draw(&meta, w, h, None).unwrap();
     let rows: Vec<String> = canvas.lines.iter().map(|l| visible(&l.text)).collect();
     for (i, row) in rows.iter().enumerate() {
@@ -166,42 +176,32 @@ fn a_frame_is_one_clean_column() {
     for label in ["YOU", "WEAVER", "REASONING", "MODEL"] {
         assert!(!all.contains(label), "{label} is still on screen:\n{all}");
     }
-    assert!(all.contains("❯ how do i build it with cargo?"));
+    // The user's turn is a raised bubble: soft caps above and below, a bright edge.
+    let ask = rows.iter().position(|r| r.contains("▎  how do i build it with cargo?")).expect(&all);
+    assert!(rows[ask - 1].contains("▄▄▄") && rows[ask + 1].contains("▀▀▀"), "{all}");
     assert!(all.contains("▏ the user wants the build command"));
+    // The turn's numbers sit under its reply, not in the footer.
+    assert!(all.contains("64 tok · 9.8 tok/s"), "{all}");
     // Markdown: markup is gone, the blocks are there.
     assert!(all.contains("Build") && !all.contains("## Build"), "{all}");
     assert!(all.contains("• one flag"), "{all}");
     assert!(all.contains("▏ it takes a minute"), "{all}");
     assert!(all.contains("docs https://x.dev"), "{all}");
     assert!(all.contains("cargo build --release"));
-    // Two rules close the composer bar; the header carries none.
-    let bars = rows.iter().filter(|r| r.trim_start().starts_with('─')).count();
-    assert_eq!(bars, 2, "{all}");
-    // The composer is the same arrow, on the same column.
-    assert!(all.lines().any(|r| r.trim_start().starts_with("❯ send a message")), "{all}");
-    // The composer bar is docked: its rules span the whole terminal.
-    let bars: Vec<&String> = rows.iter().filter(|r| r.starts_with('─')).collect();
-    assert_eq!(bars.len(), 2, "{all}");
-    for bar in bars {
-        assert_eq!(bar.chars().count(), w, "composer bar does not span the terminal");
-    }
-    // Header keeps only the model, context and build, and is centred.
+    // The conversation sits in a window: its edge runs down the left side.
+    assert!(rows[5].contains("▌█"), "{all}");
+    // The composer is inside the window: the same arrow, on the same column.
+    assert!(all.lines().any(|r| r.contains("❯ send a message")), "{all}");
+    // The header names the tool and the model, with context and build.
     let head = &rows[1];
-    assert!(!head.contains("weaver"), "{head}");
-    assert!(!head.contains('▌'), "{head}");
-    assert!(head.contains("ornith-35b"), "{head}");
+    assert!(head.contains("weaver") && head.contains("ornith-35b"), "{head}");
     assert!(head.contains("ctx 96,000") && head.contains("v"), "{head}");
-    let lead = head.chars().count() - head.trim_start().chars().count();
-    let centred = (w - head.trim().chars().count()) / 2;
-    assert!(lead.abs_diff(centred) <= 1, "header is not centred: {head:?}");
-    assert!(!rows[2].contains('─'), "a bar is still above the chat:\n{all}");
     // The footer keeps a backdrop cell at the corner, so nothing is painted
     // into the final column where an erase would drop it.
     assert!(
         canvas.lines[h - 2].width <= w - 1,
         "footer reaches the corner"
     );
-    assert!(canvas.lines[h - 2].text.contains(GRAY), "footer stats lost their colour");
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn prose_marks_up_code_and_bold_only() {
 #[test]
 fn fade_starts_at_the_backdrop_and_keeps_bold() {
     let dim = fade_style(TEXT, 0.0);
-    assert!(dim.contains("38;2;5;6;7"), "{dim}");
+    assert!(dim.contains("38;2;10;10;12"), "{dim}");
     assert_eq!(fade_style(TEXT, 1.0), TEXT);
     assert!(fade_style(TEXT_BOLD, 0.0).starts_with("\x1b[1m"));
     // Reverse video has no colour to blend and must survive untouched.
@@ -410,4 +410,23 @@ fn a_dense_directory_beside_an_expert_container_is_listed_as_packed() {
     assert_eq!(out[0].name, "ornith");
     assert!(out[0].packed.is_some());
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn presenting_sends_only_what_changed() {
+    let frame = |text: &str| {
+        let mut c = Canvas::new(40, 12, Palette { on: true });
+        c.center(5, text, TEXT);
+        c.frame()
+    };
+    present::invalidate();
+    let first = present::present(&frame("hello"), 40, 12);
+    assert!(first.contains("hello"), "the first frame goes out whole");
+    assert_eq!(present::present(&frame("hello"), 40, 12), "", "an unchanged frame sends nothing");
+    let next = present::present(&frame("hullo"), 40, 12);
+    assert!(next.contains('u') && !next.contains("hello"), "{next:?}");
+    assert!(next.len() < first.len() / 4, "a one-letter change is a small update");
+    // A new size is sent whole again.
+    assert!(present::present(&frame("hullo"), 40, 12).is_empty());
+    present::invalidate();
 }

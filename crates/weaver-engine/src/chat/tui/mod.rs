@@ -33,6 +33,8 @@ mod setup;
 mod profile;
 mod chat;
 mod markdown;
+mod motion;
+mod present;
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +48,7 @@ use setup::*;
 use profile::*;
 use chat::*;
 use markdown::*;
+use motion::*;
 
 /// Run the terminal screens through setup, loading, and chat. The alternate
 /// screen is entered once, so selecting a model does not flash back to the
@@ -68,6 +71,9 @@ pub fn run(opts: Opts) -> Result<(), String> {
     let (w, h) = Terminal::size();
     draw_loading(w, h, &opts)?;
     let mut session = Session::load(&opts)?;
+    // Loading is the longest stretch with the engine in charge; start the chat
+    // from a clean, fully painted screen.
+    present::invalidate();
     Chat::run(&mut session, &mut input)
 }
 

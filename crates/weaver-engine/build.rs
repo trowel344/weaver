@@ -6,7 +6,35 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// `WEAVER_BUILD` for `weaver --version`: the commit, `+dirty` when the tree
+/// had uncommitted changes, and when it was built. Two builds of the same
+/// version are then told apart, so it is always clear which one is running.
+fn build_stamp() {
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/index");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let hash = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    let when = Command::new("date")
+        .args(["-u", "+%Y-%m-%d %H:%M UTC"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let stamp = format!("{hash}{} {when}", if dirty { "+dirty" } else { "" });
+    println!("cargo:rustc-env=WEAVER_BUILD={}", stamp.trim());
+}
+
 fn main() {
+    build_stamp();
     println!("cargo:rerun-if-changed=../../bench/weaver_gpu.cu");
     println!("cargo:rustc-check-cfg=cfg(cuda)");
     println!("cargo:rerun-if-env-changed=WEAVER_CUDA_ARCHS");
