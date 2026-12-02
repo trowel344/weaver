@@ -8772,11 +8772,22 @@ int wg_ink_moe(int fmt, const WgLoopExpert *tab_host, int n, int d, int inter, f
     // The staged table is pageable host memory: the runtime copies it before the
     // call returns, so the caller may reuse it.
     int rows13 = 2 * inter;
+    // Native GGUF blobs (`fmt & 0x10000`) take the native kernels, exactly as in
+    // `wg_loop_moe`; the activation and the sum are shared.
+    const int nat = fmt & 0x10000;
     dim3 g1((rows13 + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
-    loop_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_tab, 0, rows13, d, x, 0, d_loop_gu);
+    if (nat) {
+        if (nat_gemv((fmt >> 8) & 255, n, d_loop_tab, 0, rows13, d, x, 0, d_loop_gu)) return -1;
+    } else {
+        loop_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_tab, 0, rows13, d, x, 0, d_loop_gu);
+    }
     loop_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_loop_tab, n, inter, d_loop_gu, gc, uc, d_loop_act);
     dim3 g2((d + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
-    loop_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y);
+    if (nat) {
+        if (nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y)) return -1;
+    } else {
+        loop_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y);
+    }
     loop_sum_kernel<<<(d + 255) / 256, 256, 0, g_stream>>>(n, d, d_loop_y, out);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }

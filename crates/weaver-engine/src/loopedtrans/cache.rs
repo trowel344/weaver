@@ -942,9 +942,11 @@ impl GpuExperts {
         let mut tab = Vec::with_capacity(picked.len());
         for (&e, &w) in picked.iter().zip(weights) {
             let Some(a) = self.fetch(st, layer, ex, e)? else { return Ok(false) };
-            let nv = ex.fmt == ExpertFmt::Nvfp4;
+            // Same table as the host-glue path (`run`): native blobs carry a
+            // header before w13 and per-expert scales, like NVFP4.
+            let nv = ex.has_outer();
             tab.push(crate::gpu::LoopExpertDev {
-                p13: a,
+                p13: a + p13_offset(ex),
                 s13: a + o_s13 as u64,
                 p2: a + o_p2 as u64,
                 s2: a + o_s2 as u64,
@@ -953,7 +955,7 @@ impl GpuExperts {
                 w,
             });
         }
-        Ok(crate::gpu::dev::ink_moe(fmt_index(ex.fmt) as i32, &tab, c.hidden, c.inter, c.gate_cap, c.up_cap, x_dev, out_dev))
+        Ok(crate::gpu::dev::ink_moe(gpu_fmt(ex), &tab, c.hidden, c.inter, c.gate_cap, c.up_cap, x_dev, out_dev))
     }
 }
 

@@ -386,7 +386,7 @@ impl DevDecode {
             };
             Some((layers, msgq, output_q, norm, unembed, b))
         })();
-        let mut owned = owned.into_inner();
+        let owned = owned.into_inner();
         let Some((layers, msgq, output_q, norm, unembed, b)) = ok else {
             for p in owned {
                 crate::gpu::free_ptr(p);
