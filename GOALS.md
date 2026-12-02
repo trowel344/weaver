@@ -909,6 +909,43 @@ the same 90% hit rate that is 48 MB/token for Ornith and 134 MB/token for Inklin
 
 ---
 
+#### Inkling prefill, device-resident (2026-12-02)
+
+Profile before (4096 tokens, 60.8 s = 67 tok/s, `WEAVER_LOOP_FINE=1` timers): the depth
+mixture, controllers (47 s at first measure: single-threaded `tanh` tail plus host RMS over
+n x 2304 floats per application), short convolutions, L2 clips, KV packing and residual adds
+all ran on the host; the GEMMs and the grouped experts were already on the card. The unembedding
+only runs on the last row (all rows only with `--nll`).
+
+Now `WEAVER_LOOP_DEV` (default on; `0` = host path): a chunk's activations live on the card
+(`wg_pf_*`, delimited section at the end of `weaver_gpu.cu`; `loopedtrans/model/dev.rs`), only the
+router scores and the last row come home. Also: whole-next-layer expert read-ahead (the decode
+prefetcher, 8 workers instead of 4: 17.1/17.8 s -> 13.8/14.5 s at 4k), parallel top-k routing,
+and a tensor-core attention kernel (`pf_attn_mma_kernel`, mma.sync, fp16 Q/P, bias from the 16-wide
+table, all layers with f16 KV rings): attention 2.9 s -> 0.5 s at 4k. Chunk 4096 on the device
+(`WEAVER_LOOP_DEV_CHUNK`); 8192 does not fit beside the expert cache.
+
+| prompt | host path tok/s (2 runs) | device path tok/s (2 runs) |
+|---|---|---|
+| 1024 | 74.1, 73.3 | 180.9, 177.5 |
+| 4096 | 88.6 (41-46 s) | 280.6, 287.9 |
+| 8192 | 94.3 (86.8 s; earlier 104 at lower box load) | 287.4, 285.4 |
+
+(host path = this build with `WEAVER_LOOP_DEV=0`, already with the parallel controller tail; the
+original binary was 62.7 tok/s at 4096, GOALS' 8k was 122 s. Box load 4-14 from other agents.)
+4096 profile now: ~14 s, of which expert loading 8-10 s (reading 5-8, copying 2-3), grouped
+expert GEMMs ~3.5 s, everything else < 2.5 s. Quality: `--nll` over 511 tokens: host 1.953181,
+device (scalar attention) 1.955464 (+0.117%), device with the mma attention 1.952951 (-0.012%);
+host chunk 100 vs device chunk 100: 1.968569 vs 1.969245 (+0.034%); the host's own NLL moves
+0.8% with the chunk size, so 0.1% is inside that. Greedy continuation identical (512 tokens).
+Tests 205/205 (the tiny fixtures have head_dim != 128 and keep the host path).
+
+Losses: prefetch two layers ahead (`WEAVER_LOOP_PF_AHEAD=2`) hung/slowed a run, clamped to 1.
+
+Left: prefill is now bound by expert I/O (~60% at 4k): layer-major chunk order would read each
+application's experts once for any prompt length (8k reads them twice now); overlapping the
+host->card copy with compute; 8192-row chunks need more VRAM headroom.
+
 ## v3 — 20 tok/s decode at 100k in agent mode (opened 2026-11-24)
 
 v2 left V2-2 red and the harness work (prefix-stable agent cache,

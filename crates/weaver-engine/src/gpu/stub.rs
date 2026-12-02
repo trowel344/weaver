@@ -677,3 +677,30 @@ pub fn q4_gemm_selftest_mode(
 pub fn q4_gemm_selftest(_rows: usize, _cols: usize, _n: usize, _group: usize, _iters: usize) -> Option<(f32, f32, i64)> {
     None
 }
+
+// --- Inkling device-resident prefill: no card, no ops ----------------------
+pub fn pf_mix(_s: &[u64], _q: u64, _nq: usize, _nv: bool, _n: usize, _d: usize, _o: u64) -> bool { false }
+#[allow(clippy::too_many_arguments)]
+pub fn pf_rms(_x: u64, _ldx: usize, _o: u64, _ldo: usize, _w: u64, _n: usize, _d: usize, _e: f32) -> bool { false }
+pub fn pf_ctrl_tail(_a: u64, _b: u64, _c: u64, _d: u64, _o: u64, _n: usize) -> bool { false }
+pub fn pf_add(_a: u64, _b: u64, _o: u64, _n: usize) -> bool { false }
+pub fn pf_gate(_a: u64, _b: u64, _n: usize) -> bool { false }
+#[allow(clippy::too_many_arguments)]
+pub fn pf_conv(_x: u64, _h: u64, _w: u64, _g: u64, _c: usize, _wd: usize, _hd: usize, _n: usize, _o: u64, _nh: u64) -> bool { false }
+#[allow(clippy::too_many_arguments)]
+pub fn pf_vec(_x: u64, _n: usize, _nv: usize, _vl: usize, _s: u64, _t: f32, _m: i32, _tau: bool, _p0: usize, _la: f32, _lf: f32, _e: f32) -> bool { false }
+#[allow(clippy::too_many_arguments)]
+pub fn pf_kv_put(_k: u64, _v: u64, _dk: u64, _dv: u64, _n: usize, _kv: usize, _s: usize, _c: usize, _q4: bool) -> bool { false }
+pub fn pf_xprep(_x: u64, _n: usize, _c: usize) -> bool { false }
+pub fn pf_gemm(_w: &[u16], _r: usize, _c: usize, _n: usize, _o: u64) -> bool { false }
+pub fn pf_has(_w: &[u16], _r: usize, _c: usize) -> bool { false }
+#[allow(clippy::too_many_arguments)]
+pub fn pf_attn(_q: u64, _r: u64, _s: u64, _kc: u64, _vc: u64, _t: u64, _n: usize, _g: [usize; 10], _sc: f32, _c: u64) -> bool { false }
+#[allow(clippy::too_many_arguments)]
+pub fn pf_moe_begin(_x: u64, _n: usize, _d: usize, _i: usize, _k: usize, _xi: &[i32], _w: &[f32], _a: &[i32]) -> bool { false }
+pub fn pf_moe_end(_n: usize, _k: usize, _d: usize, _o: u64) -> bool { false }
+pub fn pf_copy(_d: u64, _s: u64, _n: usize) -> bool { false }
+pub fn pf_h2d(_d: u64, _s: &[f32]) -> bool { false }
+pub fn pf_d2h(_d: &mut [f32], _s: u64) -> bool { false }
+pub fn pf_sync() -> bool { false }
+pub fn pf_release() {}

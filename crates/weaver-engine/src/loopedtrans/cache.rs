@@ -804,6 +804,18 @@ impl GpuExperts {
     /// (the launch synchronises) and the call's slots become evictable again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_rows(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
+        self.run_rows_io(st, c, layer, ex, picked, weights, x, n, None, None)
+    }
+
+    /// [`run_rows`](Self::run_rows) with the rows and the result on the card
+    /// (`dev` = input and output buffers, `n x d` floats each): `Some(empty)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_rows_dev(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x_dev: u64, out_dev: u64, n: usize, pf: Option<&Prefetch>) -> io::Result<bool> {
+        Ok(self.run_rows_io(st, c, layer, ex, picked, weights, &[], n, Some((x_dev, out_dev)), pf)?.is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows_io(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize, dev: Option<(u64, u64)>, pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
         let (d, k) = (c.hidden, c.top_k);
         // A layer's experts are loaded once for all the rows, then the rows go
         // through in tiles that bound the card's assignment scratch.
@@ -812,24 +824,28 @@ impl GpuExperts {
         all.sort_unstable();
         all.dedup();
         let t = std::time::Instant::now();
-        self.load_many(st, layer, ex, &all, None)?;
+        self.load_many(st, layer, ex, &all, pf)?;
         prof_add(3, t);
         if n > MOE_ROWS {
             let mut y = Vec::with_capacity(n * d);
             for r0 in (0..n).step_by(MOE_ROWS) {
                 let m = MOE_ROWS.min(n - r0);
-                match self.run_rows_tile(st, c, layer, ex, &picked[r0 * k..(r0 + m) * k], &weights[r0 * k..(r0 + m) * k], &x[r0 * d..(r0 + m) * d], m)? {
+                let (xs, dv) = match dev {
+                    Some((xd, od)) => (&x[..0], Some((xd + (r0 * d * 4) as u64, od + (r0 * d * 4) as u64))),
+                    None => (&x[r0 * d..(r0 + m) * d], None),
+                };
+                match self.run_rows_tile(st, c, layer, ex, &picked[r0 * k..(r0 + m) * k], &weights[r0 * k..(r0 + m) * k], xs, m, dv)? {
                     Some(o) => y.extend(o),
                     None => return Ok(None),
                 }
             }
             return Ok(Some(y));
         }
-        self.run_rows_tile(st, c, layer, ex, picked, weights, x, n)
+        self.run_rows_tile(st, c, layer, ex, picked, weights, x, n, dev)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_rows_tile(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
+    fn run_rows_tile(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize, dev: Option<(u64, u64)>) -> io::Result<Option<Vec<f32>>> {
         let (d, k) = (c.hidden, c.top_k);
         let total = n * k;
         // Assignment order: by expert, then by row.
@@ -843,7 +859,11 @@ impl GpuExperts {
             wts[pos] = weights[a];
             asg[a] = pos as i32;
         }
-        if !crate::gpu::loop_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg) && (self.release(256 << 20) == 0 || !crate::gpu::loop_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg)) {
+        let begin = |x: &[f32]| match dev {
+            Some((xd, _)) => crate::gpu::pf_moe_begin(xd, n, d, c.inter, k, &x_index, &wts, &asg),
+            None => crate::gpu::loop_rows_begin(x, n, d, c.inter, k, &x_index, &wts, &asg),
+        };
+        if !begin(x) && (self.release(256 << 20) == 0 || !begin(x)) {
             return Ok(None);
         }
         let fmt = gpu_fmt(ex);
@@ -887,6 +907,9 @@ impl GpuExperts {
         }
         if !crate::gpu::loop_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap) {
             return Ok(None);
+        }
+        if let Some((_, od)) = dev {
+            return Ok(crate::gpu::pf_moe_end(n, k, d, od).then(Vec::new));
         }
         let mut out = vec![0.0f32; n * d];
         if !crate::gpu::loop_rows_end(n, k, d, &mut out) {
@@ -1486,13 +1509,21 @@ struct PfShared {
 /// Blobs held at most (about 5-8 MB each).
 const PREFETCH_CAP: usize = 48;
 
+/// Blobs held during device prefill, which reads a whole layer ahead (128).
+static PREFETCH_CAP_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(PREFETCH_CAP);
+
+pub(crate) fn prefetch_cap(n: usize) {
+    PREFETCH_CAP_NOW.store(n.max(PREFETCH_CAP), std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Prefetch {
     pub(crate) fn new(st: Arc<SafeTensors>, specs: Vec<Experts>) -> Prefetch {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
         let shared = Arc::new(PfShared::default());
         let specs = Arc::new(specs);
-        let workers = (0..4)
+        let nw = std::env::var("WEAVER_LOOP_PF_WORKERS").ok().and_then(|v| v.parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(8);
+        let workers = (0..nw)
             .map(|_| {
                 let (rx, shared, st, specs) = (rx.clone(), shared.clone(), st.clone(), specs.clone());
                 std::thread::spawn(move || loop {
@@ -1501,7 +1532,7 @@ impl Prefetch {
                     let blob = read_blob(&st, &specs[layer], e);
                     if let Ok(b) = blob {
                         let mut r = shared.ready.lock().expect("prefetch");
-                        if r.0.len() >= PREFETCH_CAP {
+                        if r.0.len() >= PREFETCH_CAP_NOW.load(std::sync::atomic::Ordering::Relaxed) {
                             if let Some(old) = r.1.pop_front() {
                                 if r.0.remove(&old).is_some() {
                                     shared.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

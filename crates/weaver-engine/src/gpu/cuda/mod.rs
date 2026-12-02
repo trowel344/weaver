@@ -19,6 +19,7 @@ mod ffi;
 mod kernels;
 mod kv;
 mod mirror;
+mod pf;
 mod prefill;
 mod prof;
 
@@ -27,6 +28,7 @@ pub use kernels::{
     q4_gemv_batch, q4_gemv_batch_x, q4_gemv_expert, q4_matvec,
     q4_matvec_bf16, q4_matvec_many_bf16, q4_register, q4_register_bf16,
 };
+pub use pf::*;
 pub use kv::{
     attn_bytes, attn_decode, attn_kernel_ms, kv_append_device, kv_decode_append, kv_decode_append_next, kv_plan,
     kv_plan_tokens, kv_reserve, kv_view, mirror_bytes, set_attn_kernel, DevKvView,

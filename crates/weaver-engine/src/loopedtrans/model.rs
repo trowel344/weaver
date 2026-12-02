@@ -10,6 +10,7 @@ use crate::math::{bf16_to_f32, dot, threads};
 #[cfg(cuda)]
 #[path = "devstep.rs"]
 pub(crate) mod devstep;
+mod dev;
 
 pub struct LoopLayer {
     local: bool,
@@ -71,6 +72,10 @@ pub struct LoopModel {
     devstep: Option<devstep::DevDecode>,
     /// Cleared by tests (and `set_devstep`) to run the host-glue path for A/B.
     devstep_on: std::sync::atomic::AtomicBool,
+    /// Small constants uploaded for the device prefill, by host address.
+    devw: std::sync::Mutex<std::collections::HashMap<(usize, usize), u64>>,
+    /// Whether every dense weight has a device copy the prefill ops can use.
+    dev_lins: std::sync::Mutex<Option<bool>>,
 }
 
 /// The checkpoint's tensors, across shards.
@@ -195,6 +200,8 @@ impl LoopModel {
             #[cfg(cuda)]
             devstep: None,
             devstep_on: std::sync::atomic::AtomicBool::new(true),
+            devw: Default::default(),
+            dev_lins: Default::default(),
         };
         if gpu {
             m.kv_q4 = std::env::var("WEAVER_LOOP_KV_Q4").map_or(false, |v| v != "0");
@@ -592,7 +599,10 @@ impl LoopModel {
     /// [`forward`](Self::forward) with an explicit chunk (at most
     /// [`prefill_chunk`], which sized the window rings).
     pub fn forward_chunked(&self, st: &mut LoopState, ids: &[u32], all: bool, chunk: usize) -> io::Result<Vec<Vec<f32>>> {
-        let chunk = chunk.max(1);
+        let mut chunk = chunk.max(1);
+        if self.dev_ok() {
+            chunk = chunk.min(Self::dev_chunk());
+        }
         let mut out = Vec::new();
         for (ci, part) in ids.chunks(chunk).enumerate() {
             let last_chunk = (ci + 1) * chunk >= ids.len();
@@ -629,6 +639,9 @@ impl LoopModel {
                 }
             }
             devstep::hists_to_host(st);
+        }
+        if n > 1 && self.dev_ok() {
+            return self.forward_chunk_dev(st, ids, all, want);
         }
         let p0 = st.pos;
         let mut x = Vec::with_capacity(n * d);
@@ -694,9 +707,16 @@ impl LoopModel {
             return Ok(Vec::new());
         }
         let rows: Vec<usize> = if all { (0..n).collect() } else { vec![n - 1] };
+        self.tail(&state, &rows)
+    }
+
+    /// The softcapped scores for `rows` of a finished chunk's state.
+    pub(super) fn tail(&self, state: &Depth, rows: &[usize]) -> io::Result<Vec<Vec<f32>>> {
+        let c = &self.cfg;
+        let d = c.hidden;
         let m = rows.len();
         let mut hs = Vec::with_capacity(m * d);
-        for &r in &rows {
+        for &r in rows {
             let blocks: Vec<Vec<f32>> = state.blocks.iter().map(|b| b[r * d..(r + 1) * d].to_vec()).collect();
             let h = mix(&blocks, &state.partial[r * d..(r + 1) * d], &self.output_q, 1, c.normalize_values).remove(0);
             hs.extend(rms(&h, Some(&self.norm), c.eps));
@@ -725,10 +745,12 @@ impl LoopModel {
         let d = c.hidden;
         let l = &self.layers[i];
         let nq = if l.local { 1 } else { 3 };
+        let mut ft = std::time::Instant::now();
         let mut streams: Vec<Vec<f32>> = match &l.attn_q {
             None => vec![state.partial.clone(); nq],
             Some(q) => mix_rows(&state.blocks, &state.partial, q, nq, c.normalize_values, n, d),
         };
+        fine_add(0, &mut ft);
         let mut norms: Vec<&Vec<f32>> = l.norms.iter().collect();
         let mut messages = None;
         if let (Some(bank), Some(mq)) = (bank, mq) {
@@ -745,12 +767,16 @@ impl LoopModel {
             streams = (0..3).map(|k| ctrl[k].apply_rows(&streams[k], &msg[k], n)).collect();
             messages = Some(msg);
         }
+        fine_add(1, &mut ft);
         let normed: Vec<Vec<f32>> = streams.iter().zip(&norms).map(|(s, w)| rms_rows(s, Some(w), c.eps, d)).collect();
         let (xq, xk, xv) = if normed.len() == 1 { (&normed[0], &normed[0], &normed[0]) } else { (&normed[0], &normed[1], &normed[2]) };
+        fine_add(2, &mut ft);
         let ta = std::time::Instant::now();
         let att = self.attention(i, app, xq, xk, xv, p0, n)?;
         prof_add(0, ta);
+        ft = std::time::Instant::now();
         let att = l.attn_conv.step_rows(&att, &mut app.attn_hist, c.conv_width, None, n);
+        fine_add(8, &mut ft);
         if l.boundary {
             let sealed = std::mem::replace(&mut state.partial, att);
             state.blocks.push(sealed);
@@ -759,15 +785,21 @@ impl LoopModel {
                 *p += a;
             }
         }
+        fine_add(13, &mut ft);
         let mut ms = mix_rows(&state.blocks, &state.partial, &l.mlp_q, 1, c.normalize_values, n, d).remove(0);
+        fine_add(9, &mut ft);
         if let (Some(msg), Some(ctrl)) = (&messages, &l.ctrl) {
             ms = ctrl[3].apply_rows(&ms, &msg[3], n);
         }
+        fine_add(1, &mut ft);
         let mi = rms_rows(&ms, Some(&l.mlp_norm), c.eps, d);
+        fine_add(2, &mut ft);
         let tm = std::time::Instant::now();
         let mo = self.moe(i, l, &mi, n, next)?;
         prof_add(1, tm);
+        ft = std::time::Instant::now();
         let mo = l.mlp_conv.step_rows(&mo, &mut app.mlp_hist, c.conv_width, None, n);
+        fine_add(12, &mut ft);
         for (p, m) in state.partial.iter_mut().zip(&mo) {
             *p += m;
         }
@@ -785,6 +817,7 @@ impl LoopModel {
         // one call: one staging copy and one readback for the group instead of
         // one each. A local layer feeds all six from the same row; a full one
         // still fuses the four query-side projections.
+        let mut ft = std::time::Instant::now();
         let same = std::ptr::eq(xq.as_ptr(), xk.as_ptr()) && std::ptr::eq(xq.as_ptr(), xv.as_ptr());
         let (mut q, k_raw, v_raw, mut r, gate, sink) = if same {
             let items = [(&l.wq, xq), (&l.wk, xk), (&l.wv, xv), (&l.wr, xq), (&l.wg, xq), (&l.ws, xq)];
@@ -797,8 +830,10 @@ impl LoopModel {
             let [q, r, g, s]: [Vec<f32>; 4] = v.try_into().ok().expect("four projections");
             (q, l.wk.mm(xk, n), l.wv.mm(xv, n), r, g, s)
         };
+        fine_add(3, &mut ft);
         let mut k = l.kconv.step_rows(&k_raw, &mut app.k_hist, c.conv_width, Some(xk), n);
         let mut v = l.vconv.step_rows(&v_raw, &mut app.v_hist, c.conv_width, Some(xv), n);
+        fine_add(4, &mut ft);
         for t in 0..n {
             let pos = p0 + t;
             let tau = if l.local { 1.0 } else { 1.0 + c.log_alpha * (((pos as f32 + 1.0) / c.log_floor).max(1.0)).ln() };
@@ -820,6 +855,7 @@ impl LoopModel {
         // Sub-chunks of at most ATTN_ROWS: append their keys, then attend. The
         // window rings carry ATTN_ROWS of slack, so a prompt of any length goes
         // through a layer without the ring growing.
+        fine_add(5, &mut ft);
         let on_dev = self.gpu_attention() && app.device(kv);
         let mut ctx = vec![0.0f32; n * h * hd];
         let mut t0 = 0;
@@ -853,30 +889,19 @@ impl LoopModel {
             }
             t0 += m;
         }
+        fine_add(6, &mut ft);
         for (x, g) in ctx.iter_mut().zip(&gate) {
             *x *= crate::math::sigmoid(*g);
         }
-        Ok(l.wo.mm(&ctx, n))
+        let o = l.wo.mm(&ctx, n);
+        fine_add(7, &mut ft);
+        Ok(o)
     }
 
     fn moe(&self, i: usize, l: &LoopLayer, x: &[f32], n: usize, next: [Option<usize>; 2]) -> io::Result<Vec<f32>> {
-        let c = &self.cfg;
-        let d = c.hidden;
+        let ft = std::time::Instant::now();
         let scores = l.router.mm(x, n);
-        let mut picked = Vec::with_capacity(n * c.top_k);
-        let mut weights = Vec::with_capacity(n * c.top_k);
-        for t in 0..n {
-            let s: Vec<f32> = scores[t * c.n_experts..(t + 1) * c.n_experts].iter().map(|&v| crate::math::sigmoid(v)).collect();
-            let choice = |e: usize| if c.gate_bias { s[e] + l.router_bias[e] } else { s[e] };
-            let mut order: Vec<usize> = (0..c.n_experts).collect();
-            order.sort_by(|&a, &b| choice(b).partial_cmp(&choice(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-            let top = &order[..c.top_k];
-            let total: f32 = top.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
-            for &e in top {
-                picked.push(e);
-                weights.push(s[e] / total * c.route_scale);
-            }
-        }
+        let (picked, weights) = self.route(l, &scores, n);
         #[cfg(all(test, cuda))]
         if n == 1 {
             devstep::ROUTES.with(|r| {
@@ -885,6 +910,48 @@ impl LoopModel {
                 r.borrow_mut().push(p);
             });
         }
+        let mut ft = ft;
+        fine_add(10, &mut ft);
+        self.moe_run(i, l, x, n, next, picked, weights, ft)
+    }
+
+    /// Top-k experts and normalised weights per row from the router's scores.
+    pub(super) fn route(&self, l: &LoopLayer, scores: &[f32], n: usize) -> (Vec<usize>, Vec<f32>) {
+        let c = &self.cfg;
+        let k = c.top_k;
+        let mut picked = vec![0usize; n * k];
+        let mut weights = vec![0.0f32; n * k];
+        let one = |t: usize, pk: &mut [usize], wt: &mut [f32]| {
+            let s: Vec<f32> = scores[t * c.n_experts..(t + 1) * c.n_experts].iter().map(|&v| crate::math::sigmoid(v)).collect();
+            let choice = |e: usize| if c.gate_bias { s[e] + l.router_bias[e] } else { s[e] };
+            let mut order: Vec<usize> = (0..c.n_experts).collect();
+            order.sort_by(|&a, &b| choice(b).partial_cmp(&choice(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+            let top = &order[..k];
+            let total: f32 = top.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
+            for (j, &e) in top.iter().enumerate() {
+                pk[j] = e;
+                wt[j] = s[e] / total * c.route_scale;
+            }
+        };
+        let nt = cores().min(n / 64).max(1);
+        let per = n.div_ceil(nt);
+        std::thread::scope(|sc| {
+            for (ci, (pk, wt)) in picked.chunks_mut(per * k).zip(weights.chunks_mut(per * k)).enumerate() {
+                let one = &one;
+                sc.spawn(move || {
+                    for (r, (p, w)) in pk.chunks_mut(k).zip(wt.chunks_mut(k)).enumerate() {
+                        one(ci * per + r, p, w);
+                    }
+                });
+            }
+        });
+        (picked, weights)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_run(&self, i: usize, l: &LoopLayer, x: &[f32], n: usize, next: [Option<usize>; 2], picked: Vec<usize>, weights: Vec<f32>, mut ft: std::time::Instant) -> io::Result<Vec<f32>> {
+        let c = &self.cfg;
+        let d = c.hidden;
         // Two applications ahead: the second gets a whole extra layer of
         // compute to hide its reads behind.
         if let (Some(pf), true) = (&self.prefetch, n == 1) {
@@ -900,6 +967,7 @@ impl LoopModel {
                 g.run_rows(&self.st, c, i, &l.experts, &picked, &weights, x, n)?
             };
             if let Some(y) = got {
+                fine_add(11, &mut ft);
                 return Ok(y);
             }
         }
@@ -1036,6 +1104,7 @@ impl Drop for LoopModel {
                 p.free_all();
             }
         }
+        self.free_devw();
         if !self.on_gpu {
             return;
         }

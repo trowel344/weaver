@@ -152,6 +152,11 @@ fn main() {
     let pf = tp.elapsed().as_secs_f64();
     let (pa, pm, pl) = loopedtrans::prof();
     let (ld, rd, cp) = loopedtrans::prof_load();
+    if loopedtrans::fine_on() {
+        for (n, v) in loopedtrans::fine() {
+            println!("  fine {n}: {v:.2}s");
+        }
+    }
     println!("expert loading {ld:.1}s (reading {rd:.1}s, copying {cp:.1}s)");
     if scored > 0 {
         let mean = nll / scored as f64;
