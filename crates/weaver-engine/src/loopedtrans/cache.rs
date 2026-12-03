@@ -75,11 +75,47 @@ pub struct GpuExperts {
     /// Keys prefetched to the card and not used yet.
     pfmark: std::collections::HashSet<(usize, usize)>,
     pub(crate) vpf: VramPrefetch,
+    evict: Evict,
     /// Whether the pools were topped up from the card's free memory since the
     /// last prefill (prefill's scratch is gone by decode).
     grown: bool,
     /// Slots the post-prefill top-up added.
     pub(crate) grown_slots: usize,
+}
+
+/// Which slot a miss takes. `WEAVER_LOOP_EVICT=lru` (recency) or `loop`: the age
+/// of a slot holding a core-loop layer's expert is divided by
+/// `WEAVER_LOOP_EVICT_W` (core layers run `passes` times a token, so an expert
+/// there is asked for more often than its last-use tick says).
+#[derive(Clone, Copy)]
+struct Evict {
+    core: (usize, usize),
+    w: f64,
+}
+
+impl Evict {
+    fn from_env(cfg: &LoopConfig) -> Evict {
+        let looped = std::env::var("WEAVER_LOOP_EVICT").map_or(false, |v| v == "loop");
+        let w = std::env::var("WEAVER_LOOP_EVICT_W").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0);
+        let core = cfg.looped.as_ref().map_or((0, 0), |l| (l.start, l.end));
+        Evict { core, w: if looped { w.max(1.0) } else { 1.0 } }
+    }
+}
+
+/// A free slot, else the one with the largest (weighted) age among those the
+/// call in progress does not use (`last_use < clock`).
+fn pick_victim(pool: &Pool, clock: u64, ev: &Evict) -> Option<usize> {
+    let ok = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < clock);
+    if ev.w <= 1.0 {
+        return ok.min_by_key(|&s| pool.last_use[s]);
+    }
+    let score = |s: usize| -> f64 {
+        match pool.owner[s] {
+            None => f64::MAX,
+            Some((l, _)) => (clock - pool.last_use[s]) as f64 / if l >= ev.core.0 && l < ev.core.1 { ev.w } else { 1.0 },
+        }
+    };
+    ok.max_by(|&a, &b| score(a).total_cmp(&score(b)))
 }
 
 #[derive(Default)]
@@ -745,7 +781,7 @@ impl GpuExperts {
         if pools.iter().all(|p| p.slots.is_empty()) {
             return None;
         }
-        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTiers::new(npools), heat: Default::default(), inflight: Inflight::default(), pfmark: Default::default(), grown: false, grown_slots: 0, vpf: VramPrefetch { on: std::env::var("WEAVER_LOOP_VRAM_PF").map_or(true, |v| v != "0"), ..Default::default() } })
+        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTiers::new(npools), heat: Default::default(), inflight: Inflight::default(), pfmark: Default::default(), evict: Evict::from_env(cfg), grown: false, grown_slots: 0, vpf: VramPrefetch { on: std::env::var("WEAVER_LOOP_VRAM_PF").map_or(true, |v| v != "0"), ..Default::default() } })
     }
 
     /// Free least-recently-used slots, from the pool with the most, until about
@@ -884,7 +920,7 @@ impl GpuExperts {
                     continue;
                 }
                 let pool = &mut self.pools[k];
-                let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
+                let Some(slot) = pick_victim(pool, self.clock, &self.evict) else { break };
                 let addr = pool.slots[slot];
                 let Some(h) = self.ram.t[k].take(key) else { continue };
                 if let Some(old) = pool.owner[slot].take() {
@@ -943,7 +979,7 @@ impl GpuExperts {
             }
             *self.heat.entry((layer, e)).or_insert(0) += 1;
             let pool = &mut self.pools[k];
-            let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
+            let Some(slot) = pick_victim(pool, self.clock, &self.evict) else { break };
             pool.last_use[slot] = self.clock; // reserved for this call
             let old = pool.owner[slot].take();
             if let Some(old) = old {
@@ -1063,7 +1099,7 @@ impl GpuExperts {
             return Ok(Some(self.pools[pk].slots[slot]));
         }
         let pool = &mut self.pools[k];
-        let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else {
+        let Some(slot) = pick_victim(pool, self.clock, &self.evict) else {
             return Ok(None);
         };
         let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
@@ -1259,6 +1295,34 @@ impl GpuExperts {
 }
 
 impl GpuExperts {
+    /// `WEAVER_LOOP_TRACE=path`: one line per decode application, `layer pool
+    /// e e e ...` with `!` after an expert that is not on the card and `p` after
+    /// one that is there only because the copy-ahead put it (header `H` lines
+    /// give each pool's slot count at the first record).
+    fn trace_access(&self, layer: usize, ex: &Experts, picked: &[usize]) {
+        use std::io::Write;
+        static T: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+        let Some(t) = T.get_or_init(|| std::env::var("WEAVER_LOOP_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Mutex::new(std::io::BufWriter::new(f)))) else { return };
+        let mut w = t.lock().expect("trace");
+        static HDR: std::sync::Once = std::sync::Once::new();
+        HDR.call_once(|| {
+            for (k, p) in self.pools.iter().enumerate() {
+                let _ = writeln!(w, "H {k} {} {}", p.slots.len(), p.count);
+            }
+        });
+        let _ = write!(w, "{layer} {}", fmt_index(ex));
+        for &e in picked {
+            let mark = match self.map.get(&(layer, e)) {
+                None => "!",
+                Some(_) if self.pfmark.contains(&(layer, e)) => "p",
+                _ => "",
+            };
+            let _ = write!(w, " {e}{mark}");
+        }
+        let _ = writeln!(w);
+        let _ = w.flush();
+    }
+
     /// [`run`](Self::run) with the input and the output on the card (the
     /// device-resident decode step): loads the picked experts, queues the MoE on
     /// the compute stream and returns without waiting. `Ok(false)` sends the
@@ -1270,6 +1334,7 @@ impl GpuExperts {
         if !self.grown {
             self.grow_free();
         }
+        self.trace_access(layer, ex, picked);
         let tl = std::time::Instant::now();
         self.load_many(st, layer, ex, picked, pf)?;
         prof_add(3, tl);

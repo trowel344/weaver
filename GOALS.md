@@ -1073,6 +1073,43 @@ state transfers with compute (about 1.8 s of 30 at 16k); prefill attention is O(
 at 16k, ~45 s of 135 at 64k); decode at long context is bound by misses, so expert-slot room
 (q4 KV) and routing locality matter more than attention.
 
+#### Loop-aware expert residency: measured, no gain (2026-12-03)
+
+Hypothesis: core layers (6..18, run 3x a token) deserve ~3x the residency of the others, so evict by loop-weighted
+age instead of pure recency. Measured first: `WEAVER_LOOP_TRACE=path` dumps every decode application (`layer pool
+experts`, `!` = not on the card, `p` = there only by copy-ahead); 600 decode tokens at 16k and 98k, replayed offline
+(per-pool cache of the live slot counts, 150 tokens of warm-up skipped, slots of the current call protected).
+
+| 98k, 2345 slots, steady state (tokens 150-600) | card misses/token (core / non-core) |
+|---|---|
+| live (with copy-ahead, RAM tier) | 0.34 (0.27 / 0.07), + 0.43 filled by copy-ahead |
+| simulated LRU | 0.59 (0.45 / 0.14) |
+| Belady (offline optimum) | **0.50** (0.38 / 0.12) |
+| LRU, core age / 1.5, 2, 3, 4, 6 | 0.58 (0.45 / 0.14), all the same |
+| protected core segment 20..70% of the pool | 0.58 |
+| LFU with aging, core boost 1 or 3 | 0.59 .. 1.50 (worse) |
+
+At 16k the card holds 3000 of the 3072 experts: nothing to evict (0.55/token simulated, all compulsory). The policy
+ceiling is **0.09 misses/token** (~0.1 ms). The 4.2 demand misses/token the 64-token benchmark shows at 98k are
+warm-up, not steady state: per 16-token window the live misses go 10.5, 2.9, 2.1, 1.2, 1.8 over the first 80 tokens,
+then 0.5 falling to 0.1 by token 500 (a repetitive continuation has a small working set). Core adjacent-pass overlap is
+only 0.52-0.59, so a core expert is wanted ~1.5x as often, not 3x. What decides the first tokens is what prefill left on
+the card and in the tier, not the decode-time victim choice.
+
+Implemented anyway as `WEAVER_LOOP_EVICT=lru|loop` (+ `WEAVER_LOOP_EVICT_W`, default 2) in `GpuExperts`: one victim
+function for `load_many`, `fetch` and `prefetch_vram` (free slots first; current-call and predicted slots never
+victims). Interleaved A/B in one session; generated text identical (md5) in every run:
+
+| run | decode tok/s | misses/token | expert stage |
+|---|---|---|---|
+| 98k lru / loop W=2 / loop W=4 (round 1) | 25.71 / 25.58 / 25.72 | 4.2 / 4.2 / 4.2 | 21.8 / 21.9 / 21.9 ms |
+| 98k lru / loop W=2 (round 2) | 25.70 / 25.64 | 4.2 / 4.2 | 21.8 / 21.9 ms |
+| int3 original, 4k, lru / loop, two rounds | 20.66, 20.56 / 20.71, 20.58 | 3560 / 3512 in total | 26.3 / 26.3 ms |
+
+A wash, so **`lru` stays the default**. Not run: a 16k A/B (no eviction pressure by the trace). Where expert-cache
+gain remains is the warm-up (~4 misses/token for the first 80 tokens after a 98k prefill): which experts the card and
+tier keep at the end of prefill.
+
 #### Inkling decode attention at 100k (2026-12-03)
 
 Profile before (`WEAVER_DEVSTEP_PROF=1`, 98304 tokens, q4 KV): moe experts+conv 36.2 ms, **attention 33.8 ms**,
