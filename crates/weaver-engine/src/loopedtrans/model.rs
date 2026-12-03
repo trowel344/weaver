@@ -133,11 +133,17 @@ impl Ckpt {
     }
 }
 
-/// Contexts longer than this use the 4-bit KV ring unless told otherwise.
+/// Contexts longer than this use a narrow KV ring unless told otherwise.
 pub(crate) const KV_Q4_AUTO_ABOVE: usize = 16384;
+/// Past this the 8-bit ring no longer leaves the experts room on an 8 GB card,
+/// and the automatic choice falls back to 4-bit.
+pub(crate) const KV_Q8_AUTO_UNTIL: usize = 131072;
 
 /// The device KV ring format for a context of `ctx` tokens: `WEAVER_LOOP_KV=f16|q8|q4`, else the
-/// older `WEAVER_LOOP_KV_Q4=1/0` (q4 / f16), else q4 above [`KV_Q4_AUTO_ABOVE`] and f16 below.
+/// older `WEAVER_LOOP_KV_Q4=1/0` (q4 / f16). Otherwise f16 up to [`KV_Q4_AUTO_ABOVE`], 8-bit above
+/// it, and 4-bit only past [`KV_Q8_AUTO_UNTIL`] (user's decision, 2026-12-03): 8-bit is
+/// within 0.04% of f16 NLL in decode and still 37 tok/s at 32k and 29 at 98k on the 8 GB
+/// card, where 4-bit costs +0.65-1.0% NLL for 41-44 and 35-37.
 pub(crate) fn kv_mode_from_env(ctx: usize) -> u8 {
     if let Ok(v) = std::env::var("WEAVER_LOOP_KV") {
         match v.trim().to_ascii_lowercase().as_str() {
@@ -150,7 +156,9 @@ pub(crate) fn kv_mode_from_env(ctx: usize) -> u8 {
     }
     match std::env::var("WEAVER_LOOP_KV_Q4") {
         Ok(v) => (v != "0") as u8,
-        Err(_) => (ctx > KV_Q4_AUTO_ABOVE) as u8,
+        Err(_) if ctx <= KV_Q4_AUTO_ABOVE => 0,
+        Err(_) if ctx <= KV_Q8_AUTO_UNTIL => 2,
+        Err(_) => 1,
     }
 }
 

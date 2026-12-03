@@ -9,6 +9,13 @@ what actually passes.
 
 ### Added
 
+- **Inkling long context defaults to an 8-bit KV ring.** Up to 16k the KV stays f16; from
+  16k to 128k it is 8-bit (within 0.04% of f16 NLL in decode); past 128k, where 8-bit no
+  longer leaves the experts room on an 8 GB card, 4-bit. On an RTX 4060 8 GB with the
+  UD-IQ2_XXS GGUF: 32k 37-40 tok/s, 98k 28-29 tok/s (4-bit, opt-in with
+  `WEAVER_LOOP_KV=q4`: 42-44 and 35-37, for +0.65-1.0% NLL). `WEAVER_LOOP_KV=f16|q8|q4`
+  overrides.
+
 - **Inkling native expert decode kernels, 3x faster.** The batch-1 GEMV for IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / Q2_0 / NVFP4 experts was instruction-bound (about 60 instructions a weight, byte loads, a convert per value); the new kernel gives a lane a 32-value unit, stages x once per block in shared memory, decodes with `PRMT` and byte-mask signs, applies scales per unit and folds the activation into the w2 kernel. Per call (8 experts) 398 -> 66 us for IQ2_XXS; decode at 98k 19.3 -> 37.6 tok/s, 16k 28 -> 45 (expert stage 33.7 -> 9.2 ms at 98k). Native tests unchanged at their tolerances, NLL 2.0462 -> 2.0457. `WEAVER_NAT_OLD=1` selects the previous kernel. See GOALS.md, 2026-12-03.
 
 - **Loop-aware expert eviction (opt-in, no gain).** `WEAVER_LOOP_EVICT=loop` weights the age of core-layer expert slots by `WEAVER_LOOP_EVICT_W`; `WEAVER_LOOP_TRACE=path` dumps decode expert accesses. Offline replay (Belady, core-weighted LRU, protected segment, LFU) and interleaved A/B at 98k and 4k show no difference (steady-state misses 0.59/token against an optimum of 0.50), so LRU stays the default. See GOALS.md, 2026-12-03.
