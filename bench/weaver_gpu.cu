@@ -7739,7 +7739,9 @@ __global__ __launch_bounds__(32 * NAT2_NW(TY)) void nat2_gemv_kernel(const WgLoo
 // True when `nat_gemv` will take the nat2 kernel for a w`which` GEMV of this shape (and so can
 // fold the activation into its input staging: pass gc > 0 and the gate/up rows as x).
 static bool nat2_eligible(int ty, int cols, int x_stride) {
-    static const bool old_kernel = getenv("WEAVER_NAT_OLD") != NULL;
+    // Only "1" selects the old kernel: WEAVER_NAT_OLD=0 must not (it used to,
+    // since any value counted, which turned an A/B into old-vs-old).
+    static const bool old_kernel = [] { const char *e = getenv("WEAVER_NAT_OLD"); return e && e[0] == '1'; }();
     return !old_kernel && NAT2_OK(ty) && cols % (NAT2_UNIT(ty) * NAT2_L(ty)) == 0 && (x_stride % 4) == 0;
 }
 

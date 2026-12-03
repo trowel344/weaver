@@ -809,6 +809,21 @@ processes that load more than one model; one-model runs were not exposed.
 
 ### Inkling-2-Mini (third family, opened 2026-11-22)
 
+**Native expert kernel (nat2), re-measured on a quiet card (2026-12-03).** The agent's
+own A/B for the nat2 GEMV ran while two other agents shared the GPU, and its "old" arm
+(19.3 tok/s at 98k) was depressed by that; also `WEAVER_NAT_OLD` used to select the
+old kernel for *any* value, so `WEAVER_NAT_OLD=0` meant old too (fixed: only `1` does).
+Interleaved, one session, same binary, IQ2_XXS, 64 tokens:
+
+| context | old kernel | nat2 | expert stage |
+|---|---|---|---|
+| 16384 | 28.71 / 28.28 | **45.12 / 45.32** | 21.3-21.5 -> 8.36-8.39 ms |
+| 98304 | 25.76 / 25.67 | **37.67 / 37.66** | 21.8 -> 9.23 ms |
+
+Text differs between kernels (summation order) and is stable within each; NLL 512
+tokens, decode mode: -0.025%.
+
+
 **All four levers together (measured 2026-12-02, interleaved, one session).** The
 user's `unsloth/Inkling-2-Mini-GGUF` UD-IQ2_XXS, imported; real text
 (`ppl_corpus.txt`), 64 decode tokens, `--ctx N+512`. "Before" is the morning's build
