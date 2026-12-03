@@ -1073,6 +1073,72 @@ state transfers with compute (about 1.8 s of 30 at 16k); prefill attention is O(
 at 16k, ~45 s of 135 at 64k); decode at long context is bound by misses, so expert-slot room
 (q4 KV) and routing locality matter more than attention.
 
+#### Inkling decode attention at 100k (2026-12-03)
+
+Profile before (`WEAVER_DEVSTEP_PROF=1`, 98304 tokens, q4 KV): moe experts+conv 36.2 ms, **attention 33.8 ms**,
+projections 3.4, mix+ctrl 2.9, other ~4. Kernel time: full layer **3.4 ms** at 98k (113 MB of K+V in 3.4 ms = 33 GB/s of 272; the
+synthetic-KV bench, host round trip included), window layer 0.21 ms (cudaEvents, `WEAVER_ATTN_EVENTS=1`: device
+time of each decode attention call, at 32k), so 8 x 3.4 + 40 x 0.21 = 35 ms. Why a tenth of the card:
+- every 32-key tile went through shared memory with 2-byte loads (the 18-byte block interleave is only
+  2-byte aligned: 5 loads where one 64-bit load would do), one thread per key, and only 3 of the block's 8 warps
+  computed (3 query heads of the KV head); 8 x 64 blocks of 1536 keys each;
+- a window layer ran one split: 8 blocks on a 24-SM card.
+
+What changed (`loop_attn_dec_kernel`, `bench/weaver_gpu.cu`; decode, one row, q4 ring, any window):
+- **Segmented 4-bit layout.** A head's 72 bytes in a row are now 4 x 16 nibble bytes, then the 4 f16 scales (the
+  same bytes and the same numbers, only the order moved; host `kv_q4_pack` / `kv_q4_unpack`, `ink_q4_store`,
+  `pf_q4_pack` and every reader follow `LT_Q4_DATA` / `LT_Q4_SCALE`). A lane's 8 data bytes are one aligned 64-bit
+  load, a block's scale one 16-bit load.
+- **Streaming kernel.** A block is (KV head, key split); 32 groups of 8 lanes are independent online-softmax streams
+  over interleaved keys, each lane owning 16 dims (half a block, one scale), all three query heads reading each K and V
+  row once; the next key's loads are in flight while this one is computed; the accumulator rescale is skipped unless the
+  running max moves; streams merge once per block into the partial format the combine kernel already reads (one split
+  writes the context directly). The K dot is `dp4a`: the query is cut into 16 bits (high and low int8 halves, scaled by
+  max|q| / 32512, error ~1e-5 of the head's largest component), the key's nibbles are the other operand, the -8 offset
+  comes off with the query sum. 2048 keys a split, up to 128.
+- Window layers use the same kernel with one split and no combine launch.
+
+Kernel time (cudaEvents, in the model): at 32k full layer 1.08 -> **0.18 ms**, window 0.207 -> **0.033 ms**
+(17.0 -> 2.8 ms a token); at 98k full 3.4 -> **0.52 ms** (113 MB in 0.52 ms = **218 GB/s**, 80% of the
+card's 272; the synthetic-KV bench `loopedtrans_attn --q4 --span 98304` says the same, 3.1-3.4 -> 0.52 ms
+including its host round trip), window 0.032 ms: **attention 33.8 -> 5.6 ms a token** (`WEAVER_DEVSTEP_PROF`
+stage "4 attention", 48 applications; floor for the full layers alone is 3.4 ms).
+
+End to end, interleaved A/B in one process (`loopedtrans_probe --ab 16`: blocks of 16 tokens alternate the new kernel
+and the old tiled/split one, `WEAVER_LOOP_ATTN_DEC=0`; q4 KV, 128 tokens, 64 a side, one prefill each):
+
+| context | old tok/s (ms) | new tok/s (ms) |
+|---|---|---|
+| 16384 (q4 forced) | 20.20 (49.5) | **21.95** (45.5) |
+| 32768 | 18.96 (52.7) | **22.80** (43.9) |
+| 98304 | 14.22 (70.3) | **19.15** (52.2) |
+
+The gain is smaller than the kernel gain, most likely because the expert misses and the step's attention overlap:
+the card waits on the drive for part of the old attention time (not separately measured). What is left at 98k is the expert side (moe 35.8 ms of the new
+profile); 20 tok/s needs ~50 ms a token.
+
+Parity: `device_attention_q4_matches_host` (n = 1 cases take the new kernel) 3.6e-4 / 4.2e-4 absolute at signal ~1
+(the host and the old kernels round the dequantized value to f16, as the ring did in f16; the new kernel keeps the
+exact `(q - 8) * d`, so it differs from them by that rounding), new `device_attention_q4_long_span` (100k rows, 1 row
+decoded, full layer / window layer with a wrapped ring / a 70k ring wrapped under 100k rows): 3.8e-6 at signal 0.013,
+1.1e-4 at 0.33, 5.4e-6 at 0.023. **NLL (decode-mode, one row a step, q4 KV): 512 tokens 2.102409 -> 2.098904
+(-0.17%), 8190 tokens at 8k 2.017619 -> 2.019317 (+0.08%).** That misses the 0.05% line, in both directions: the
+old kernels with a different split (pure fp reorder) print the same 2.102409 to six digits, so the shift is the
+f16 rounding the old kernels applied to the dequantized values, which the new kernel does not (it cannot: `dp4a`).
+`WEAVER_LOOP_ATTN_DEC=0` restores the old kernels (same ring layout). With f16 KV the same 511 tokens score 2.046220:
+decode-mode q4 costs **+2.6%** NLL, not the +0.62% recorded above (that was prefill, where a chunk's own rows attend
+to unquantized values); worth knowing before q4 is made the default under 16k.
+
+Measured, not kept: a version of the kernel with the 18-byte layout (5 x 2-byte loads, fp32 dot): 0.91 ms at 98k,
+vs 0.52 with the segmented layout and `dp4a` (3.4 for the old kernels). Keys per split barely matters (0.85-0.94 ms
+from 256 to 4096 keys on that version): the kernel is bound by instruction issue and loads in flight, not by block
+count. A first draft deadlocked: `__shfl_xor_sync(0xffffffff)` inside the key loop when streams of a warp leave the
+loop at different trips (the group mask fixes it; the long-span test caught it).
+
+Left: the full layers are at 80% of the bandwidth floor (4.2 of 5.6 ms); a head-major ring ([head][slot]) would
+make each 72-byte read part of a longer stream; the prefill attention kernels still read the same bytes with
+byte loads (not on the decode path); the expert side is the remaining ~36 ms.
+
 ## v3 — 20 tok/s decode at 100k in agent mode (opened 2026-11-24)
 
 v2 left V2-2 red and the harness work (prefix-stable agent cache,

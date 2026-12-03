@@ -663,6 +663,8 @@ pub fn loop_set_attn_tiled(_on: bool) {}
 
 pub fn loop_set_attn_policy(_p: i32) {}
 
+pub fn loop_set_attn_dec(_on: bool) {}
+
 pub fn q4_gemm_selftest_mode(
     _rows: usize,
     _cols: usize,
