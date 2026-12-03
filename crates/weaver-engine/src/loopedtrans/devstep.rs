@@ -153,6 +153,12 @@ struct StageProf {
     tokens: u64,
 }
 
+/// How many layers ahead the card copy-ahead reaches (`WEAVER_LOOP_VRAM_PF_AHEAD`, default 2).
+fn vpf_ahead() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("WEAVER_LOOP_VRAM_PF_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+}
+
 fn prof_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WEAVER_DEVSTEP_PROF").is_some())
@@ -751,7 +757,7 @@ impl DevDecode {
                 let base = (s + 1) * 2 * k;
                 for &e in &rw[base..base + k] {
                     let e = e as usize;
-                    if !g.map.contains_key(&(j, e)) {
+                    if !g.map.contains_key(&(j, e)) && !g.ram.holds((j, e)) {
                         pf.request(j, e);
                     }
                 }
@@ -763,6 +769,15 @@ impl DevDecode {
             let mut g = m.gpu_experts.as_ref().expect("expert cache").lock().expect("expert cache");
             g.run_dev(&m.st, c, i, &l.experts, &picked, &weights, b.mi, b.mo, m.prefetch.as_ref())?
         };
+        if ran {
+            // Copy the next layers' predicted experts up from the RAM tier while this one computes.
+            if let Some(g) = &m.gpu_experts {
+                let ahead_n = vpf_ahead().min(ahead.len());
+                let es: Vec<Vec<usize>> = (0..ahead_n).map(|s| rw[(s + 1) * 2 * k..(s + 1) * 2 * k + k].iter().map(|&v| v as usize).collect()).collect();
+                let plan: Vec<(usize, &Experts, &[usize])> = (0..ahead_n).map(|s| (ahead[s], &m.layers[ahead[s]].experts, es[s].as_slice())).collect();
+                g.lock().expect("expert cache").prefetch_vram(&plan);
+            }
+        }
         if !ran {
             // The pool could not serve this application: finish it on the host.
             ck(dev::d2h(&pins.mid, 0, b.mi, d), "fallback readback")?;

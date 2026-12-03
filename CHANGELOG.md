@@ -9,6 +9,7 @@ what actually passes.
 
 ### Added
 
+- **Inkling expert path at long context.** The pinned RAM expert tier now has one tier per blob size (the native container has seven; only one used it before) and is filled by a background `O_DIRECT` reader instead of only by eviction; the next layers' predicted experts are copied from it into card slots on the copy stream while the current layer computes; and card memory prefill no longer needs becomes more expert slots for decode. 98k decode 12.3 -> 15.0 tok/s (expert stage 36 -> 22 ms, host expert loading 17 -> 3 ms/token), 16k 15.6 -> 20.4; output identical. See GOALS.md, 2026-12-02.
 - **Inkling long context.** Prefill runs layer-major over groups of 16k rows (each layer's experts are read once per group, not per 4096-row chunk), the native expert GEMM decodes weights once per 64 tokens, and the 4-bit KV ring goes through the tensor-core prefill attention. Prefill at 16k 380 -> 540 tok/s, at 64k 384 -> 486 (518 with q4 KV); decode split-K uses 512 keys a split. With `WEAVER_LOOP_KV_Q4=1` (+0.46% NLL at 8k) 64k decodes at 12.6 tok/s and 100k at 11.4. Outputs identical to the previous order. See GOALS.md, 2026-12-02.
 - **Q4-class Inkling GGUFs run natively.** `weaver import` accepts the `inkling2` architecture (the same
   stored network as `inkling2_loop` under other key and tensor names; verified against the HF release: NVFP4

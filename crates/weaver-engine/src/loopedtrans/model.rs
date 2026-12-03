@@ -64,7 +64,8 @@ pub struct LoopModel {
     /// Keep the card's KV ring packed at 4 bits (see [`kv_q4_pack`]).
     kv_q4: bool,
     /// Routed experts cached in VRAM, in their stored encoding.
-    gpu_experts: Option<std::sync::Mutex<GpuExperts>>,
+    gpu_experts: Option<Arc<std::sync::Mutex<GpuExperts>>>,
+    filler: Option<cache::Filler>,
     /// Decode read-ahead of the next layer's predicted experts.
     prefetch: Option<Prefetch>,
     /// The device-resident decode step, when the card holds everything it needs.
@@ -199,6 +200,7 @@ impl LoopModel {
             host_kv_f16: false,
             kv_q4: false,
             gpu_experts: None,
+            filler: None,
             prefetch: None,
             #[cfg(cuda)]
             devstep: None,
@@ -234,9 +236,14 @@ impl LoopModel {
                 // The device-resident step's scratch and histories come out of the pool.
                 #[cfg(cuda)]
                 let kv = kv + if devstep::enabled() { devstep::reserve_bytes(&m.cfg) } else { 0 };
-                m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers, kv).map(std::sync::Mutex::new);
+                m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers, kv).map(|g| Arc::new(std::sync::Mutex::new(g)));
                 if m.gpu_experts.is_some() && std::env::var("WEAVER_LOOP_PREFETCH").map_or(true, |v| v != "0") {
                     m.prefetch = Some(Prefetch::new(m.st.clone(), m.layers.iter().map(|l| l.experts.spec()).collect()));
+                }
+                if std::env::var("WEAVER_LOOP_RAM_FILL").map_or(true, |v| v != "0") && std::env::var("WEAVER_LOOP_RAM_TIER_MIB").map_or(true, |v| v != "0") {
+                    if let Some(g) = &m.gpu_experts {
+                        m.filler = Some(cache::Filler::start(g.clone(), m.st.clone(), m.layers.iter().map(|l| l.experts.spec()).collect(), m.cfg.n_experts));
+                    }
                 }
                 #[cfg(cuda)]
                 {
@@ -537,7 +544,15 @@ impl LoopModel {
     pub fn ram_tier_stats(&self) -> Option<(usize, usize, u64, u64, u64)> {
         self.gpu_experts.as_ref().map(|g| {
             let g = g.lock().expect("expert cache");
-            (g.ram.bytes, g.ram.cap, g.ram.hits, g.ram.saves, g.ram.min_avail)
+            (g.ram.bytes(), g.ram.cap(), g.ram.hits(), g.ram.saves(), g.ram.min_avail())
+        })
+    }
+
+    /// `(blobs the background fill added, card copy-ahead issued, used by their layer, host wait seconds on the copy queue)`.
+    pub fn ram_fill_stats(&self) -> Option<(u64, u64, u64, f64, usize)> {
+        self.gpu_experts.as_ref().map(|g| {
+            let g = g.lock().expect("expert cache");
+            (g.ram.filled(), g.vpf.issued, g.vpf.used, g.vpf.wait_ns as f64 * 1e-9, g.grown_slots)
         })
     }
 
@@ -1128,8 +1143,9 @@ impl Drop for LoopModel {
         for l in &self.layers {
             crate::gpu::free_ptr(l.table_dev);
         }
+        self.filler = None;
         if let Some(g) = self.gpu_experts.take() {
-            for mut p in g.into_inner().map(|g| g.pools).unwrap_or_default() {
+            for mut p in Arc::try_unwrap(g).ok().and_then(|g| g.into_inner().ok()).map(|g| g.pools).unwrap_or_default() {
                 p.free_all();
             }
         }

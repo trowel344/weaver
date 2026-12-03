@@ -41,8 +41,8 @@ impl Pool {
             }
             left -= n;
         }
-        self.owner = vec![None; self.slots.len()];
-        self.last_use = vec![0; self.slots.len()];
+        self.owner.resize(self.slots.len(), None);
+        self.last_use.resize(self.slots.len(), 0);
     }
 
     pub(crate) fn free_all(&mut self) {
@@ -67,7 +67,41 @@ pub struct GpuExperts {
     pub(crate) bytes: u64,
     staging: Vec<u8>,
     /// Pinned host-RAM tier: the experts the card does not hold.
-    pub(crate) ram: RamTier,
+    pub(crate) ram: RamTiers,
+    /// Demand misses per `(layer, expert)`: the background fill takes the hot ones first.
+    heat: std::collections::HashMap<(usize, usize), u32>,
+    /// Copies queued by [`prefetch_vram`](Self::prefetch_vram), not yet retired.
+    inflight: Inflight,
+    /// Keys prefetched to the card and not used yet.
+    pfmark: std::collections::HashSet<(usize, usize)>,
+    pub(crate) vpf: VramPrefetch,
+    /// Whether the pools were topped up from the card's free memory since the
+    /// last prefill (prefill's scratch is gone by decode).
+    grown: bool,
+    /// Slots the post-prefill top-up added.
+    pub(crate) grown_slots: usize,
+}
+
+#[derive(Default)]
+struct Inflight {
+    /// Tier slots (pool, slot) being read by a copy up to the card.
+    held: Vec<(usize, usize)>,
+    /// Victims copied down into tier slots: `(pool, key, slot)`.
+    saved: Vec<(usize, (usize, usize), usize)>,
+    /// Card slots filled by a queued copy: `(key, (pool, slot))`.
+    queued: Vec<((usize, usize), (usize, usize))>,
+}
+
+/// Counters of the copy-ahead into card slots (see [`GpuExperts::prefetch_vram`]).
+#[derive(Default, Clone, Copy)]
+pub struct VramPrefetch {
+    pub on: bool,
+    /// Experts copied ahead.
+    pub issued: u64,
+    /// Of those, found by the layer that needed them.
+    pub used: u64,
+    /// Time the host waited for the copy queue before a layer's MoE.
+    pub wait_ns: u64,
 }
 
 /// The host-RAM tier: page-locked memory holding the experts that are *not* in
@@ -101,6 +135,8 @@ pub(crate) struct RamTier {
     /// Misses served from here instead of the drive.
     pub(crate) hits: u64,
     pub(crate) saves: u64,
+    /// Blobs the background fill put here from the container.
+    pub(crate) filled: u64,
     /// Lowest MemAvailable seen by the tier's own checks.
     pub(crate) min_avail: u64,
     /// Set when [`RamTier::set_up`] ran for the blob size in use.
@@ -108,8 +144,71 @@ pub(crate) struct RamTier {
     wanted: usize,
 }
 
+/// One [`RamTier`] per slot pool (the native container has up to 7 blob sizes):
+/// each tier's slots are its pool's blob size.
+pub(crate) struct RamTiers {
+    pub(crate) t: Vec<RamTier>,
+    pub(crate) ready: bool,
+}
+
+impl RamTiers {
+    fn new(n: usize) -> RamTiers {
+        RamTiers { t: (0..n).map(|_| RamTier::from_env()).collect(), ready: false }
+    }
+
+    /// Split what `MemAvailable` leaves above the headroom (and the env ceiling)
+    /// over the pools, in proportion to the bytes each has off the card.
+    fn set_up(&mut self, pools: &[Pool]) {
+        self.ready = true;
+        let wanted = self.t.first().map_or(0, |r| r.wanted);
+        if wanted == 0 || !crate::gpu::init() {
+            return;
+        }
+        let avail = mem_available().unwrap_or(0) as u64;
+        let room = (avail.saturating_sub(crate::budget::RAM_TIER_HEADROOM) as usize).min(wanted);
+        let off: Vec<usize> = pools.iter().map(|p| p.count.saturating_sub(p.slots.len())).collect();
+        let total: f64 = pools.iter().zip(&off).map(|(p, &n)| (p.slot_bytes * n) as f64).sum();
+        if total == 0.0 {
+            return;
+        }
+        let scale = (room as f64 / total).min(1.0);
+        for ((t, p), &n) in self.t.iter_mut().zip(pools).zip(&off) {
+            t.set_up(p.slot_bytes, (n as f64 * scale) as usize);
+        }
+    }
+
+    pub(crate) fn holds(&self, key: (usize, usize)) -> bool {
+        self.t.iter().any(|r| r.holds(key))
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.t.iter().map(|r| r.bytes).sum()
+    }
+    pub(crate) fn cap(&self) -> usize {
+        self.t.iter().map(|r| r.cap).sum()
+    }
+    pub(crate) fn hits(&self) -> u64 {
+        self.t.iter().map(|r| r.hits).sum()
+    }
+    pub(crate) fn saves(&self) -> u64 {
+        self.t.iter().map(|r| r.saves).sum()
+    }
+    pub(crate) fn filled(&self) -> u64 {
+        self.t.iter().map(|r| r.filled).sum()
+    }
+    pub(crate) fn min_avail(&self) -> u64 {
+        self.t.iter().map(|r| r.min_avail).min().unwrap_or(u64::MAX)
+    }
+    /// Give memory back on every tier if the machine is short.
+    fn watch(&mut self) {
+        for r in &mut self.t {
+            r.watch();
+        }
+    }
+}
+
 const CHUNK_BYTES: usize = 128 << 20;
-const REGROW_MARGIN: u64 = 256 << 20;
+const REGROW_MARGIN: u64 = 512 << 20;
 
 impl RamTier {
     /// `WEAVER_LOOP_RAM_TIER_MIB`: `auto` (the default) takes up to
@@ -127,17 +226,14 @@ impl RamTier {
 
     /// Size the tier for `blob`-byte slots, at most `want_slots` of them (the
     /// experts the card cannot hold). Nothing is allocated until a slot is used.
-    fn set_up(&mut self, blob: usize, want_slots: usize) {
+    fn set_up(&mut self, blob: usize, max_slots: usize) {
         self.ready = true;
-        if self.wanted == 0 || blob == 0 || want_slots == 0 || !crate::gpu::init() {
+        if blob == 0 || max_slots == 0 {
             return;
         }
-        let avail = mem_available().unwrap_or(0) as u64;
-        let room = avail.saturating_sub(crate::budget::RAM_TIER_HEADROOM) as usize;
-        let bytes = room.min(self.wanted).min(want_slots * blob);
         self.blob = blob;
         self.per_chunk = (CHUNK_BYTES / blob).max(1);
-        self.max_slots = bytes / blob;
+        self.max_slots = max_slots;
         self.cap = self.max_slots * blob;
     }
 
@@ -156,30 +252,55 @@ impl RamTier {
         unsafe { self.chunks[c].as_mut_ptr().add(i * self.blob) }
     }
 
-    /// Add a registered chunk of slots, if the machine can spare it.
-    fn grow(&mut self) -> bool {
+    /// Slots the next chunk would add (0: the tier is at its ceiling).
+    fn next_chunk(&self) -> usize {
         let have = self.chunks.len() * self.per_chunk;
         if have >= self.max_slots {
-            return false;
+            return 0;
         }
-        let n = self.per_chunk.min(self.max_slots - have);
-        let bytes = n * self.blob;
-        let Some(avail) = mem_available() else { return false };
-        let avail = avail as u64;
-        self.min_avail = self.min_avail.min(avail);
+        self.per_chunk.min(self.max_slots - have)
+    }
+
+    /// A registered buffer of `bytes`, if the machine can spare it. Touches no
+    /// tier state, so the background fill can build one off the cache's lock.
+    fn make_chunk(bytes: usize) -> Option<(weaver_pager::align::AlignedBuf, u64)> {
+        let avail = mem_available()? as u64;
         if avail < crate::budget::RAM_TIER_HEADROOM + bytes as u64 + REGROW_MARGIN {
-            return false;
+            return None;
         }
         let mut buf = weaver_pager::align::AlignedBuf::lazy(bytes);
         if !crate::gpu::host_register(buf.as_mut_ptr(), bytes) {
-            return false;
+            return None;
         }
+        Some((buf, avail))
+    }
+
+    /// Take a chunk built by [`make_chunk`](Self::make_chunk) for `n` slots.
+    fn adopt(&mut self, buf: weaver_pager::align::AlignedBuf, n: usize, avail: u64) {
+        let have = self.chunks.len() * self.per_chunk;
+        self.min_avail = self.min_avail.min(avail);
         self.chunks.push(buf);
         self.owner.resize(have + n, None);
         self.last.resize(have + n, 0);
         self.busy.resize(have + n, false);
         self.free.extend((have..have + n).rev());
-        true
+    }
+
+    /// Add a registered chunk of slots, if the machine can spare it.
+    fn grow(&mut self) -> bool {
+        let n = self.next_chunk();
+        if n == 0 {
+            return false;
+        }
+        let Some(avail) = mem_available() else { return false };
+        self.min_avail = self.min_avail.min(avail as u64);
+        match Self::make_chunk(n * self.blob) {
+            Some((buf, avail)) => {
+                self.adopt(buf, n, avail);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Under pressure give the top chunks back (their blobs are dropped).
@@ -340,6 +461,9 @@ pub(crate) fn p13_offset(ex: &Experts) -> u64 {
 /// the same size, layers back to back. `<prefix>.json` has the layouts.
 pub struct NatStore {
     file: std::fs::File,
+    /// The same file opened `O_DIRECT`, for the RAM tier's background fill (no
+    /// page-cache copy of what the tier is about to hold).
+    direct: Option<std::fs::File>,
     pub(crate) slot: usize,
     pub(crate) ty13: Vec<u32>,
     pub(crate) ty2: Vec<u32>,
@@ -365,6 +489,11 @@ impl NatStore {
         let u = |k: &str| -> io::Result<Vec<usize>> { Ok(arr(k)?.into_iter().map(|v| v as usize).collect()) };
         let st = NatStore {
             file: std::fs::File::open(format!("{prefix}.bin"))?,
+            direct: {
+                use std::os::unix::fs::OpenOptionsExt;
+                let flag = if cfg!(target_arch = "aarch64") { 0o200000 } else { 0o40000 };
+                std::fs::OpenOptions::new().read(true).custom_flags(flag).open(format!("{prefix}.bin")).ok()
+            },
             slot: us("slot")?,
             ty13: u("ty13")?.into_iter().map(|v| v as u32).collect(),
             ty2: u("ty2")?.into_iter().map(|v| v as u32).collect(),
@@ -393,6 +522,44 @@ impl NatStore {
         use std::os::unix::fs::FileExt;
         let n = self.size[layer];
         self.file.read_exact_at(&mut out[..n], self.off[layer] + (e * n) as u64)
+    }
+}
+
+impl NatStore {
+    /// [`read_at`](Self::read_at) through `O_DIRECT` (a 512-aligned covering
+    /// range into a reusable aligned buffer), falling back to the buffered read.
+    pub(crate) fn read_direct(&self, layer: usize, e: usize, out: &mut [u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let Some(d) = self.direct.as_ref() else { return self.read_at(layer, e, out) };
+        let n = self.size[layer];
+        let off = self.off[layer] + (e * n) as u64;
+        let a = off & !511;
+        let len = (((off + n as u64 + 511) & !511) - a) as usize;
+        thread_local! {
+            static BUF: std::cell::RefCell<Option<weaver_pager::align::AlignedBuf>> = const { std::cell::RefCell::new(None) };
+        }
+        BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.as_ref().map_or(true, |x| x.len() < len) {
+                *b = Some(weaver_pager::align::AlignedBuf::new(len));
+            }
+            let buf = b.as_mut().expect("buffer").as_mut_slice();
+            let need = (off - a) as usize + n;
+            let mut got = 0usize;
+            while got < need {
+                match d.read_at(&mut buf[got..len], a + got as u64) {
+                    Ok(0) => break,
+                    Ok(r) => got += r,
+                    Err(er) if er.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            if got < need {
+                return self.read_at(layer, e, out);
+            }
+            out[..n].copy_from_slice(&buf[(off - a) as usize..(off - a) as usize + n]);
+            Ok(())
+        })
     }
 }
 
@@ -578,12 +745,13 @@ impl GpuExperts {
         if pools.iter().all(|p| p.slots.is_empty()) {
             return None;
         }
-        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTier::from_env() })
+        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTiers::new(npools), heat: Default::default(), inflight: Inflight::default(), pfmark: Default::default(), grown: false, grown_slots: 0, vpf: VramPrefetch { on: std::env::var("WEAVER_LOOP_VRAM_PF").map_or(true, |v| v != "0"), ..Default::default() } })
     }
 
     /// Free least-recently-used slots, from the pool with the most, until about
     /// `bytes` are released. Slots of the call in progress are kept.
     pub(crate) fn release(&mut self, bytes: usize) -> usize {
+        self.settle();
         let mut freed = 0usize;
         while freed < bytes {
             let Some(k) = (0..self.pools.len()).filter(|&k| !self.pools[k].slots.is_empty()).max_by_key(|&k| self.pools[k].slots.len()) else { break };
@@ -622,12 +790,139 @@ impl GpuExperts {
         freed
     }
 
+    /// Decode no longer needs prefill's scratch: put the card's free memory
+    /// (less `WEAVER_LOOP_DECODE_RESERVE_MIB`, default 256) into more expert
+    /// slots, split like the first sizing. Prefill gives slots back through
+    /// [`release`](Self::release) when its scratch cannot allocate.
+    fn grow_free(&mut self) {
+        self.grown = true;
+        let reserve = std::env::var("WEAVER_LOOP_DECODE_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 20;
+        if std::env::var("WEAVER_LOOP_DECODE_GROW").map_or(false, |v| v == "0") {
+            return;
+        }
+        let Some((free, _)) = crate::gpu::mem_info() else { return };
+        let spare = (free.max(0) as usize).saturating_sub(reserve);
+        if std::env::var_os("WEAVER_LOOP_DEBUG_GROW").is_some() {
+            eprintln!("grow_free: {} MiB free, spare {} MiB", free >> 20, spare >> 20);
+        }
+        let off: Vec<usize> = self.pools.iter().map(|p| p.count.saturating_sub(p.slots.len())).collect();
+        let total: usize = self.pools.iter().zip(&off).map(|(p, &n)| p.slot_bytes * n).sum();
+        if total == 0 || spare < 32 << 20 {
+            return;
+        }
+        for (p, &n) in self.pools.iter_mut().zip(&off) {
+            if p.slot_bytes == 0 || n == 0 {
+                continue;
+            }
+            let share = (spare as f64 * (p.slot_bytes * n) as f64 / total as f64) as usize;
+            let want = (share / p.slot_bytes).min(n);
+            let before = p.slots.len();
+            p.grow(want, 16);
+            self.grown_slots += p.slots.len() - before;
+        }
+    }
+
+    /// Retire the copies [`prefetch_vram`](Self::prefetch_vram) queued: wait for
+    /// the copy stream, free the tier slots they read and keep the victims they
+    /// saved. Called before anything looks at the slots.
+    fn settle(&mut self) {
+        let f = &mut self.inflight;
+        if f.queued.is_empty() && f.held.is_empty() && f.saved.is_empty() {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let ok = crate::gpu::copy_wait();
+        self.vpf.wait_ns += t.elapsed().as_nanos() as u64;
+        for (k, s) in std::mem::take(&mut self.inflight.held) {
+            self.ram.t[k].release(s);
+        }
+        for (k, old, d) in std::mem::take(&mut self.inflight.saved) {
+            if ok {
+                self.ram.t[k].keep(d, old);
+            } else {
+                self.ram.t[k].release(d);
+            }
+        }
+        let queued = std::mem::take(&mut self.inflight.queued);
+        if !ok {
+            for (key, (k, slot)) in queued {
+                self.map.remove(&key);
+                self.pfmark.remove(&key);
+                self.pools[k].owner[slot] = None;
+                self.pools[k].last_use[slot] = 0;
+            }
+        }
+    }
+
+    /// Queue copies of the experts the next layers are predicted to use, from
+    /// the RAM tier into card slots, on the copy stream: they run while this
+    /// layer's MoE computes and the next layer's dense half queues, and nothing
+    /// waits for them until the layer that needs them starts
+    /// ([`settle`](Self::settle)). Slots the call in progress uses
+    /// (`last_use == clock`) and the predicted experts already resident are
+    /// never victims. Only tier-held experts are copied (no disk read here).
+    pub(crate) fn prefetch_vram(&mut self, plan: &[(usize, &Experts, &[usize])]) {
+        if !self.vpf.on || !self.ram.ready {
+            return;
+        }
+        for &(layer, _, es) in plan {
+            for &e in es {
+                if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
+                    self.pools[pk].last_use[slot] = self.clock;
+                }
+            }
+        }
+        for &(layer, ex, es) in plan {
+            let k = fmt_index(ex);
+            let total = slot_layout(ex).3;
+            if !self.ram.t[k].on() || self.ram.t[k].blob != total || total > self.pools[k].slot_bytes {
+                continue;
+            }
+            for &e in es {
+                let key = (layer, e);
+                if self.map.contains_key(&key) || !self.ram.t[k].holds(key) {
+                    continue;
+                }
+                let pool = &mut self.pools[k];
+                let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
+                let addr = pool.slots[slot];
+                let Some(h) = self.ram.t[k].take(key) else { continue };
+                if let Some(old) = pool.owner[slot].take() {
+                    self.map.remove(&old);
+                    self.pfmark.remove(&old);
+                    if let Some(d) = self.ram.t[k].claim() {
+                        let p = self.ram.t[k].ptr(d);
+                        if unsafe { crate::gpu::copy_out_pinned(p, addr, total) } {
+                            self.inflight.saved.push((k, old, d));
+                        } else {
+                            self.ram.t[k].release(d);
+                        }
+                    }
+                }
+                let p = self.ram.t[k].ptr(h);
+                self.inflight.held.push((k, h));
+                if unsafe { crate::gpu::copy_in_pinned(addr, p, total) } {
+                    let pool = &mut self.pools[k];
+                    pool.owner[slot] = Some(key);
+                    pool.last_use[slot] = self.clock;
+                    self.map.insert(key, (k, slot));
+                    self.pfmark.insert(key);
+                    self.inflight.queued.push((key, (k, slot)));
+                    self.vpf.issued += 1;
+                } else {
+                    self.pools[k].last_use[slot] = 0;
+                }
+            }
+        }
+    }
+
     /// Load every expert of `es` that is not resident, reading them from the
     /// checkpoint in parallel (one reader per expert, up to eight at once)
     /// before copying each into its slot. Each miss takes a distinct
     /// least-recently-used slot outside the call in progress; when the pool
     /// runs out, the rest are left to [`fetch`](Self::fetch).
     fn load_many(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, es: &[usize], pf: Option<&Prefetch>) -> io::Result<()> {
+        self.settle();
         let k = fmt_index(ex);
         let (o_s13, o_p2, o_s2, total) = slot_layout(ex);
         if total > self.pools[k].slot_bytes {
@@ -641,14 +936,19 @@ impl GpuExperts {
             }
             if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
                 self.pools[pk].last_use[slot] = self.clock;
+                if self.pfmark.remove(&(layer, e)) {
+                    self.vpf.used += 1;
+                }
                 continue;
             }
+            *self.heat.entry((layer, e)).or_insert(0) += 1;
             let pool = &mut self.pools[k];
             let Some(slot) = (0..pool.slots.len()).filter(|&s| pool.last_use[s] < self.clock).min_by_key(|&s| pool.last_use[s]) else { break };
             pool.last_use[slot] = self.clock; // reserved for this call
             let old = pool.owner[slot].take();
             if let Some(old) = old {
                 self.map.remove(&old);
+                self.pfmark.remove(&old);
             }
             jobs.push((e, slot, old));
         }
@@ -656,10 +956,9 @@ impl GpuExperts {
             return Ok(());
         }
         if !self.ram.ready {
-            let (blob, n) = (total, self.pools[k].count.saturating_sub(self.pools[k].slots.len()));
-            self.ram.set_up(blob, n);
+            self.ram.set_up(&self.pools);
         }
-        let tier = self.ram.on() && self.ram.blob == total;
+        let tier = self.ram.t[k].on() && self.ram.t[k].blob == total;
         let _ = (o_s13, o_p2, o_s2);
         // A prefetched copy (read ahead while the previous layer computed)
         // replaces the read.
@@ -675,7 +974,7 @@ impl GpuExperts {
                 self.ram.watch();
             }
             // Tier hits need no read; the rest are read in parallel.
-            let held: Vec<Option<usize>> = batch.iter().map(|&(e, _, _)| if tier { self.ram.take((layer, e)) } else { None }).collect();
+            let held: Vec<Option<usize>> = batch.iter().map(|&(e, _, _)| if tier { self.ram.t[k].take((layer, e)) } else { None }).collect();
             let bufs: Vec<Option<io::Result<Vec<u8>>>> = std::thread::scope(|s| {
                 let hs: Vec<_> = batch.iter().zip(&held).map(|(&(e, _, _), h)| {
                     let need = h.is_none();
@@ -695,18 +994,18 @@ impl GpuExperts {
             for ((&(e, slot, victim), buf), h) in batch.iter().zip(bufs).zip(&held) {
                 let addr = self.pools[k].slots[slot];
                 if let (true, Some(old)) = (tier, victim) {
-                    if let Some(d) = self.ram.claim() {
-                        let p = self.ram.ptr(d);
+                    if let Some(d) = self.ram.t[k].claim() {
+                        let p = self.ram.t[k].ptr(d);
                         if unsafe { crate::gpu::copy_out_pinned(p, addr, total) } {
                             saved.push((old, d));
                         } else {
-                            self.ram.release(d);
+                            self.ram.t[k].release(d);
                         }
                     }
                 }
                 let ok = match (h, buf) {
                     (Some(s), _) => {
-                        let p = self.ram.ptr(*s);
+                        let p = self.ram.t[k].ptr(*s);
                         unsafe { crate::gpu::copy_in_pinned(addr, p, total) }
                     }
                     (None, Some(Ok(b))) => crate::gpu::copy_in_async(addr, &b),
@@ -724,13 +1023,13 @@ impl GpuExperts {
             }
             let waited = crate::gpu::copy_wait();
             for s in held.iter().flatten() {
-                self.ram.release(*s);
+                self.ram.t[k].release(*s);
             }
             for (old, d) in saved {
                 if waited {
-                    self.ram.keep(d, old);
+                    self.ram.t[k].keep(d, old);
                 } else {
-                    self.ram.release(d);
+                    self.ram.t[k].release(d);
                 }
             }
             if !waited {
@@ -756,6 +1055,7 @@ impl GpuExperts {
     /// The device address of `(layer, e)`, loading it on a miss. Slots used in
     /// the current call (`last_use == clock`) are never evicted.
     fn fetch(&mut self, st: &SafeTensors, layer: usize, ex: &Experts, e: usize) -> io::Result<Option<u64>> {
+        self.settle();
         let k = fmt_index(ex);
         if let Some(&(pk, slot)) = self.map.get(&(layer, e)) {
             self.pools[pk].last_use[slot] = self.clock;
@@ -821,6 +1121,7 @@ impl GpuExperts {
         // A layer's experts are loaded once for all the rows, then the rows go
         // through in tiles that bound the card's assignment scratch.
         self.clock += 1;
+        self.grown = false;
         let mut all: Vec<usize> = picked.to_vec();
         all.sort_unstable();
         all.dedup();
@@ -927,6 +1228,9 @@ impl GpuExperts {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
         self.clock += 1;
+        if !self.grown {
+            self.grow_free();
+        }
         let tl = std::time::Instant::now();
         self.load_many(st, layer, ex, picked, pf)?;
         prof_add(3, tl);
@@ -963,6 +1267,9 @@ impl GpuExperts {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_dev(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x_dev: u64, out_dev: u64, pf: Option<&Prefetch>) -> io::Result<bool> {
         self.clock += 1;
+        if !self.grown {
+            self.grow_free();
+        }
         let tl = std::time::Instant::now();
         self.load_many(st, layer, ex, picked, pf)?;
         prof_add(3, tl);
@@ -1606,4 +1913,130 @@ impl Drop for Prefetch {
             let _ = w.join();
         }
     }
+}
+
+/// Background fill of the RAM tier: a low-priority thread that reads the
+/// experts the card does not hold from the container (`O_DIRECT`, so the page
+/// cache does not keep a second copy) into pinned tier slots while
+/// `MemAvailable` allows, hottest (most demand misses) first. Once the tier
+/// covers everything off the card, a miss is always a pinned host-to-device
+/// copy and the steady state reads no disk. It never evicts: it only takes free
+/// slots and chunks the tier's own memory rule (3 GiB headroom) grants.
+pub struct Filler {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Filler {
+    pub(crate) fn start(g: Arc<std::sync::Mutex<GpuExperts>>, st: Arc<SafeTensors>, specs: Vec<Experts>, n_experts: usize) -> Filler {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("ram-tier-fill".into())
+            .spawn(move || Self::run(g, st, specs, n_experts, flag))
+            .ok();
+        Filler { stop, handle }
+    }
+
+    fn run(g: Arc<std::sync::Mutex<GpuExperts>>, st: Arc<SafeTensors>, specs: Vec<Experts>, ne: usize, stop: Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let nap = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let class: Vec<usize> = specs.iter().map(fmt_index).collect();
+        let size: Vec<usize> = specs.iter().map(|s| slot_layout(s).3).collect();
+        while !stop.load(Relaxed) {
+            // The experts the tier lacks, hottest (most demand misses) first.
+            let mut cands: Vec<(usize, usize)> = Vec::new();
+            {
+                let gg = g.lock().expect("expert cache");
+                if !gg.ram.ready {
+                    drop(gg);
+                    nap(100);
+                    continue;
+                }
+                for layer in 0..specs.len() {
+                    let t = &gg.ram.t[class[layer]];
+                    if !t.on() || t.blob != size[layer] {
+                        continue;
+                    }
+                    for e in 0..ne {
+                        if !gg.map.contains_key(&(layer, e)) && !t.holds((layer, e)) {
+                            cands.push((layer, e));
+                        }
+                    }
+                }
+                cands.sort_by_key(|k| (gg.heat.get(k).copied().unwrap_or(0), std::cmp::Reverse(*k)));
+            }
+            // Pools that have nowhere to put more this pass (no memory to give).
+            let mut full = vec![false; g.lock().expect("expert cache").ram.t.len()];
+            let mut n = 0usize;
+            while let Some((layer, e)) = cands.pop() {
+                if stop.load(Relaxed) {
+                    return;
+                }
+                n += 1;
+                if n % 32 == 0 {
+                    // Give memory back before taking more if the machine is short.
+                    let mut gg = g.lock().expect("expert cache");
+                    if gg.inflight.held.is_empty() && gg.inflight.saved.is_empty() {
+                        gg.ram.watch();
+                    }
+                }
+                let k = class[layer];
+                if full[k] {
+                    continue;
+                }
+                // A free slot, or a new chunk built off the lock.
+                let plan = {
+                    let gg = g.lock().expect("expert cache");
+                    if gg.map.contains_key(&(layer, e)) || gg.ram.t[k].holds((layer, e)) {
+                        continue;
+                    }
+                    if gg.ram.t[k].free.is_empty() { Some(gg.ram.t[k].next_chunk()) } else { None }
+                };
+                if let Some(n) = plan {
+                    match if n > 0 { RamTier::make_chunk(n * size[layer]) } else { None } {
+                        Some((buf, avail)) => g.lock().expect("expert cache").ram.t[k].adopt(buf, n, avail),
+                        None => {
+                            full[k] = true;
+                            continue;
+                        }
+                    }
+                }
+                let Ok(bytes) = read_blob_direct(&st, &specs[layer], e) else { continue };
+                let mut gg = g.lock().expect("expert cache");
+                let t = &mut gg.ram.t[k];
+                if t.holds((layer, e)) {
+                    continue;
+                }
+                let Some(s) = t.free.pop() else { continue };
+                let p = t.ptr(s);
+                // SAFETY: slot `s` is free (no copy reads it) and `blob` bytes long.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len().min(t.blob)) };
+                t.keep(s, (layer, e));
+                t.saves -= 1;
+                t.filled += 1;
+            }
+            // Lowest priority: nothing left to add or no room; look again later.
+            nap(500);
+        }
+    }
+}
+
+impl Drop for Filler {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// [`read_blob`] through the container's `O_DIRECT` handle when it has one.
+fn read_blob_direct(st: &SafeTensors, ex: &Experts, e: usize) -> io::Result<Vec<u8>> {
+    if let Some(q) = nat_store().filter(|_| ex.nat.is_some()) {
+        let mut b = vec![0u8; slot_layout(ex).3];
+        q.read_direct(ex.layer, e, &mut b)?;
+        return Ok(b);
+    }
+    read_blob(st, ex, e)
 }

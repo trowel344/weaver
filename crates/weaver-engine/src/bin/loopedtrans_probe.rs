@@ -273,6 +273,9 @@ fn main() {
     if let Some((held, cap, hits, saves, min_avail)) = m.ram_tier_stats() {
         println!("ram tier: {hits} hits (served from pinned RAM), {saves} saved from the card, {:.0} of {:.0} MiB held, min MemAvailable seen {:.2} GiB", held as f64 / 1048576.0, cap as f64 / 1048576.0, min_avail as f64 / 1073741824.0);
     }
+    if let Some((filled, vi, vu, vw, gs)) = m.ram_fill_stats() {
+        println!("ram fill: {filled} blobs read in the background; card copy-ahead {vi} issued, {vu} used; host waited {vw:.3} s on the copy queue; {gs} card slots added after prefill");
+    }
     if let Some((issued, used, dropped)) = m.prefetch_stats() {
         println!("read-ahead: {issued} issued, {used} used by a miss, {dropped} dropped unused");
     }

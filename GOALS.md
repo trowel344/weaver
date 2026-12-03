@@ -1491,6 +1491,46 @@ GEMM throughput; and steady anonymous RSS is ~4.2 GB (2 GB bf16 embedding + the
 host KV planned for 131k), with the long prefill's transient pushing MemAvailable to
 1.57 GB. Both are the next work on this model.
 
+### 2026-12-02: Inkling expert path at 98k - proactive RAM tier, copy-ahead, post-prefill slots (12.3 -> 15.0 tok/s)
+
+Profile at 98k before: expert stage 36 ms of 81.6; host MoE 16.8 ms, 11 of it disk reads. Causes found:
+the pinned RAM tier served **one blob size only** (the native container has 7: 1.7 .. 3.2 MiB, one slot
+pool each), so only the first pool's layers ever used it (452 MiB held), and it filled only by eviction.
+
+Changes (all in `loopedtrans/cache.rs`, one hook in `devstep.rs`):
+1. **One RAM tier per slot pool** (`RamTiers`), budget split by bytes off the card.
+2. **Background fill** (`Filler`): a thread reads the experts not on the card from the container with
+   `O_DIRECT` (no page-cache copy) into pinned slots, hottest (demand misses) first, chunks built off the
+   cache lock, only while MemAvailable stays above 3 GiB + chunk + 512 MiB; `WEAVER_LOOP_RAM_FILL=0` off.
+3. **Copy-ahead into card slots** (`prefetch_vram`): the routers already predict the next two layers; their
+   tier-held experts are queued host-to-device on the copy stream right after the layer's MoE is queued,
+   victims saved down first on the same stream, retired (`settle`) only when the next layer needs the
+   slots. Slots of the call in progress and predicted-resident experts are never victims.
+   `WEAVER_LOOP_VRAM_PF=0` off, `WEAVER_LOOP_VRAM_PF_AHEAD` (default 2).
+4. **Post-prefill slots** (`grow_free`): prefill's scratch is gone at decode, so free card memory less 256 MiB
+   (`WEAVER_LOOP_DECODE_RESERVE_MIB`, `WEAVER_LOOP_DECODE_GROW=0` off) becomes more slots: 2006 -> 2345 at
+   98k (prefill still gives slots back through `release` if its scratch cannot allocate).
+
+Interleaved A/B, 98,304 tokens, 64 generated, same session, old = the 8347e7a binary; **generated text
+identical** in all runs (and at 16k):
+
+| | decode | ms/tok | expert stage (GPU) | host MoE (reading + copy) | misses/tok (demand) | min MemAvailable |
+|---|---|---|---|---|---|---|
+| old | 12.46 / 12.24 | 80.3 / 81.7 | 35.6 / 37.0 | 16.8 / 18.2 (11.1 + 5.1 / 12.6 + 5.1) | 14.8 | 5.75 / 4.32 GiB |
+| new | **14.97 / 14.91** | 66.8 / 67.1 | **21.7 / 21.8** | 2.8 / 2.9 (0.7 + 1.3 / 0.8 + 1.3) | 4.3 | 2.93 / 3.53 GiB |
+
+At 16k (one pair, 2328 slots): 15.56 -> 20.4 tok/s, expert stage 40.2 -> 24.1 ms.
+Copy-ahead accuracy at 98k: 675 issued, 492 used (73%); host wait on the copy queue 0.02 s per 64 tokens
+(0.3 ms/token), i.e. the lead time (one layer) is ample for a 2 MB pinned copy.
+
+Not reached: expert stage <= 18 ms and 20 tok/s at 98k. What is left in the stage (21.7 ms) is mostly the
+expert kernels themselves (~19 ms) plus ~2.8 ms of host loading for the 4.3 misses/token the prediction
+does not cover. The tier held 1.68 of 2.4 GiB wanted: the box (shared with other agents) had no more above
+the 3 GiB headroom, so ~0.7 ms/token of reads remain; min MemAvailable dipped to 2.93 GiB once (system-wide,
+other processes included; the tier shrinks below 3 GiB). Ideas not done: widen the router prediction beyond
+top-k (needs a kernel change), overlap a layer's hit experts with its misses' copies, skip the victim save when
+the tier is the whole complement.
+
 ### 2026-12-02: Inkling decode reads - the page cache was the wall; pinned exclusive RAM tier
 
 **The "drive wall" was the read path, not the drive.** `Q3Store` opened the container
