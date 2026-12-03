@@ -1772,6 +1772,80 @@ mod tests {
         }
         crate::gpu::loop_set_attn_tiled(true);
     }
+
+    /// The decode kernel over a long 4-bit ring: 100k rows pushed in chunks (the last case
+    /// wraps the ring, so `p % cap` and the visible start are exercised), the newest
+    /// row attended on a full layer and on a window layer, against the same packed
+    /// values on the host.
+    #[test]
+    fn device_attention_q4_long_span() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP device_attention_q4_long_span: no GPU");
+            return;
+        }
+        let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 1024usize);
+        let kv = kvh * hd;
+        let mut seed = 29u64;
+        for &(window, cap, total) in &[(None, 100_000usize, 100_000usize), (Some(1024usize), 2048, 100_000), (None, 70_000, 100_000)] {
+            let mut dev = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: true,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            if !dev.device(kv) {
+                eprintln!("SKIP device_attention_q4_long_span: no room for the ring");
+                return;
+            }
+            let mut app = AppState {
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
+            };
+            let row = kv_q4_row_bytes(kv);
+            let chunk = 500usize;
+            let (mut pk, mut pv) = (vec![0u8; row], vec![0u8; row]);
+            let (mut kd, mut vd) = (vec![0.0f32; kv], vec![0.0f32; kv]);
+            let mut done = 0usize;
+            while done < total {
+                let m = chunk.min(total - done);
+                let k: Vec<f32> = (0..m * kv).map(|_| rnd(&mut seed) * 2.0).collect();
+                let v: Vec<f32> = (0..m * kv).map(|_| rnd(&mut seed)).collect();
+                for t in 0..m {
+                    kv_q4_pack(&k[t * kv..(t + 1) * kv], &mut pk);
+                    kv_q4_pack(&v[t * kv..(t + 1) * kv], &mut pv);
+                    kv_q4_unpack(&pk, &mut kd);
+                    kv_q4_unpack(&pv, &mut vd);
+                    app.push(&kd, &vd, kv);
+                }
+                assert!(dev.push_device(&k, &v, kv, m));
+                done += m;
+            }
+            let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
+            let mut dev_table = Vec::with_capacity(dr * ext);
+            for d in 0..ext {
+                for kk in 0..dr {
+                    dev_table.push(table[kk * ext + d]);
+                }
+            }
+            let tdev = crate::gpu::alloc(table.len() * 4).unwrap();
+            assert!(crate::gpu::copy_in(tdev, &dev_table.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()));
+            let held = dev.pushed.min(dev.cap);
+            let mut worst = 0.0f32;
+            let mut sig = 0.0f32;
+            for _ in 0..3 {
+                let q: Vec<f32> = (0..h * hd).map(|_| rnd(&mut seed)).collect();
+                let r: Vec<f32> = (0..h * dr).map(|_| rnd(&mut seed)).collect();
+                let sink: Vec<f32> = (0..h).map(|_| rnd(&mut seed) * 4.0).collect();
+                let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, total - 1, 1, (h, kvh, hd));
+                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, total - 1, dev.pushed - held, 1];
+                let mut got = vec![0.0f32; h * hd];
+                assert!(crate::gpu::loop_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, 1, geom, (hd as f32).powf(-0.5), &mut got));
+                worst = worst.max(got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max));
+                sig = sig.max(want.iter().fold(0.0f32, |a, &x| a.max(x.abs())));
+            }
+            eprintln!("q4 long span window={window:?} cap {cap} total {total}: worst |delta| {worst:.3e} (signal {sig:.3})");
+            assert!(worst < 1e-4 + 1e-3 * sig, "q4 decode attention ({window:?} cap {cap}) differs from the packed host by {worst}");
+            crate::gpu::free_ptr(tdev);
+        }
+    }
 }
 
 /// One expert's four tensors, read from the checkpoint into a slot-shaped blob.

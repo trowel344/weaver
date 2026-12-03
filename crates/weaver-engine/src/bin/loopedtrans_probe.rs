@@ -218,13 +218,29 @@ fn main() {
             }
         } else {
             let mut next = argmax(&last[..u]) as u32;
-            for _ in 0..gen {
+            // `--ab N`: blocks of N tokens alternate the streaming decode attention (on, off, ...) in this
+            // one process and report each side's tokens per second.
+            let ab: usize = arg(&args, "--ab").map_or(0, |v| v.parse().unwrap());
+            let mut side = [(0usize, 0.0f64); 2];
+            for i in 0..gen {
                 out.push(next);
                 if m.cfg.eos.contains(&next) {
                     break;
                 }
+                let s = if ab > 0 { (i / ab) % 2 } else { 0 };
+                if ab > 0 {
+                    weaver_engine::gpu::loop_set_attn_dec(s == 0);
+                }
+                let t = Instant::now();
                 let l = m.step(&mut st, next, true).expect("step").expect("scores");
+                side[s].0 += 1;
+                side[s].1 += t.elapsed().as_secs_f64();
                 next = argmax(&l[..u]) as u32;
+            }
+            if ab > 0 {
+                for (name, (n, t)) in ["streaming", "tiled/split"].iter().zip(side) {
+                    println!("ab {name}: {n} tokens, {:.2} tok/s ({:.1} ms/token)", n as f64 / t, t / n.max(1) as f64 * 1e3);
+                }
             }
         }
         if let Some(sd) = &sd {

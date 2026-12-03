@@ -18,6 +18,7 @@ fn main() {
     let reps: usize = arg(&args, "--reps").map_or(20, |v| v.parse().unwrap());
     let window: usize = arg(&args, "--window").map_or(0, |v| v.parse().unwrap());
     let gap: u64 = arg(&args, "--gap").map_or(0, |v| v.parse().unwrap());
+    let q4 = args.iter().any(|a| a == "--q4");
     let spans: Vec<usize> = match arg(&args, "--span") {
         Some(s) => vec![s.parse().unwrap()],
         None => vec![512, 1024, 2048, 4096, 8192, 16384, 32768],
@@ -40,9 +41,14 @@ fn main() {
         let half = |k: usize, v: usize| -> Vec<u8> {
             (0..rows * kv).flat_map(|i| weaver_engine::math::f32_to_f16(((i * k + v) % 2001) as f32 * 1e-3 - 1.0).to_le_bytes()).collect()
         };
-        let (kh, vh) = (half(7919, 0), half(6151, 7));
-        let kd = weaver_engine::gpu::alloc(rows * kv * 2).expect("k");
-        let vd = weaver_engine::gpu::alloc(rows * kv * 2).expect("v");
+        let (mut kh, mut vh) = (half(7919, 0), half(6151, 7));
+        if q4 {
+            kh = pack_q4(&kh);
+            vh = pack_q4(&vh);
+        }
+        let bytes = if q4 { rows * kv / 32 * 18 } else { rows * kv * 2 };
+        let kd = weaver_engine::gpu::alloc(bytes).expect("k");
+        let vd = weaver_engine::gpu::alloc(bytes).expect("v");
         assert!(weaver_engine::gpu::loop_kv_put(kd, &kh));
         assert!(weaver_engine::gpu::loop_kv_put(vd, &vh));
 
@@ -53,7 +59,7 @@ fn main() {
             *s = -((i % 5) as f32);
         }
         let mut ctx = vec![0.0f32; h * hd];
-        let geom = [h, kvh, hd, dr, ext, window, cap, rows - 1, 0, 0];
+        let geom = [h, kvh, hd, dr, ext, window, cap, rows - 1, 0, q4 as usize];
         let mut best = f64::INFINITY;
         let mut tot = 0.0;
         for _ in 0..reps {
@@ -67,7 +73,8 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(gap));
             }
         }
-        println!("span {span:6} cap {cap:6} window {window:4}: best {best:7.3} ms, mean {:7.3} ms", tot / reps as f64);
+        let mb = (if window > 0 { window.min(rows) } else { rows }) as f64 * (if q4 { 576.0 } else { 2048.0 }) * 2.0 / 1e6;
+        println!("span {span:6} cap {cap:6} window {window:4}: best {best:7.3} ms, mean {:7.3} ms, {:.0} GB/s at best, ctx[0..3] {:?}", tot / reps as f64, mb / best, &ctx[..3]);
         weaver_engine::gpu::free_ptr(kd);
         weaver_engine::gpu::free_ptr(vd);
     }
@@ -76,4 +83,25 @@ fn main() {
 
 fn bytemuck_f32(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+/// f16 rows (little-endian bytes) to the engine's 4-bit blocks (a head's 4 blocks of 32 values are 4 x 16 nibble bytes, then the 4 f16 scales).
+fn pack_q4(b: &[u8]) -> Vec<u8> {
+    let x: Vec<f32> = b.chunks_exact(2).map(|c| weaver_engine::math::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+    let mut out = Vec::with_capacity(x.len() / 32 * 18);
+    let mut scales: Vec<u8> = Vec::new();
+    for blk in x.chunks_exact(32) {
+        let amax = blk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let d = amax / 7.0;
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        let q = |v: f32| ((v * inv).round() as i32).clamp(-8, 7) + 8;
+        for j in 0..16 {
+            out.push((q(blk[2 * j]) | (q(blk[2 * j + 1]) << 4)) as u8);
+        }
+        scales.extend_from_slice(&weaver_engine::math::f32_to_f16(d).to_le_bytes());
+        if scales.len() == 8 {
+            out.append(&mut scales);
+        }
+    }
+    out
 }

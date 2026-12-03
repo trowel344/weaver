@@ -284,6 +284,14 @@ pub fn loop_set_attn_tiled(on: bool) {
     loop_set_attn_policy(on as i32);
 }
 
+/// The streaming decode kernel on 4-bit rings (default on); off runs the tiled / split kernels,
+/// for A/B inside one process.
+pub fn loop_set_attn_dec(on: bool) {
+    if init() {
+        unsafe { ffi::wg_loop_set_attn_dec(on as i32) }
+    }
+}
+
 /// 2: key-tiled on window layers only (the default); 1: everywhere; 0: never.
 pub fn loop_set_attn_policy(p: i32) {
     if init() {

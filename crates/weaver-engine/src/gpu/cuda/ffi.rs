@@ -74,6 +74,7 @@ extern "C" {
     pub(crate) fn wg_loop_kv_put(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_loop_set_tc(on: i32);
     pub(crate) fn wg_loop_set_attn_tiled(on: i32);
+    pub(crate) fn wg_loop_set_attn_dec(on: i32);
     pub(crate) fn wg_loop_moe(
         fmt: i32,
         tab: *const LoopExpertDev,

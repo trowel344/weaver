@@ -19,19 +19,28 @@ pub(crate) fn kv_q4_row_bytes(kv: usize) -> usize {
     (kv / 32) * 18
 }
 
-/// Pack one KV row into 4-bit blocks: 16 nibble bytes plus the block's f16
-/// scale, `value = (q - 8) * d`, `d = max|v| / 7`. Same numbers on the card.
+/// Where block `b` of a packed row keeps its 16 nibble bytes and its f16 scale: a
+/// head's four blocks form a 72-byte segment of 4 x 16 nibble bytes and then the
+/// 4 scales, so the card reads a lane's bytes with aligned 64-bit loads.
+pub(crate) fn kv_q4_at(b: usize) -> (usize, usize) {
+    ((b / 4) * 72 + (b % 4) * 16, (b / 4) * 72 + 64 + (b % 4) * 2)
+}
+
+/// Pack one KV row (a multiple of 128 values) into 4-bit blocks: 16 nibble
+/// bytes plus the block's f16 scale, `value = (q - 8) * d`, `d = max|v| / 7`,
+/// laid out per [`kv_q4_at`]. Same numbers on the card.
 pub(crate) fn kv_q4_pack(src: &[f32], dst: &mut [u8]) {
+    debug_assert!(src.len() % 128 == 0);
     for (b, x) in src.chunks_exact(32).enumerate() {
         let amax = x.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
         let d = amax / 7.0;
         let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
         let q = |v: f32| ((v * inv).round() as i32).clamp(-8, 7) + 8;
-        let blk = &mut dst[b * 18..(b + 1) * 18];
+        let (o, so) = kv_q4_at(b);
         for j in 0..16 {
-            blk[j] = (q(x[2 * j]) | (q(x[2 * j + 1]) << 4)) as u8;
+            dst[o + j] = (q(x[2 * j]) | (q(x[2 * j + 1]) << 4)) as u8;
         }
-        blk[16..18].copy_from_slice(&crate::math::f32_to_f16(d).to_le_bytes());
+        dst[so..so + 2].copy_from_slice(&crate::math::f32_to_f16(d).to_le_bytes());
     }
 }
 
@@ -39,11 +48,11 @@ pub(crate) fn kv_q4_pack(src: &[f32], dst: &mut [u8]) {
 #[cfg(test)]
 pub(crate) fn kv_q4_unpack(src: &[u8], dst: &mut [f32]) {
     for (b, x) in dst.chunks_exact_mut(32).enumerate() {
-        let blk = &src[b * 18..(b + 1) * 18];
-        let d = crate::math::f16_to_f32(u16::from_le_bytes([blk[16], blk[17]]));
+        let (o, so) = kv_q4_at(b);
+        let d = crate::math::f16_to_f32(u16::from_le_bytes([src[so], src[so + 1]]));
         for j in 0..16 {
-            x[2 * j] = ((blk[j] & 15) as f32 - 8.0) * d;
-            x[2 * j + 1] = ((blk[j] >> 4) as f32 - 8.0) * d;
+            x[2 * j] = ((src[o + j] & 15) as f32 - 8.0) * d;
+            x[2 * j + 1] = ((src[o + j] >> 4) as f32 - 8.0) * d;
         }
     }
 }
