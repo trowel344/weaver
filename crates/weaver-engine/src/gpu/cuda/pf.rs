@@ -63,7 +63,7 @@ pub fn pf_vec(x: u64, n: usize, nvec: usize, vlen: usize, scale: u64, thr: f32, 
     unsafe { wg_pf_vec(pm(x), n as i32, nvec as i32, vlen as i32, p(scale), thr, mode, tau_on as i32, p0 as i32, log_alpha, log_floor, eps) == 0 }
 }
 #[allow(clippy::too_many_arguments)]
-pub fn pf_kv_put(k: u64, v: u64, dk: u64, dv: u64, n: usize, kv: usize, slot0: usize, cap: usize, q4: bool) -> bool {
+pub fn pf_kv_put(k: u64, v: u64, dk: u64, dv: u64, n: usize, kv: usize, slot0: usize, cap: usize, q4: u8) -> bool {
     unsafe { wg_pf_kv_put(p(k), p(v), dk as *mut u8, dv as *mut u8, n as i32, kv as i32, slot0 as i64, cap as i32, q4 as i32) == 0 }
 }
 /// fp16 copy of `n x cols` activations for the [`pf_gemm`] calls that follow.

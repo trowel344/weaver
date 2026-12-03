@@ -8149,6 +8149,19 @@ __device__ __forceinline__ void loop_q4_quad(const unsigned char *row, int b, in
     o[3] = ((b1 >> 4) - 8) * d;
 }
 
+// --- Inkling 2 KV at 8 bits (`q4 == 2` in the kernels below; `q4 == 1` is the 4-bit ring) ---------
+// A head's 136-byte segment: 128 int8 values, then the 4 f16 scales of its 32-value blocks
+// (`value = q * d`, `d = max|v| / 127`). 8-byte aligned, so a lane's loads are 64-bit.
+#define LT_Q8H 136
+#define LT_Q8_DATA(b) ((((b) >> 2) * 136) + ((b) & 3) * 32)
+#define LT_Q8_SCALE(b) ((((b) >> 2) * 136) + 128 + ((b) & 3) * 2)
+// Bytes of one KV row of `kvh` heads in ring mode `m` (1: 4-bit, 2: 8-bit).
+#define LT_KVROW(m, kvh) ((kvh) * ((m) == 2 ? LT_Q8H : 72))
+
+__device__ __forceinline__ float loop_q8_scale(const unsigned char *row, int b) {
+    return __half2float(*reinterpret_cast<const __half *>(row + LT_Q8_SCALE(b)));
+}
+
 __global__ void loop_attn_kernel(const float *q, const float *r, const float *sink, const __half *kc, const __half *vc,
                                 const float *table, int n, int h, int kvh, int dr, int ext, int window, int cap,
                                 int pos0, int first_kept, float scale, float *ctx, int q4) {
@@ -8179,12 +8192,23 @@ __global__ void loop_attn_kernel(const float *q, const float *r, const float *si
     float l = 1.0f;  // the sink's own term, exp(sink - m) with m = sink
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     size_t kv = (size_t)kvh * hd;
-    const int q4row = kvh * 4 * LT_Q4B;
+    const int q4row = LT_KVROW(q4, kvh);
     const int q4b = kh * 4 + (lane >> 3);
     const int q4j = (lane & 7) * 2;
     for (int p = lo; p <= pos; p++) {
         float kf[4], vf[4];
-        if (q4) {
+        if (q4 == 2) {
+            const unsigned char *kb = (const unsigned char *)kc + (size_t)(p % cap) * q4row;
+            const unsigned char *vb = (const unsigned char *)vc + (size_t)(p % cap) * q4row;
+            const unsigned kw = *reinterpret_cast<const unsigned *>(kb + LT_Q8_DATA(q4b) + (lane & 7) * 4);
+            const unsigned vw = *reinterpret_cast<const unsigned *>(vb + LT_Q8_DATA(q4b) + (lane & 7) * 4);
+            const float kd = loop_q8_scale(kb, q4b), vd = loop_q8_scale(vb, q4b);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                kf[j] = (float)((int)(kw << (24 - 8 * j)) >> 24) * kd;
+                vf[j] = (float)((int)(vw << (24 - 8 * j)) >> 24) * vd;
+            }
+        } else if (q4) {
             size_t row = (size_t)(p % cap) * q4row;
             loop_q4_quad((const unsigned char *)kc + row, q4b, q4j, kf);
             loop_q4_quad((const unsigned char *)vc + row, q4b, q4j, vf);
@@ -8250,7 +8274,7 @@ __global__ void loop_attn_tiled_kernel(const float *q, const float *r, const flo
     const int np = rows * grp;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t kv = (size_t)kvh * 128;
-    const int q4row = kvh * 4 * LT_Q4B;
+    const int q4row = LT_KVROW(q4, kvh);
     // Stage the pairs' queries and relative vectors. Pair p = (row p / grp, head kh*grp + p % grp).
     for (int i = tid; i < np * 128; i += blockDim.x) {
         int p = i >> 7, dd = i & 127;
@@ -8284,7 +8308,15 @@ __global__ void loop_attn_tiled_kernel(const float *q, const float *r, const flo
             int p = k0 + kk;
             __half2 kz = __float2half2_rn(0.0f), vz = kz;
             if (p <= pos_last) {
-                if (q4) {
+                if (q4 == 2) {
+                    size_t row = (size_t)(p % cap) * q4row;
+                    const int bb = kh * 4 + (c2 >> 4);
+                    const signed char *kb = (const signed char *)kc + row, *vb = (const signed char *)vc + row;
+                    const int o = LT_Q8_DATA(bb) + 2 * (c2 & 15);
+                    const float kd = loop_q8_scale((const unsigned char *)kb, bb), vd = loop_q8_scale((const unsigned char *)vb, bb);
+                    kz = __floats2half2_rn(kb[o] * kd, kb[o + 1] * kd);
+                    vz = __floats2half2_rn(vb[o] * vd, vb[o + 1] * vd);
+                } else if (q4) {
                     size_t row = (size_t)(p % cap) * q4row;
                     const int bb = kh * 4 + (c2 >> 4);
                     const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
@@ -8394,7 +8426,7 @@ __global__ void loop_attn_split_kernel(const float *q, const float *r, const flo
     const int np = rows * grp;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t kv = (size_t)kvh * 128;
-    const int q4row = kvh * 4 * LT_Q4B;
+    const int q4row = LT_KVROW(q4, kvh);
     for (int i = tid; i < np * 128; i += blockDim.x) {
         int p = i >> 7, dd = i & 127;
         int t = t0 + p / grp, hh = kh * grp + p % grp;
@@ -8436,7 +8468,15 @@ __global__ void loop_attn_split_kernel(const float *q, const float *r, const flo
             int p = k0 + kk;
             __half2 kz = __float2half2_rn(0.0f), vz = kz;
             if (p <= ke) {
-                if (q4) {
+                if (q4 == 2) {
+                    size_t row = (size_t)(p % cap) * q4row;
+                    const int bb = kh * 4 + (c2 >> 4);
+                    const signed char *kb = (const signed char *)kc + row, *vb = (const signed char *)vc + row;
+                    const int o = LT_Q8_DATA(bb) + 2 * (c2 & 15);
+                    const float kd = loop_q8_scale((const unsigned char *)kb, bb), vd = loop_q8_scale((const unsigned char *)vb, bb);
+                    kz = __floats2half2_rn(kb[o] * kd, kb[o + 1] * kd);
+                    vz = __floats2half2_rn(vb[o] * vd, vb[o + 1] * vd);
+                } else if (q4) {
                     size_t row = (size_t)(p % cap) * q4row;
                     const int bb = kh * 4 + (c2 >> 4);
                     const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
@@ -8571,12 +8611,24 @@ __device__ __forceinline__ float lt_dec_emax(float m, float mn) { return mn == -
 // ~1e-5 of the head's largest component), the key's nibbles are the other operand and the
 // -8 offset comes off with the query sum. Streams, merge and partials as above.
 struct LtDecRaw {
-    uint2 kd, vd;
+    uint2 kd, vd, kd2, vd2;  // 8-bit rings use all four (16 values a lane); 4-bit ones the first two
     unsigned short ks, vs;
 };
 
+// MODE 1: 4-bit segment (72 B). MODE 2: 8-bit segment (136 B: 128 int8, then the 4 f16 scales).
+template <int MODE>
 __device__ __forceinline__ void lt_dec_load(LtDecRaw &r, const unsigned char *kseg, const unsigned char *vseg, int blk,
                                              int half) {
+    if (MODE == 2) {
+        const int o = 32 * blk + 16 * half;
+        r.kd = *reinterpret_cast<const uint2 *>(kseg + o);
+        r.kd2 = *reinterpret_cast<const uint2 *>(kseg + o + 8);
+        r.vd = *reinterpret_cast<const uint2 *>(vseg + o);
+        r.vd2 = *reinterpret_cast<const uint2 *>(vseg + o + 8);
+        r.ks = *reinterpret_cast<const unsigned short *>(kseg + 128 + 2 * blk);
+        r.vs = *reinterpret_cast<const unsigned short *>(vseg + 128 + 2 * blk);
+        return;
+    }
     r.kd = *reinterpret_cast<const uint2 *>(kseg + 16 * blk + 8 * half);
     r.vd = *reinterpret_cast<const uint2 *>(vseg + 16 * blk + 8 * half);
     r.ks = *reinterpret_cast<const unsigned short *>(kseg + 64 + 2 * blk);
@@ -8587,6 +8639,7 @@ __device__ __forceinline__ unsigned lt_pack4(int a, int b, int c, int d) {
     return (unsigned)(a & 255) | ((unsigned)(b & 255) << 8) | ((unsigned)(c & 255) << 16) | ((unsigned)(d & 255) << 24);
 }
 
+template <int MODE>
 __global__ __launch_bounds__(LT_D_THREADS, 2) void loop_attn_dec_kernel(
     const float *q, const float *r, const float *sink, const unsigned char *kc, const unsigned char *vc,
     const float *table, int h, int kvh, int dr, int ext, int window, int cap, int pos0, int first_kept, int ksplit,
@@ -8599,7 +8652,9 @@ __global__ __launch_bounds__(LT_D_THREADS, 2) void loop_attn_dec_kernel(
     const unsigned gmask = 0xFFu << (tid & 24);  // the 8 lanes of this stream: streams exit the key loop at different trips
     const int dim0 = 32 * blk + 16 * half;
     // Queries as integers: eh/el (even dims of a word, high and low bytes), oh/ol (odd dims).
-    unsigned qeh[3][2], qel[3][2], qoh[3][2], qol[3][2];
+    // MODE 2 keeps the dims in order (word w = dims 4w..4w+3), so only qeh/qel are used, four words each.
+    constexpr int NW = MODE == 2 ? 4 : 2;
+    unsigned qeh[3][NW], qel[3][NW], qoh[3][2], qol[3][2];
     int qsum[3];
     float qsc[3], rr[3][2];
 #pragma unroll
@@ -8626,12 +8681,20 @@ __global__ __launch_bounds__(LT_D_THREADS, 2) void loop_attn_dec_kernel(
             sum += v;
         }
         qsum[a] = sum;
+        if (MODE == 2) {
 #pragma unroll
-        for (int w = 0; w < 2; w++) {
-            qeh[a][w] = lt_pack4(hi[8 * w + 0], hi[8 * w + 2], hi[8 * w + 4], hi[8 * w + 6]);
-            qoh[a][w] = lt_pack4(hi[8 * w + 1], hi[8 * w + 3], hi[8 * w + 5], hi[8 * w + 7]);
-            qel[a][w] = lt_pack4(lo[8 * w + 0], lo[8 * w + 2], lo[8 * w + 4], lo[8 * w + 6]);
-            qol[a][w] = lt_pack4(lo[8 * w + 1], lo[8 * w + 3], lo[8 * w + 5], lo[8 * w + 7]);
+            for (int w = 0; w < NW; w++) {
+                qeh[a][w] = lt_pack4(hi[4 * w + 0], hi[4 * w + 1], hi[4 * w + 2], hi[4 * w + 3]);
+                qel[a][w] = lt_pack4(lo[4 * w + 0], lo[4 * w + 1], lo[4 * w + 2], lo[4 * w + 3]);
+            }
+        } else {
+#pragma unroll
+            for (int w = 0; w < 2; w++) {
+                qeh[a][w] = lt_pack4(hi[8 * w + 0], hi[8 * w + 2], hi[8 * w + 4], hi[8 * w + 6]);
+                qoh[a][w] = lt_pack4(hi[8 * w + 1], hi[8 * w + 3], hi[8 * w + 5], hi[8 * w + 7]);
+                qel[a][w] = lt_pack4(lo[8 * w + 0], lo[8 * w + 2], lo[8 * w + 4], lo[8 * w + 6]);
+                qol[a][w] = lt_pack4(lo[8 * w + 1], lo[8 * w + 3], lo[8 * w + 5], lo[8 * w + 7]);
+            }
         }
         rr[a][0] = r[(size_t)(kh * 3 + a) * dr + 2 * sub];
         rr[a][1] = r[(size_t)(kh * 3 + a) * dr + 2 * sub + 1];
@@ -8656,35 +8719,44 @@ __global__ __launch_bounds__(LT_D_THREADS, 2) void loop_attn_dec_kernel(
 #pragma unroll
         for (int i = 0; i < 16; i++) acc[a][i] = 0.0f;
     }
-    const size_t rowb = (size_t)kvh * 72;
-    const size_t segoff = (size_t)kh * 72;
+    constexpr int SEG = MODE == 2 ? LT_Q8H : 72;
+    const size_t rowb = (size_t)kvh * SEG;
+    const size_t segoff = (size_t)kh * SEG;
     LtDecRaw cur, nxt;
     int key = ks + g;
     if (key <= ke) {
         size_t row = (size_t)(key % cap) * rowb + segoff;
-        lt_dec_load(cur, kc + row, vc + row, blk, half);
+        lt_dec_load<MODE>(cur, kc + row, vc + row, blk, half);
     }
     for (; key <= ke; key += LT_D_GROUPS) {
         const int kn = key + LT_D_GROUPS;
         if (kn <= ke) {
             size_t row = (size_t)(kn % cap) * rowb + segoff;
-            lt_dec_load(nxt, kc + row, vc + row, blk, half);
+            lt_dec_load<MODE>(nxt, kc + row, vc + row, blk, half);
         }
-        const unsigned kw[2] = {cur.kd.x, cur.kd.y};
+        const unsigned kw[4] = {cur.kd.x, cur.kd.y, cur.kd2.x, cur.kd2.y};
         float sc[3];
         const float kdsc = __half2float(__ushort_as_half(cur.ks));
 #pragma unroll
         for (int a = 0; a < 3; a++) {
             int ah = 0, al = 0;
+            if (MODE == 2) {
 #pragma unroll
-            for (int w = 0; w < 2; w++) {
-                const unsigned e = kw[w] & 0x0F0F0F0Fu, o = (kw[w] >> 4) & 0x0F0F0F0Fu;
-                ah = __dp4a((int)e, (int)qeh[a][w], ah);
-                ah = __dp4a((int)o, (int)qoh[a][w], ah);
-                al = __dp4a((int)e, (int)qel[a][w], al);
-                al = __dp4a((int)o, (int)qol[a][w], al);
+                for (int w = 0; w < NW; w++) {
+                    ah = __dp4a((int)kw[w], (int)qeh[a][w], ah);
+                    al = __dp4a((int)kw[w], (int)qel[a][w], al);
+                }
+            } else {
+#pragma unroll
+                for (int w = 0; w < 2; w++) {
+                    const unsigned e = kw[w] & 0x0F0F0F0Fu, o = (kw[w] >> 4) & 0x0F0F0F0Fu;
+                    ah = __dp4a((int)e, (int)qeh[a][w], ah);
+                    ah = __dp4a((int)o, (int)qoh[a][w], ah);
+                    al = __dp4a((int)e, (int)qel[a][w], al);
+                    al = __dp4a((int)o, (int)qol[a][w], al);
+                }
             }
-            float s = (float)(ah * 256 + al - 8 * qsum[a]) * (qsc[a] * kdsc);
+            float s = (float)(ah * 256 + al - (MODE == 2 ? 0 : 8 * qsum[a])) * (qsc[a] * kdsc);
             s += __shfl_xor_sync(gmask, s, 1);
             s += __shfl_xor_sync(gmask, s, 2);
             s += __shfl_xor_sync(gmask, s, 4);
@@ -8718,12 +8790,22 @@ __global__ __launch_bounds__(LT_D_THREADS, 2) void loop_attn_dec_kernel(
             l[a] += w;
             wd[a] = w * vdsc;
         }
-        const unsigned v0 = cur.vd.x, v1 = cur.vd.y;
+        if (MODE == 2) {
+            const unsigned vw[4] = {cur.vd.x, cur.vd.y, cur.vd2.x, cur.vd2.y};
 #pragma unroll
-        for (int i = 0; i < 16; i++) {
-            const float x = lt_nib(i < 8 ? v0 : v1, i & 7) - 8.0f;
+            for (int i = 0; i < 16; i++) {
+                const float x = (float)((int)(vw[i >> 2] << (24 - 8 * (i & 3))) >> 24);
 #pragma unroll
-            for (int a = 0; a < 3; a++) acc[a][i] = fmaf(wd[a], x, acc[a][i]);
+                for (int a = 0; a < 3; a++) acc[a][i] = fmaf(wd[a], x, acc[a][i]);
+            }
+        } else {
+            const unsigned v0 = cur.vd.x, v1 = cur.vd.y;
+#pragma unroll
+            for (int i = 0; i < 16; i++) {
+                const float x = lt_nib(i < 8 ? v0 : v1, i & 7) - 8.0f;
+#pragma unroll
+                for (int a = 0; a < 3; a++) acc[a][i] = fmaf(wd[a], x, acc[a][i]);
+            }
         }
         cur = nxt;
     }
@@ -8814,9 +8896,14 @@ static int loop_attn_launch(const float *dq, const float *dr, const float *ds, c
         if (ksplit < 1) ksplit = 1;
         if (dec && loop_grow((void **)&d_loop_part, &c_loop_part, (size_t)h * ksplit * LT_T_PART * 4) == 0) {
             dim3 gs(kvh, ksplit);
-            loop_attn_dec_kernel<<<gs, LT_D_THREADS, 0, g_stream>>>(dq, dr, ds, (const unsigned char *)kc, (const unsigned char *)vc,
-                                                                   table, h, kvh, dr_, ext, window, cap, pos0, first_kept, ksplit, scale,
-                                                                   d_loop_part, dctx);
+            if (q4 == 2)
+                loop_attn_dec_kernel<2><<<gs, LT_D_THREADS, 0, g_stream>>>(dq, dr, ds, (const unsigned char *)kc, (const unsigned char *)vc,
+                                                                          table, h, kvh, dr_, ext, window, cap, pos0, first_kept, ksplit, scale,
+                                                                          d_loop_part, dctx);
+            else
+                loop_attn_dec_kernel<1><<<gs, LT_D_THREADS, 0, g_stream>>>(dq, dr, ds, (const unsigned char *)kc, (const unsigned char *)vc,
+                                                                          table, h, kvh, dr_, ext, window, cap, pos0, first_kept, ksplit, scale,
+                                                                          d_loop_part, dctx);
             if (ksplit > 1) loop_attn_combine_kernel<<<(h * 128 + 255) / 256, 256, 0, g_stream>>>(d_loop_part, 1, h, kvh, ksplit, dctx);
             return cudaGetLastError() == cudaSuccess ? 0 : -6;
         }
@@ -9079,9 +9166,23 @@ __device__ __forceinline__ void ink_q4_store(float v, uint8_t *blk, uint8_t *sc)
     if ((lane & 1) == 0) blk[lane >> 1] = (uint8_t)(q | (nb << 4));
     if (lane == 0) {
         const __half hd = __float2half_rn(d);
-        const unsigned short u = *reinterpret_cast<const unsigned short *>(&hd);
-        sc[0] = (uint8_t)(u & 255);
-        sc[1] = (uint8_t)(u >> 8);
+        *reinterpret_cast<__half *>(sc) = hd;  // one aligned 16-bit store (two byte stores lost the low byte)
+    }
+}
+
+// 8-bit twin of `ink_q4_store`, same numbers as `kv_q8_pack` on the host.
+__device__ __forceinline__ void ink_q8_store(float v, uint8_t *blk, uint8_t *sc) {
+    const int lane = threadIdx.x & 31;
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float d = a / 127.0f;
+    const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+    int q = (int)roundf(v * inv);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    blk[lane] = (uint8_t)(int8_t)q;
+    if (lane == 0) {
+        const __half hd = __float2half_rn(d);
+        *reinterpret_cast<__half *>(sc) = hd;  // one aligned 16-bit store (two byte stores lost the low byte)
     }
 }
 
@@ -9146,7 +9247,10 @@ __global__ void ink_qkv_kernel(InkPrep p, float *q, const float *qscale, float *
         out *= 1.0f / sqrtf(ss / (float)p.hd + p.eps);
     }
     uint8_t *ring = isv ? vring : kring;
-    if (p.q4) {
+    if (p.q4 == 2) {
+        uint8_t *row = ring + (size_t)p.slot * (p.kvh * LT_Q8H);
+        ink_q8_store(out, row + LT_Q8_DATA(i >> 5), row + LT_Q8_SCALE(i >> 5));
+    } else if (p.q4) {
         const int rowb = (c / 32) * 18;
         uint8_t *row = ring + (size_t)p.slot * rowb;
         ink_q4_store(out, row + LT_Q4_DATA(i >> 5), row + LT_Q4_SCALE(i >> 5));
@@ -9594,6 +9698,27 @@ __device__ void pf_q4_pack(const float *x, unsigned char *blk, unsigned char *sc
     *reinterpret_cast<__half *>(sc) = __float2half_rn(d);
 }
 
+__device__ void pf_q8_pack(const float *x, unsigned char *blk, unsigned char *sc) {
+    float amax = 0.f;
+    for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(x[j]));
+    const float d = amax / 127.0f;
+    const float inv = d > 0.f ? 1.0f / d : 0.f;
+    for (int j = 0; j < 32; j++) blk[j] = (unsigned char)(signed char)min(max((int)roundf(x[j] * inv), -127), 127);
+    *reinterpret_cast<__half *>(sc) = __float2half_rn(d);
+}
+
+__global__ void pf_kv_put_q8_kernel(const float *k, const float *v, unsigned char *dk, unsigned char *dv, int n, int kv,
+                                    long slot0, int cap) {
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int nb = kv / 32;
+    if (idx >= (long)n * nb) return;
+    const int t = (int)(idx / nb), b = (int)(idx % nb);
+    const long slot = (slot0 + t) % cap;
+    const long off = slot * (long)(nb / 4) * LT_Q8H;
+    pf_q8_pack(k + (long)t * kv + b * 32, dk + off + LT_Q8_DATA(b), dk + off + LT_Q8_SCALE(b));
+    pf_q8_pack(v + (long)t * kv + b * 32, dv + off + LT_Q8_DATA(b), dv + off + LT_Q8_SCALE(b));
+}
+
 __global__ void pf_kv_put_q4_kernel(const float *k, const float *v, unsigned char *dk, unsigned char *dv, int n, int kv,
                                     long slot0, int cap) {
     const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -9683,7 +9808,25 @@ __global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const 
             int p = k0 + key;
             uint4 kz = make_uint4(0, 0, 0, 0), vz = kz;
             if (p <= pos_last) {
-                if (q4) {
+                if (q4 == 2) {
+                    // 8-bit ring: this thread's eight values are 8 bytes of block c >> 2.
+                    const size_t row = (size_t)(p % cap) * (kvh * LT_Q8H);
+                    const int bb = kh * 4 + (c >> 2);
+                    const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
+                    const float kd = loop_q8_scale(kb, bb), vd = loop_q8_scale(vb, bb);
+                    const uint2 kw = *reinterpret_cast<const uint2 *>(kb + LT_Q8_DATA(bb) + (c & 3) * 8);
+                    const uint2 vw = *reinterpret_cast<const uint2 *>(vb + LT_Q8_DATA(bb) + (c & 3) * 8);
+                    const unsigned kww[2] = {kw.x, kw.y}, vww[2] = {vw.x, vw.y};
+                    __half2 kh2[4], vh2[4];
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const unsigned ku = kww[j >> 1] >> (16 * (j & 1)), vu = vww[j >> 1] >> (16 * (j & 1));
+                        kh2[j] = __floats2half2_rn((float)(signed char)(ku & 255) * kd, (float)(signed char)((ku >> 8) & 255) * kd);
+                        vh2[j] = __floats2half2_rn((float)(signed char)(vu & 255) * vd, (float)(signed char)((vu >> 8) & 255) * vd);
+                    }
+                    kz = *reinterpret_cast<uint4 *>(kh2);
+                    vz = *reinterpret_cast<uint4 *>(vh2);
+                } else if (q4) {
                     // 4-bit ring: 32-value blocks of 16 nibble bytes + f16 scale; this
                     // thread's eight values are four bytes of block c >> 2.
                     const size_t row = (size_t)(p % cap) * (kvh * 4 * LT_Q4B);
@@ -9881,7 +10024,11 @@ int wg_pf_vec(float *x, int n, int nvec, int vlen, const float *scale, float thr
 
 int wg_pf_kv_put(const float *k, const float *v, void *dk, void *dv, int n, int kv, long slot0, int cap, int q4) {
     if (wg_streams() != 0) return -2;
-    if (q4) {
+    if (q4 == 2) {
+        long cnt = (long)n * (kv / 32);
+        pf_kv_put_q8_kernel<<<(unsigned)((cnt + 127) / 128), 128, 0, g_stream>>>(k, v, (unsigned char *)dk,
+                                                                                 (unsigned char *)dv, n, kv, slot0, cap);
+    } else if (q4) {
         long cnt = (long)n * (kv / 32);
         pf_kv_put_q4_kernel<<<(unsigned)((cnt + 127) / 128), 128, 0, g_stream>>>(k, v, (unsigned char *)dk,
                                                                                  (unsigned char *)dv, n, kv, slot0, cap);

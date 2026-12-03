@@ -1127,7 +1127,7 @@ old kernels with a different split (pure fp reorder) print the same 2.102409 to 
 f16 rounding the old kernels applied to the dequantized values, which the new kernel does not (it cannot: `dp4a`).
 `WEAVER_LOOP_ATTN_DEC=0` restores the old kernels (same ring layout). With f16 KV the same 511 tokens score 2.046220:
 decode-mode q4 costs **+2.6%** NLL, not the +0.62% recorded above (that was prefill, where a chunk's own rows attend
-to unquantized values); worth knowing before q4 is made the default under 16k.
+to unquantized values); worth knowing before q4 is made the default under 16k. **Superseded 2026-12-03 (below): the +2.6% included a bug in the decode-step scale store; fixed, it is +1.0%.**
 
 Measured, not kept: a version of the kernel with the 18-byte layout (5 x 2-byte loads, fp32 dot): 0.91 ms at 98k,
 vs 0.52 with the segmented layout and `dp4a` (3.4 for the old kernels). Keys per split barely matters (0.85-0.94 ms
@@ -1138,6 +1138,65 @@ loop at different trips (the group mask fixes it; the long-span test caught it).
 Left: the full layers are at 80% of the bandwidth floor (4.2 of 5.6 ms); a head-major ring ([head][slot]) would
 make each 72-byte read part of a longer stream; the prefill attention kernels still read the same bytes with
 byte loads (not on the decode path); the expert side is the remaining ~36 ms.
+
+#### Inkling 8-bit KV ring, and the q4 store bug it found (2026-12-03)
+
+`WEAVER_LOOP_KV=f16|q8|q4` selects the card's KV ring (`WEAVER_LOOP_KV_Q4=1/0` still works as q4/f16; the default policy is
+unchanged: q4 above 16k of context, f16 below). q8 = per head per token 128 int8 values then 4 f16 scales (`d = max|v| / 127`
+per 32 values, symmetric, -127..127), 136 bytes a head (8-byte aligned; 1088 a row against 576 for q4 and 2048 for f16).
+Writers: host `kv_q8_pack`, decode store `ink_q8_store`, prefill `pf_q8_pack`. Readers: the streaming decode kernel
+(`loop_attn_dec_kernel<2>`: `dp4a` on the int8 K directly, same 16-bit query split, a lane's 16 values are two 64-bit loads),
+the tensor-core prefill attention, and the tiled / split / one-warp kernels (so `WEAVER_LOOP_ATTN_DEC=0` and prefill fallbacks
+work). The ring mode is an int (0 f16, 1 q4, 2 q8) through `device_kv_bytes`, `AppState::kvq` and the kernels' `q4` argument.
+New tests: `device_attention_q8_matches_host`, `device_attention_q8_long_span`, `kv_q8_round_trip`, `ink_qkv_store_matches_f16`.
+
+**The bug.** The first q8 NLL was +1.5% against f16 (decode mode), with q4 at +2.6%: an 8-bit ring should not be within 2x
+of a 4-bit one. Prefill with the same ring cost +0.14%, and chunk 1 reproduced the decode number to six digits, so the
+suspect was the decode-step store (`ink_qkv_kernel`), not the format. `ink_qkv_store_matches_f16` (the same raw K and V
+through `ink_qkv` into an f16, a q4 and a q8 ring, compared) found it: **the stored f16 block scale lost its low byte**
+(`0x1f34` read back as `0x1f00`: every scale rounded down to 2 mantissa bits, so each block dequantized 0-6% small). The store
+wrote the scale with two byte stores from `u = *reinterpret_cast<unsigned short *>(&half)`; one 16-bit store (as `pf_q4_pack`
+always did) is exact. I did not isolate the codegen cause (switching to `__half_as_ushort` alone did not change the bytes; adding a
+`printf` did, so it is the compiler's treatment of the byte pair). Both `ink_q4_store` and `ink_q8_store` now store the half
+directly and the test checks every block against the f16 ring within its step (q4 0.0714, q8 0.0043 of the block max).
+Every earlier decode-mode q4 number (the +2.6% / "+0.62% was prefill" above) included this bug; speed was not affected.
+
+**Quality**, decode mode (`--nll --decode`, one row a step, native IQ2_XXS model, same text):
+
+| KV | 511 tokens | vs f16 | 8190 tokens (8k) | vs f16 |
+|---|---|---|---|---|
+| f16 | 2.046220 | | 1.988021 | |
+| q8 | **2.045467** | -0.04% | **1.988896** | **+0.04%** |
+| q4 (fixed) | 2.067037 | +1.0% | 2.000889 | +0.65% |
+| q4 (before the fix) | 2.098904 | +2.6% | | |
+
+q8 is within 0.05% of f16 at both lengths (target 0.2%). q4 with the fix is +1.0% / +0.65%. (Prefill-mode, where a chunk's own
+rows attend to unquantized values, reads +0.14% for q8 and +0.62% for q4 at 511 tokens; those figures were not affected by
+the bug, which is only in the decode-step store.)
+
+**Speed**, interleaved A/B in one session (the probe runs alternate q4, q8, f16 per round, two rounds, 64 generated tokens
+each after one prefill; the two rounds agree to 0.1 tok/s; `WEAVER_DEVSTEP_PROF=1` for the attention stage):
+
+| context | KV | decode tok/s | expert slots | attention ms/token | prefill tok/s |
+|---|---|---|---|---|---|
+| 32768 | f16 | 19.5 | 2184 | 16.6 | 561-566 |
+| 32768 | q8 | 26.5 | 2406 | 4.08 | 561-564 |
+| 32768 | q4 | **28.6** | 2593 | 2.69 | 571-572 |
+| 98304 | q8 | 22.0 | 1936 | 9.02 | 465 |
+| 98304 | q4 | **25.5** | 2345 | 5.44 | 472-473 |
+
+q8 against q4: -7% decode at 32k, -14% at 98k (attention reads twice the bytes: 9.0 against 5.4 ms at 98k; the kernel is
+at the same fraction of the card's bandwidth, and q8's 0.85 GB larger ring (state 1806 against 958 MiB) also costs 400 expert slots, hit rate 0.928 against
+0.932). q8 is **+36% over f16 at 32k** (f16 at 98k was not run; the notes above have 64k f16 at 10.1 tok/s with 1375 slots).
+
+**Reach with q8**: ctx 130560 loads and decodes after a real 129000-token prefill: prefill 300 s (431 tok/s), **19.9 tok/s**
+decode, 1714 expert slots, attention 11.1 ms/token, 7565 of 7808 MiB. ctx 196608 also loads (1241 slots; measured only at 4096
+tokens of depth: 20.0 tok/s, so it is a load result, not a speed result at that depth).
+
+**Recommendation** (the default is untouched): q8 is the near-lossless option and the better choice wherever it fits; q4 only
+buys speed. From 16k to about 100k q8 costs 7-14% decode against q4 and buys 0.04% NLL instead of 0.65-1.0%; against f16 it is
+still +36% at 32k. q8 also loads and runs at 128k (19.9 tok/s), so q4 is only needed past roughly 130k, or to win the last 3 tok/s
+at 98k. Suggested policy if the user agrees: q8 above 16k, q4 only above ~130k (not changed here).
 
 ## v3 — 20 tok/s decode at 100k in agent mode (opened 2026-11-24)
 

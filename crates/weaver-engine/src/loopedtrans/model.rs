@@ -61,8 +61,8 @@ pub struct LoopModel {
     on_gpu: bool,
     /// Round the host KV to f16 (see [`LoopModel::set_host_kv_f16`]).
     host_kv_f16: bool,
-    /// Keep the card's KV ring packed at 4 bits (see [`kv_q4_pack`]).
-    kv_q4: bool,
+    /// The card's KV ring format: 0 f16, 1 4-bit ([`kv_q4_pack`]), 2 8-bit ([`kv_q8_pack`]).
+    kv_mode: u8,
     /// Routed experts cached in VRAM, in their stored encoding.
     gpu_experts: Option<Arc<std::sync::Mutex<GpuExperts>>>,
     filler: Option<cache::Filler>,
@@ -136,6 +136,24 @@ impl Ckpt {
 /// Contexts longer than this use the 4-bit KV ring unless told otherwise.
 pub(crate) const KV_Q4_AUTO_ABOVE: usize = 16384;
 
+/// The device KV ring format for a context of `ctx` tokens: `WEAVER_LOOP_KV=f16|q8|q4`, else the
+/// older `WEAVER_LOOP_KV_Q4=1/0` (q4 / f16), else q4 above [`KV_Q4_AUTO_ABOVE`] and f16 below.
+pub(crate) fn kv_mode_from_env(ctx: usize) -> u8 {
+    if let Ok(v) = std::env::var("WEAVER_LOOP_KV") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "f16" | "16" | "0" => return 0,
+            "q4" | "4" => return 1,
+            "q8" | "8" => return 2,
+            "" | "auto" => {}
+            other => eprintln!("WEAVER_LOOP_KV={other}: expected f16, q8 or q4; using the default"),
+        }
+    }
+    match std::env::var("WEAVER_LOOP_KV_Q4") {
+        Ok(v) => (v != "0") as u8,
+        Err(_) => (ctx > KV_Q4_AUTO_ABOVE) as u8,
+    }
+}
+
 impl LoopModel {
     pub fn load(dir: &Path) -> io::Result<LoopModel> {
         let gpu_on = std::env::var("WEAVER_GPU").map(|v| v != "0").unwrap_or(true);
@@ -149,12 +167,12 @@ impl LoopModel {
 
     /// Bytes of device KV a context of `ctx` tokens takes (K and V per layer
     /// application; window layers hold `window + chunk` rows).
-    pub fn device_kv_bytes(cfg: &LoopConfig, ctx: usize, q4: bool) -> usize {
+    pub fn device_kv_bytes(cfg: &LoopConfig, ctx: usize, kv_mode: u8) -> usize {
         cfg.schedule()
             .iter()
             .map(|&(i, _)| {
                 let (_, kvh, hd) = cfg.geom(i);
-                let row = if q4 { kv_q4_row_bytes(kvh * hd) } else { kvh * hd * 2 };
+                let row = kv_row_bytes(kv_mode, kvh * hd);
                 let cap = if cfg.local[i] { (cfg.window + ATTN_ROWS).min(ctx) } else { ctx };
                 cap * row * 2
             })
@@ -198,7 +216,7 @@ impl LoopModel {
             cfg,
             on_gpu: false,
             host_kv_f16: false,
-            kv_q4: false,
+            kv_mode: 0,
             gpu_experts: None,
             filler: None,
             prefetch: None,
@@ -213,10 +231,7 @@ impl LoopModel {
             // what fits 64k-128k beside the experts on an 8 GB card and is +30%
             // decode at 16k, for +0.46% NLL at 8k (+0.62% at 511 tokens). Short
             // contexts keep the f16 KV. WEAVER_LOOP_KV_Q4=1/0 forces either way.
-            m.kv_q4 = match std::env::var("WEAVER_LOOP_KV_Q4") {
-                Ok(v) => v != "0",
-                Err(_) => ctx > KV_Q4_AUTO_ABOVE,
-            };
+            m.kv_mode = kv_mode_from_env(ctx);
             m.on_gpu = m.upload_to_gpu();
             if let Some(p) = std::env::var("WEAVER_LOOP_ATTN_TILED").ok().and_then(|v| v.parse::<i32>().ok()) {
                 crate::gpu::loop_set_attn_policy(p);
@@ -232,7 +247,7 @@ impl LoopModel {
                     let head = std::env::var("WEAVER_HEAD_BITS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4) == 4;
                     m.shed_dense_to_q4(head);
                 }
-                let kv = if m.gpu_attention() { Self::device_kv_bytes(&m.cfg, ctx, m.kv_q4) } else { 0 };
+                let kv = if m.gpu_attention() { Self::device_kv_bytes(&m.cfg, ctx, m.kv_mode) } else { 0 };
                 // The device-resident step's scratch and histories come out of the pool.
                 #[cfg(cuda)]
                 let kv = kv + if devstep::enabled() { devstep::reserve_bytes(&m.cfg) } else { 0 };
@@ -590,7 +605,7 @@ impl LoopModel {
                     dev_v: 0,
                     dev_tried: false,
                     f16: self.host_kv_f16,
-                    q4: self.kv_q4,
+                    kvq: self.kv_mode,
                     k: Vec::with_capacity(cap.min(4096) * kv),
                     v: Vec::with_capacity(cap.min(4096) * kv),
                     k_hist: vec![0.0; h * kv],
@@ -914,7 +929,7 @@ impl LoopModel {
                 }
                 prof_add(8, tp);
                 let held = app.pushed.min(app.cap);
-                let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.pushed - held, app.q4 as usize];
+                let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.pushed - held, app.kvq as usize];
                 let tk = std::time::Instant::now();
                 let mut done = crate::gpu::loop_attn(qs, rs, ss, app.dev_k, app.dev_v, l.table_dev, m, geom, (hd as f32).powf(-0.5), out);
                 if !done && self.release_experts(512 << 20) {

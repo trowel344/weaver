@@ -1549,11 +1549,11 @@ mod tests {
         for &window in &[None, Some(1024usize)] {
             let cap = total;
             let mut app = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let mut dev = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             assert!(dev.device(kv));
@@ -1612,11 +1612,11 @@ mod tests {
         for &(tiled, window, cap, total, n) in &[(false, Some(16usize), 24usize, 40usize, 5usize), (false, None, 64, 50, 7), (true, Some(16), 24 + 19, 60, 19), (true, None, 200, 150, 37), (true, Some(40), 40 + 33, 120, 33)] {
             crate::gpu::loop_set_attn_tiled(tiled);
             let mut app = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let mut dev = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             assert!(dev.device(kv));
@@ -1679,18 +1679,55 @@ mod tests {
         }
     }
 
+    fn kvpack(mode: u8, x: &[f32], dst: &mut [u8]) {
+        if mode == 2 { kv_q8_pack(x, dst) } else { kv_q4_pack(x, dst) }
+    }
+
+    fn kvunpack(mode: u8, src: &[u8], dst: &mut [f32]) {
+        if mode == 2 { kv_q8_unpack(src, dst) } else { kv_q4_unpack(src, dst) }
+    }
+
+    /// The 8-bit packer: every value within about half a step (`max|v| / 254`, plus the f16 scale) and a 1024-value row is 1088 bytes.
+    #[test]
+    fn kv_q8_round_trip() {
+        let mut seed = 6u64;
+        let kv = 1024;
+        let x: Vec<f32> = (0..kv).map(|_| rnd(&mut seed) * 4.0).collect();
+        let mut p = vec![0u8; kv_row_bytes(2, kv)];
+        kv_q8_pack(&x, &mut p);
+        let mut y = vec![0.0f32; kv];
+        kv_q8_unpack(&p, &mut y);
+        assert_eq!(p.len(), 1088);
+        for b in 0..kv / 32 {
+            let amax = x[b * 32..(b + 1) * 32].iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            for i in b * 32..(b + 1) * 32 {
+                assert!((y[i] - x[i]).abs() <= amax / 200.0 + 1e-5, "value {i}: {} vs {}", y[i], x[i]);
+            }
+        }
+    }
+
     /// The packed ring against the same packed values on the host, then against
     /// the unquantized ones: the first checks nibble addressing and scales, the
     /// second measures what 4 bits cost attention.
     #[test]
     fn device_attention_q4_matches_host() {
+        attention_matches_host(1);
+    }
+
+    #[test]
+    fn device_attention_q8_matches_host() {
+        attention_matches_host(2);
+    }
+
+    fn attention_matches_host(mode: u8) {
+        let name = if mode == 2 { "q8" } else { "q4" };
         if !crate::gpu::init() {
-            eprintln!("SKIP device_attention_q4_matches_host: no GPU");
+            eprintln!("SKIP device_attention_{name}_matches_host: no GPU");
             return;
         }
         let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 1024usize);
         let kv = kvh * hd;
-        let row = kv_q4_row_bytes(kv);
+        let row = kv_row_bytes(mode, kv);
         let mut seed = 13u64;
         // Chunked pushes with the ring wrapped, both row counts, and the
         // one-warp kernel the prefill path takes on a full layer.
@@ -1707,25 +1744,25 @@ mod tests {
             let k: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed) * 3.0).collect();
             let v: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed)).collect();
             let mut dev = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: true,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             assert!(dev.device(kv));
             let mut app = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let mut exact = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let (mut pk, mut pv) = (vec![0u8; total * row], vec![0u8; total * row]);
             let (mut kd, mut vd) = (vec![0.0f32; total * kv], vec![0.0f32; total * kv]);
             for t in 0..total {
-                kv_q4_pack(&k[t * kv..(t + 1) * kv], &mut pk[t * row..(t + 1) * row]);
-                kv_q4_pack(&v[t * kv..(t + 1) * kv], &mut pv[t * row..(t + 1) * row]);
-                kv_q4_unpack(&pk[t * row..(t + 1) * row], &mut kd[t * kv..(t + 1) * kv]);
-                kv_q4_unpack(&pv[t * row..(t + 1) * row], &mut vd[t * kv..(t + 1) * kv]);
+                kvpack(mode, &k[t * kv..(t + 1) * kv], &mut pk[t * row..(t + 1) * row]);
+                kvpack(mode, &v[t * kv..(t + 1) * kv], &mut pv[t * row..(t + 1) * row]);
+                kvunpack(mode, &pk[t * row..(t + 1) * row], &mut kd[t * kv..(t + 1) * kv]);
+                kvunpack(mode, &pv[t * row..(t + 1) * row], &mut vd[t * kv..(t + 1) * kv]);
             }
             let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
             let mut dev_table = Vec::with_capacity(dr * ext);
@@ -1752,7 +1789,7 @@ mod tests {
                 let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, p0, m, (h, kvh, hd));
                 let exact_o = attend_host(window, &table, ext, dr, &exact, &q, &r, &sink, p0, m, (h, kvh, hd));
                 let held = dev.pushed.min(dev.cap);
-                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, p0, dev.pushed - held, 1];
+                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, p0, dev.pushed - held, mode as usize];
                 let mut got = vec![0.0f32; m * h * hd];
                 assert!(crate::gpu::loop_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, m, geom, (hd as f32).powf(-0.5), &mut got));
                 wq = wq.max(worst(&got, &want));
@@ -1761,13 +1798,13 @@ mod tests {
                 p0 += m;
             }
             eprintln!(
-                "q4 attention window={window:?} cap {cap} total {total} n {n} tiled {tiled}: vs packed host {wq:.3e}, vs f32 host {wx:.3e} (signal {sig:.2})",
+                "{name} attention window={window:?} cap {cap} total {total} n {n} tiled {tiled}: vs packed host {wq:.3e}, vs f32 host {wx:.3e} (signal {sig:.2})",
             );
-            assert!(wq < 1e-3, "q4 attention ({window:?} cap {cap} n {n} tiled {tiled}) differs from the packed host by {wq}");
+            assert!(wq < 1e-3, "{name} attention ({window:?} cap {cap} n {n} tiled {tiled}) differs from the packed host by {wq}");
             // Uniform random K over +-3 makes the logits harsher than the
             // model's L2-clipped ones, so this is a ceiling, not the quality
             // number: PPL on real text decides that.
-            assert!(wx / sig.max(1e-6) < 0.25, "q4 attention ({window:?} cap {cap} n {n} tiled {tiled}) is {:.1}% off the f32 host", 100.0 * wx / sig.max(1e-6));
+            assert!(wx / sig.max(1e-6) < 0.25, "{name} attention ({window:?} cap {cap} n {n} tiled {tiled}) is {:.1}% off the f32 host", 100.0 * wx / sig.max(1e-6));
             crate::gpu::free_ptr(tdev);
         }
         crate::gpu::loop_set_attn_tiled(true);
@@ -1779,8 +1816,18 @@ mod tests {
     /// values on the host.
     #[test]
     fn device_attention_q4_long_span() {
+        attention_long_span(1);
+    }
+
+    #[test]
+    fn device_attention_q8_long_span() {
+        attention_long_span(2);
+    }
+
+    fn attention_long_span(mode: u8) {
+        let name = if mode == 2 { "q8" } else { "q4" };
         if !crate::gpu::init() {
-            eprintln!("SKIP device_attention_q4_long_span: no GPU");
+            eprintln!("SKIP device_attention_{name}_long_span: no GPU");
             return;
         }
         let (h, kvh, hd, dr, ext) = (24usize, 8usize, 128usize, 16usize, 1024usize);
@@ -1788,18 +1835,18 @@ mod tests {
         let mut seed = 29u64;
         for &(window, cap, total) in &[(None, 100_000usize, 100_000usize), (Some(1024usize), 2048, 100_000), (None, 70_000, 100_000)] {
             let mut dev = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: true,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             if !dev.device(kv) {
-                eprintln!("SKIP device_attention_q4_long_span: no room for the ring");
+                eprintln!("SKIP device_attention_{name}_long_span: no room for the ring");
                 return;
             }
             let mut app = AppState {
-                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, q4: false,
+                cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0,
                 k: Vec::new(), v: Vec::new(), k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
-            let row = kv_q4_row_bytes(kv);
+            let row = kv_row_bytes(mode, kv);
             let chunk = 500usize;
             let (mut pk, mut pv) = (vec![0u8; row], vec![0u8; row]);
             let (mut kd, mut vd) = (vec![0.0f32; kv], vec![0.0f32; kv]);
@@ -1809,10 +1856,10 @@ mod tests {
                 let k: Vec<f32> = (0..m * kv).map(|_| rnd(&mut seed) * 2.0).collect();
                 let v: Vec<f32> = (0..m * kv).map(|_| rnd(&mut seed)).collect();
                 for t in 0..m {
-                    kv_q4_pack(&k[t * kv..(t + 1) * kv], &mut pk);
-                    kv_q4_pack(&v[t * kv..(t + 1) * kv], &mut pv);
-                    kv_q4_unpack(&pk, &mut kd);
-                    kv_q4_unpack(&pv, &mut vd);
+                    kvpack(mode, &k[t * kv..(t + 1) * kv], &mut pk);
+                    kvpack(mode, &v[t * kv..(t + 1) * kv], &mut pv);
+                    kvunpack(mode, &pk, &mut kd);
+                    kvunpack(mode, &pv, &mut vd);
                     app.push(&kd, &vd, kv);
                 }
                 assert!(dev.push_device(&k, &v, kv, m));
@@ -1835,14 +1882,14 @@ mod tests {
                 let r: Vec<f32> = (0..h * dr).map(|_| rnd(&mut seed)).collect();
                 let sink: Vec<f32> = (0..h).map(|_| rnd(&mut seed) * 4.0).collect();
                 let want = attend_host(window, &table, ext, dr, &app, &q, &r, &sink, total - 1, 1, (h, kvh, hd));
-                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, total - 1, dev.pushed - held, 1];
+                let geom = [h, kvh, hd, dr, ext, window.unwrap_or(0), cap, total - 1, dev.pushed - held, mode as usize];
                 let mut got = vec![0.0f32; h * hd];
                 assert!(crate::gpu::loop_attn(&q, &r, &sink, dev.dev_k, dev.dev_v, tdev, 1, geom, (hd as f32).powf(-0.5), &mut got));
                 worst = worst.max(got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max));
                 sig = sig.max(want.iter().fold(0.0f32, |a, &x| a.max(x.abs())));
             }
-            eprintln!("q4 long span window={window:?} cap {cap} total {total}: worst |delta| {worst:.3e} (signal {sig:.3})");
-            assert!(worst < 1e-4 + 1e-3 * sig, "q4 decode attention ({window:?} cap {cap}) differs from the packed host by {worst}");
+            eprintln!("{name} long span window={window:?} cap {cap} total {total}: worst |delta| {worst:.3e} (signal {sig:.3})");
+            assert!(worst < 1e-4 + 1e-3 * sig, "{name} decode attention ({window:?} cap {cap}) differs from the packed host by {worst}");
             crate::gpu::free_ptr(tdev);
         }
     }

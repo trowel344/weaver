@@ -19,6 +19,56 @@ pub(crate) fn kv_q4_row_bytes(kv: usize) -> usize {
     (kv / 32) * 18
 }
 
+/// Bytes of an 8-bit KV row (`kv` values, whole heads of 128): per head 128 int8 values then the
+/// 4 f16 scales of its 32-value blocks, 136 bytes.
+#[allow(dead_code)]
+pub(crate) fn kv_q8_row_bytes(kv: usize) -> usize {
+    debug_assert!(kv % 128 == 0);
+    (kv / 128) * 136
+}
+
+/// Bytes of one device KV row of `kv` values in ring mode `mode` (0 f16, 1 4-bit, 2 8-bit).
+pub(crate) fn kv_row_bytes(mode: u8, kv: usize) -> usize {
+    match mode {
+        1 => kv_q4_row_bytes(kv),
+        2 => kv_q8_row_bytes(kv),
+        _ => kv * 2,
+    }
+}
+
+/// Where block `b` of an 8-bit row keeps its 32 int8 values and its f16 scale.
+pub(crate) fn kv_q8_at(b: usize) -> (usize, usize) {
+    ((b / 4) * 136 + (b % 4) * 32, (b / 4) * 136 + 128 + (b % 4) * 2)
+}
+
+/// Pack one KV row into 8-bit blocks: `value = q * d`, `d = max|v| / 127`, `q` in -127..=127, the
+/// f16 scale stored per [`kv_q8_at`]. Same numbers on the card.
+pub(crate) fn kv_q8_pack(src: &[f32], dst: &mut [u8]) {
+    debug_assert!(src.len() % 128 == 0);
+    for (b, x) in src.chunks_exact(32).enumerate() {
+        let amax = x.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let d = amax / 127.0;
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        let (o, so) = kv_q8_at(b);
+        for j in 0..32 {
+            dst[o + j] = (((x[j] * inv).round() as i32).clamp(-127, 127) as i8) as u8;
+        }
+        dst[so..so + 2].copy_from_slice(&crate::math::f32_to_f16(d).to_le_bytes());
+    }
+}
+
+/// [`kv_q8_pack`]'s inverse (tests).
+#[cfg(test)]
+pub(crate) fn kv_q8_unpack(src: &[u8], dst: &mut [f32]) {
+    for (b, x) in dst.chunks_exact_mut(32).enumerate() {
+        let (o, so) = kv_q8_at(b);
+        let d = crate::math::f16_to_f32(u16::from_le_bytes([src[so], src[so + 1]]));
+        for j in 0..32 {
+            x[j] = (src[o + j] as i8) as f32 * d;
+        }
+    }
+}
+
 /// Where block `b` of a packed row keeps its 16 nibble bytes and its f16 scale: a
 /// head's four blocks form a 72-byte segment of 4 x 16 nibble bytes and then the
 /// 4 scales, so the card reads a lane's bytes with aligned 64-bit loads.
@@ -66,8 +116,8 @@ pub struct AppState {
     pub(crate) dev_tried: bool,
     /// Host KV rounded to f16, as the card stores it (for like-for-like checks).
     pub(crate) f16: bool,
-    /// The card's rings are 4-bit packed, not f16.
-    pub(crate) q4: bool,
+    /// The card's ring format: 0 f16, 1 4-bit packed, 2 8-bit packed.
+    pub(crate) kvq: u8,
     pub(crate) k: Vec<f32>,
     pub(crate) v: Vec<f32>,
     pub(crate) k_hist: Vec<f32>,
@@ -106,7 +156,7 @@ impl AppState {
         if !self.dev_tried {
             self.dev_tried = true;
             if self.pushed == 0 {
-                let bytes = self.cap * if self.q4 { kv_q4_row_bytes(kv) } else { kv * 2 };
+                let bytes = self.cap * kv_row_bytes(self.kvq, kv);
                 let k = crate::gpu::alloc(bytes);
                 let v = crate::gpu::alloc(bytes);
                 match (k, v) {
@@ -126,12 +176,13 @@ impl AppState {
 
     /// Append `n` rows to the device rings, split at the wrap.
     pub(crate) fn push_device(&mut self, k: &[f32], v: &[f32], kv: usize, n: usize) -> bool {
-        let (kb, vb, row) = if self.q4 {
-            let row = kv_q4_row_bytes(kv);
+        let (kb, vb, row) = if self.kvq != 0 {
+            let row = kv_row_bytes(self.kvq, kv);
+            let pack = if self.kvq == 2 { kv_q8_pack } else { kv_q4_pack };
             let (mut kb, mut vb) = (vec![0u8; n * row], vec![0u8; n * row]);
             for i in 0..n {
-                kv_q4_pack(&k[i * kv..(i + 1) * kv], &mut kb[i * row..(i + 1) * row]);
-                kv_q4_pack(&v[i * kv..(i + 1) * kv], &mut vb[i * row..(i + 1) * row]);
+                pack(&k[i * kv..(i + 1) * kv], &mut kb[i * row..(i + 1) * row]);
+                pack(&v[i * kv..(i + 1) * kv], &mut vb[i * row..(i + 1) * row]);
             }
             (kb, vb, row)
         } else {
@@ -207,7 +258,7 @@ impl LoopState {
             .iter()
             .map(|a| {
                 let kv = a.k_hist.len() / 3;
-                let row = if a.q4 { kv_q4_row_bytes(kv) } else { kv * 2 };
+                let row = kv_row_bytes(a.kvq, kv);
                 let dev = if a.dev_k != 0 { 2 * a.pushed.min(a.cap) * row } else { 0 };
                 dev + 4 * (a.k.len() + a.v.len() + a.k_hist.len() + a.v_hist.len() + a.attn_hist.len() + a.mlp_hist.len())
             })
