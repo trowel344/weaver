@@ -1557,6 +1557,56 @@ GEMM throughput; and steady anonymous RSS is ~4.2 GB (2 GB bf16 embedding + the
 host KV planned for 131k), with the long prefill's transient pushing MemAvailable to
 1.57 GB. Both are the next work on this model.
 
+### 2026-12-03: Inkling native expert decode kernels, 3x faster (98k: 19.3 -> 37.6 tok/s, expert stage 33.7 -> 9.2 ms)
+
+Why the old kernel (`nat_gemv_kernel`) took ~19 ms a token against a ~3.2 ms bandwidth floor: it spent about 60
+instructions a weight. Every lane read its block's fields with unaligned byte loads (10 load instructions per 8
+weights), looked a sign table up per group, converted every byte with `I2F` (quarter rate), multiplied the scale in
+per weight, and held four rows of state. Measured per call (8 experts, real expert shapes, random weights, cycled
+through 16 sets so the L2 never holds them; `bench/nat_gemv_bench.cu`, which includes the engine's .cu): IQ2_XXS /
+IQ2_XS / IQ2_S 357 us each (30-38 GB/s), IQ1_S 102, Q2_0 47, NVFP4 115.
+
+New `nat2_gemv_kernel` (types 16, 17, 22, 19, 42, 40; every other type keeps the old kernel):
+a lane owns a 32-value unit (16 for NVFP4, 64 for Q2_0) and reads its bytes with a few 16-bit loads, 8 lanes share a
+row, each lane does four rows with one read of x; x is staged once per block in shared memory (XOR-swizzled float4
+slots); bytes become floats with `PRMT` + the 2^23 trick and signs are applied four at a time
+(`(g ^ m) + (m & 0x01010101)` with a byte mask from a shared table); the scale multiplies a unit's partial sum once;
+the activation (`loop_act_kernel`) is folded into the w2 kernel's input staging (one launch fewer). Q2_0 is decoded
+with `PRMT` too (x staged transposed so the decoded fields are contiguous).
+
+| per call, 8 experts | old us | new us | new GB/s |
+|---|---|---|---|
+| IQ1_S w13 | 108 | 55 | 152 |
+| IQ2_XXS w13 | 398 | 66 | 165 |
+| IQ2_XS w13 | 397 | 74 | 166 |
+| IQ2_S w13 | 397 | 72 | 188 |
+| Q2_0 w2 | 50 | 42 | 140 |
+| NVFP4 w2 | 114 | 59 | 203 |
+
+(streaming-read ceiling on this card from the same bench: 249 GB/s.) The ablation that located the remaining time:
+IQ2_XXS 71 us -> 56 without the x reads, 52 without the table lookups, 48 with no global loads at all: the kernel
+is instruction/LSU-bound a little above the DRAM time, so the next step would be fewer instructions a weight, not more
+bytes in flight. Did not help: rows per warp 1/2/4 for the lane (RR 4 chosen, 2-4 within 3%), `__launch_bounds__`
+min-blocks 3/4/5 (no change), block size, a lookup-table decode for Q2_0 (62 us; the PRMT decode is 42).
+
+End to end, interleaved A/B on one binary (`WEAVER_NAT_OLD=1` selects the old kernel and the separate act launch),
+on top of the merged attention rewrite (45febc6), `loopedtrans_probe`, 64 tokens:
+
+| context | old tok/s | new tok/s | expert stage old -> new |
+|---|---|---|---|
+| 4k | 23.6 | 33.8 | 20.9 -> 8.1 ms |
+| 16k (2 runs each) | 28.0, 28.3 | 45.0, 45.1 | 21.6, 21.3 -> 8.4, 8.3 ms |
+| 98k | 19.3 | 37.6 | 33.7 -> 9.2 ms |
+
+(the expert stage here includes misses and conv, so it is a bit above the kernels alone; the kernels sum to about
+5.5 ms of GPU time a token from the microbench.) Correctness: native tests pass at their tolerances (relative error
+against the host decoders 4e-7 .. 7e-7 on every type, 1e-4 allowed). NLL, 512 tokens decode mode: 2.046220 -> 2.045714
+(-0.025%, inside the 0.05% allowed; the scale now multiplies per unit, so the order of float additions changed).
+Greedy text: identical at 4k; at 16k it takes a different but equally good branch at the 17th token (a near-tie).
+Not done: fusing the 8-expert sum into the w2 kernel (needs atomics or a second pass; the sum launch is about 3 us),
+tensor-core decode (weights as fp16 fragments, x as hi+lo fp16 pair), which is the route to fewer instructions a
+weight without losing the 1e-4.
+
 ### 2026-12-02: Inkling expert path at 98k - proactive RAM tier, copy-ahead, post-prefill slots (12.3 -> 15.0 tok/s)
 
 Profile at 98k before: expert stage 36 ms of 81.6; host MoE 16.8 ms, 11 of it disk reads. Causes found:
