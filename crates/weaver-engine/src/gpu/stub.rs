@@ -692,7 +692,7 @@ pub fn pf_conv(_x: u64, _h: u64, _w: u64, _g: u64, _c: usize, _wd: usize, _hd: u
 #[allow(clippy::too_many_arguments)]
 pub fn pf_vec(_x: u64, _n: usize, _nv: usize, _vl: usize, _s: u64, _t: f32, _m: i32, _tau: bool, _p0: usize, _la: f32, _lf: f32, _e: f32) -> bool { false }
 #[allow(clippy::too_many_arguments)]
-pub fn pf_kv_put(_k: u64, _v: u64, _dk: u64, _dv: u64, _n: usize, _kv: usize, _s: usize, _c: usize, _q4: bool) -> bool { false }
+pub fn pf_kv_put(_k: u64, _v: u64, _dk: u64, _dv: u64, _n: usize, _kv: usize, _s: usize, _c: usize, _q4: u8) -> bool { false }
 pub fn pf_xprep(_x: u64, _n: usize, _c: usize) -> bool { false }
 pub fn pf_gemm(_w: &[u16], _r: usize, _c: usize, _n: usize, _o: u64) -> bool { false }
 pub fn pf_has(_w: &[u16], _r: usize, _c: usize) -> bool { false }

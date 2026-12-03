@@ -649,7 +649,7 @@ impl DevDecode {
             dr,
             width: w,
             dynamic: dl.proj_k.is_some(),
-            q4: app.q4,
+            q4: app.kvq,
             value_norm: c.value_norm,
             qk_clip: c.qk_clip,
             rel_clip: c.rel_clip,
@@ -667,7 +667,7 @@ impl DevDecode {
 
         // 4. Attention over the ring, the sigmoid gate, the output projection.
         let held = app.pushed.min(app.cap);
-        let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, pos, app.pushed - held, app.q4 as usize];
+        let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, pos, app.pushed - held, app.kvq as usize];
         let scale = (hd as f32).powf(-0.5);
         let mut done = dev::ink_attn(b.q, b.r, b.sink, app.dev_k, app.dev_v, l.table_dev, geom, scale, b.ctx);
         if !done {
@@ -906,6 +906,74 @@ mod tests {
         m.set_devstep(true);
         let b = m.step(&mut sa, ids[0], true).unwrap().unwrap();
         assert!(worst(&a, &b) <= 5e-2, "{family}: mixed host/device continuation diverged");
+    }
+
+    /// The decode-step KV store against the f16 ring it replaces: the same raw K and V through
+    /// `ink_qkv` into an f16, a 4-bit and an 8-bit ring must hold the same values to within the
+    /// format's step.
+    #[test]
+    fn ink_qkv_store_matches_f16() {
+        if !crate::gpu::init() {
+            eprintln!("SKIP ink_qkv_store_matches_f16: no GPU");
+            return;
+        }
+        let (h, kvh, hd, dr) = (24usize, 8usize, 128usize, 16usize);
+        let kv = kvh * hd;
+        let mut seed = 77u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let up = |v: &[f32]| {
+            let p = crate::gpu::alloc(v.len() * 4).unwrap();
+            assert!(crate::gpu::copy_in(p, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()));
+            p
+        };
+        let ones = |n: usize| up(&vec![1.0f32; n]);
+        let q = up(&(0..h * hd).map(|_| rnd()).collect::<Vec<_>>());
+        let r = up(&(0..h * dr).map(|_| rnd()).collect::<Vec<_>>());
+        let kraw = up(&(0..kv).map(|_| rnd() * 3.0).collect::<Vec<_>>());
+        let vraw = up(&(0..kv).map(|_| rnd()).collect::<Vec<_>>());
+        let (qs, rs) = (ones(h * hd), ones(h * dr));
+        let (kw, vw) = (up(&vec![0.5f32; kv]), up(&vec![0.5f32; kv]));
+        let (genk, genv) = (up(&vec![0.0f32; kvh * 2]), up(&vec![0.0f32; kvh * 2]));
+        let dummy = up(&vec![0.0f32; 4 * kv]);
+        let rows: Vec<(u8, usize)> = vec![(0, kv * 2), (1, kv_row_bytes(1, kv)), (2, kv_row_bytes(2, kv))];
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for &(mode, row) in &rows {
+            let (kr, vr) = (crate::gpu::alloc(3 * row).unwrap(), crate::gpu::alloc(3 * row).unwrap());
+            let prep = InkQkv { h, kvh, hd, dr, width: 1, dynamic: false, q4: mode, value_norm: true, qk_clip: 6.0, rel_clip: 6.0, tau: 1.0, eps: 1e-6, slot: 1, cap: 3 };
+            assert!(dev::ink_qkv(&prep, q, qs, r, rs, kraw, vraw, genk, genv, kw, vw, dummy, dummy, kr, vr));
+            assert!(dev::sync());
+            let (mut kb, mut vb) = (vec![0u8; 3 * row], vec![0u8; 3 * row]);
+            assert!(crate::gpu::copy_out(&mut kb, kr) && crate::gpu::copy_out(&mut vb, vr));
+            out.push((kb[row..2 * row].to_vec(), vb[row..2 * row].to_vec()));
+        }
+        let f16s = |b: &[u8]| -> Vec<f32> { b.chunks_exact(2).map(|c| crate::math::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
+        let (k0, v0) = (f16s(&out[0].0), f16s(&out[0].1));
+        let mut bad_modes = 0;
+        for (mi, step) in [(1usize, 1.0 / 14.0f32), (2, 1.0 / 250.0)] {
+            let (mut kd, mut vd) = (vec![0.0f32; kv], vec![0.0f32; kv]);
+            if mi == 1 {
+                kv_q4_unpack(&out[1].0, &mut kd);
+                kv_q4_unpack(&out[1].1, &mut vd);
+            } else {
+                kv_q8_unpack(&out[2].0, &mut kd);
+                kv_q8_unpack(&out[2].1, &mut vd);
+            }
+            for (name, a, b) in [("K", &kd, &k0), ("V", &vd, &v0)] {
+                let mut worst = 0.0f32;
+                for blk in 0..kv / 32 {
+                    let amax = b[blk * 32..(blk + 1) * 32].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                    for i in blk * 32..(blk + 1) * 32 {
+                        worst = worst.max((a[i] - b[i]).abs() / amax.max(1e-6));
+                    }
+                }
+                eprintln!("ink_qkv mode {mi} {name}: worst error {worst:.4} of the block max (step bound {step:.4})");
+                bad_modes += (worst > step * 1.2) as usize;
+            }
+        }
+        assert_eq!(bad_modes, 0, "a packed ring differs from the f16 ring by more than its step");
     }
 
     #[test]

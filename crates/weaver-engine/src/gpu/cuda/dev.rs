@@ -559,7 +559,7 @@ pub struct InkQkv {
     pub dr: usize,
     pub width: usize,
     pub dynamic: bool,
-    pub q4: bool,
+    pub q4: u8,
     pub value_norm: bool,
     pub qk_clip: f32,
     pub rel_clip: f32,

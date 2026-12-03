@@ -648,10 +648,10 @@ impl LoopModel {
         let mut t0 = 0;
         while t0 < n {
             let m = ATTN_ROWS.min(n - t0);
-            ok(crate::gpu::pf_kv_put(off(&k, t0 * kv), off(&v, t0 * kv), app.dev_k, app.dev_v, m, kv, app.pushed % app.cap, app.cap, app.q4), "kv write")?;
+            ok(crate::gpu::pf_kv_put(off(&k, t0 * kv), off(&v, t0 * kv), app.dev_k, app.dev_v, m, kv, app.pushed % app.cap, app.cap, app.kvq), "kv write")?;
             app.pushed += m;
             let held = app.pushed.min(app.cap);
-            let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.pushed - held, app.q4 as usize];
+            let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.pushed - held, app.kvq as usize];
             ok(
                 crate::gpu::pf_attn(off(&q, t0 * h * hd), off(&r, t0 * h * dr), off(&sink, t0 * h), app.dev_k, app.dev_v, l.table_dev, m, geom, (hd as f32).powf(-0.5), off(&ctx, t0 * h * hd)),
                 "attention",
