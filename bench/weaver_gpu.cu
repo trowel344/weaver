@@ -24,6 +24,7 @@
 // Built by crates/weaver-engine/build.rs; no crates, no cudarc.
 
 #include <mutex>
+#include <vector>
 #include <cuda_runtime.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -8127,16 +8128,21 @@ __device__ __forceinline__ float loop_warp_allsum(float v) {
 // the same shared-memory halves they always used, so only the loads changed.
 // The host path is untouched; only the device ring is packed.
 #define LT_Q4B 18
+// A head's four blocks sit as a 72-byte segment: 4 x 16 nibble bytes, then the 4 f16
+// scales, so a lane's 8 data bytes are one aligned 64-bit load (the 18-byte interleave
+// made every load 2-byte aligned, 3x the load instructions on the decode kernel).
+// Block `b` of a row (head b / 4): data at `LT_Q4_DATA(b)`, scale at `LT_Q4_SCALE(b)`.
+#define LT_Q4_DATA(b) ((((b) >> 2) * 72) + ((b) & 3) * 16)
+#define LT_Q4_SCALE(b) ((((b) >> 2) * 72) + 64 + ((b) & 3) * 2)
 
-__device__ __forceinline__ float loop_q4_scale(const unsigned char *blk) {
-    return __half2float(*reinterpret_cast<const __half *>(blk + 16));
+__device__ __forceinline__ float loop_q4_scale(const unsigned char *row, int b) {
+    return __half2float(*reinterpret_cast<const __half *>(row + LT_Q4_SCALE(b)));
 }
 
-// Four consecutive values starting at byte `j` of the block (`blk` is the
-// block's base: the scale lives at +16 whatever `j` is).
-__device__ __forceinline__ void loop_q4_quad(const unsigned char *blk, int j, float *o) {
-    unsigned char b0 = blk[j], b1 = blk[j + 1];
-    float d = loop_q4_scale(blk);
+// Four consecutive values starting at byte `j` of block `b` of the row.
+__device__ __forceinline__ void loop_q4_quad(const unsigned char *row, int b, int j, float *o) {
+    unsigned char b0 = row[LT_Q4_DATA(b) + j], b1 = row[LT_Q4_DATA(b) + j + 1];
+    float d = loop_q4_scale(row, b);
     o[0] = ((b0 & 15) - 8) * d;
     o[1] = ((b0 >> 4) - 8) * d;
     o[2] = ((b1 & 15) - 8) * d;
@@ -8174,14 +8180,14 @@ __global__ void loop_attn_kernel(const float *q, const float *r, const float *si
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     size_t kv = (size_t)kvh * hd;
     const int q4row = kvh * 4 * LT_Q4B;
-    const int q4b = (kh * 4 + (lane >> 3)) * LT_Q4B;
+    const int q4b = kh * 4 + (lane >> 3);
     const int q4j = (lane & 7) * 2;
     for (int p = lo; p <= pos; p++) {
         float kf[4], vf[4];
         if (q4) {
-            size_t row = (size_t)(p % cap) * q4row + q4b;
-            loop_q4_quad((const unsigned char *)kc + row, q4j, kf);
-            loop_q4_quad((const unsigned char *)vc + row, q4j, vf);
+            size_t row = (size_t)(p % cap) * q4row;
+            loop_q4_quad((const unsigned char *)kc + row, q4b, q4j, kf);
+            loop_q4_quad((const unsigned char *)vc + row, q4b, q4j, vf);
         } else {
             size_t row = (size_t)(p % cap) * kv + (size_t)kh * hd + lane * 4;
             float2 ka = __half22float2(reinterpret_cast<const __half2 *>(kc + row)[0]);
@@ -8279,10 +8285,11 @@ __global__ void loop_attn_tiled_kernel(const float *q, const float *r, const flo
             __half2 kz = __float2half2_rn(0.0f), vz = kz;
             if (p <= pos_last) {
                 if (q4) {
-                    size_t row = (size_t)(p % cap) * q4row + (size_t)(kh * 4 + (c2 >> 4)) * LT_Q4B;
+                    size_t row = (size_t)(p % cap) * q4row;
+                    const int bb = kh * 4 + (c2 >> 4);
                     const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
-                    unsigned char kx = kb[c2 & 15], vx = vb[c2 & 15];
-                    float kd = loop_q4_scale(kb), vd = loop_q4_scale(vb);
+                    unsigned char kx = kb[LT_Q4_DATA(bb) + (c2 & 15)], vx = vb[LT_Q4_DATA(bb) + (c2 & 15)];
+                    float kd = loop_q4_scale(kb, bb), vd = loop_q4_scale(vb, bb);
                     kz = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
                     vz = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
                 } else {
@@ -8430,10 +8437,11 @@ __global__ void loop_attn_split_kernel(const float *q, const float *r, const flo
             __half2 kz = __float2half2_rn(0.0f), vz = kz;
             if (p <= ke) {
                 if (q4) {
-                    size_t row = (size_t)(p % cap) * q4row + (size_t)(kh * 4 + (c2 >> 4)) * LT_Q4B;
+                    size_t row = (size_t)(p % cap) * q4row;
+                    const int bb = kh * 4 + (c2 >> 4);
                     const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
-                    unsigned char kx = kb[c2 & 15], vx = vb[c2 & 15];
-                    float kd = loop_q4_scale(kb), vd = loop_q4_scale(vb);
+                    unsigned char kx = kb[LT_Q4_DATA(bb) + (c2 & 15)], vx = vb[LT_Q4_DATA(bb) + (c2 & 15)];
+                    float kd = loop_q4_scale(kb, bb), vd = loop_q4_scale(vb, bb);
                     kz = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
                     vz = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
                 } else {
@@ -8534,11 +8542,247 @@ __global__ void loop_attn_combine_kernel(const float *part, int n, int h, int kv
     ctx[(size_t)p * 128 + d] = l > 0.0f ? acc / l : 0.0f;
 }
 
+// --- Inkling 2 decode attention on 4-bit rings (one row, group 3) ---------------
+//
+// The tiled/split kernels above stage every 32-key tile through shared memory with
+// byte loads and keep three of eight warps busy: 100k of q4 KV took 3.4 ms an
+// application (33 GB/s of 272). This one streams. A block is (KV head, key split);
+// every group of 8 lanes is an independent online-softmax stream over its own keys
+// (key = split start + group + 32 i), lane l owning 16 dims of the head's row (half
+// of a 32-value block, so one scale), all three query heads of the KV head sharing
+// each read. K and V of the next key are in flight while this one is computed, the
+// 8 lanes' dot parts meet with three shuffles, the rescale of the accumulator is
+// skipped unless the running max moves, and the 32 streams merge once at the end
+// into the same (m, l, 128 values) partial the combine kernel above reads.
+#define LT_D_THREADS 256
+#define LT_D_GROUPS (LT_D_THREADS / 8)
+
+__device__ __forceinline__ float lt_nib(unsigned w, int i) {
+    // exact nib as a float: (2^23 + nib) - 2^23
+    return __uint_as_float(((w >> (4 * i)) & 15u) | 0x4B000000u) - 8388608.0f;
+}
+
+__device__ __forceinline__ float lt_dec_emax(float m, float mn) { return mn == -INFINITY ? 0.0f : __expf(m - mn); }
+
+// A head's 72 bytes in a row are 4 x 16 nibble bytes, then the 4 f16 scales, so a lane's
+// 8 data bytes are one aligned 64-bit load and a block's scale one 16-bit load (the
+// 18-byte interleave made every load 2-byte). The K dot runs on dp4a: the query is cut
+// into 16-bit integers (high and low int8 halves, scale max|q| / 32512, so its error is
+// ~1e-5 of the head's largest component), the key's nibbles are the other operand and the
+// -8 offset comes off with the query sum. Streams, merge and partials as above.
+struct LtDecRaw {
+    uint2 kd, vd;
+    unsigned short ks, vs;
+};
+
+__device__ __forceinline__ void lt_dec_load(LtDecRaw &r, const unsigned char *kseg, const unsigned char *vseg, int blk,
+                                             int half) {
+    r.kd = *reinterpret_cast<const uint2 *>(kseg + 16 * blk + 8 * half);
+    r.vd = *reinterpret_cast<const uint2 *>(vseg + 16 * blk + 8 * half);
+    r.ks = *reinterpret_cast<const unsigned short *>(kseg + 64 + 2 * blk);
+    r.vs = *reinterpret_cast<const unsigned short *>(vseg + 64 + 2 * blk);
+}
+
+__device__ __forceinline__ unsigned lt_pack4(int a, int b, int c, int d) {
+    return (unsigned)(a & 255) | ((unsigned)(b & 255) << 8) | ((unsigned)(c & 255) << 16) | ((unsigned)(d & 255) << 24);
+}
+
+__global__ __launch_bounds__(LT_D_THREADS, 2) void loop_attn_dec_kernel(
+    const float *q, const float *r, const float *sink, const unsigned char *kc, const unsigned char *vc,
+    const float *table, int h, int kvh, int dr, int ext, int window, int cap, int pos0, int first_kept, int ksplit,
+    float scale, float *part, float *ctx) {
+    __shared__ float sAcc[LT_D_THREADS / 32][3][128];
+    __shared__ float sM[LT_D_THREADS / 32][3], sL[LT_D_THREADS / 32][3];
+    const int kh = blockIdx.x, sp = blockIdx.y;
+    const int tid = threadIdx.x, sub = tid & 7, g = tid >> 3, warp = tid >> 5;
+    const int blk = sub >> 1, half = sub & 1;
+    const unsigned gmask = 0xFFu << (tid & 24);  // the 8 lanes of this stream: streams exit the key loop at different trips
+    const int dim0 = 32 * blk + 16 * half;
+    // Queries as integers: eh/el (even dims of a word, high and low bytes), oh/ol (odd dims).
+    unsigned qeh[3][2], qel[3][2], qoh[3][2], qol[3][2];
+    int qsum[3];
+    float qsc[3], rr[3][2];
+#pragma unroll
+    for (int a = 0; a < 3; a++) {
+        const float *qp = q + (size_t)(kh * 3 + a) * 128 + dim0;
+        float qf[16], mx = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            qf[i] = qp[i];
+            mx = fmaxf(mx, fabsf(qf[i]));
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+        const float st = mx > 0.0f ? mx / 32512.0f : 1.0f;
+        const float inv = 1.0f / st;
+        qsc[a] = st * scale;
+        int hi[16], lo[16], sum = 0;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const int v = __float2int_rn(qf[i] * inv);
+            hi[i] = (v + 128) >> 8;
+            lo[i] = v - hi[i] * 256;
+            sum += v;
+        }
+        qsum[a] = sum;
+#pragma unroll
+        for (int w = 0; w < 2; w++) {
+            qeh[a][w] = lt_pack4(hi[8 * w + 0], hi[8 * w + 2], hi[8 * w + 4], hi[8 * w + 6]);
+            qoh[a][w] = lt_pack4(hi[8 * w + 1], hi[8 * w + 3], hi[8 * w + 5], hi[8 * w + 7]);
+            qel[a][w] = lt_pack4(lo[8 * w + 0], lo[8 * w + 2], lo[8 * w + 4], lo[8 * w + 6]);
+            qol[a][w] = lt_pack4(lo[8 * w + 1], lo[8 * w + 3], lo[8 * w + 5], lo[8 * w + 7]);
+        }
+        rr[a][0] = r[(size_t)(kh * 3 + a) * dr + 2 * sub];
+        rr[a][1] = r[(size_t)(kh * 3 + a) * dr + 2 * sub + 1];
+    }
+    int klo = window > 0 ? pos0 + 1 - window : 0;
+    if (klo < first_kept) klo = first_kept;
+    if (klo < 0) klo = 0;
+    const int len = pos0 >= klo ? pos0 - klo + 1 : 0;
+    const int chunk = (len + ksplit - 1) / ksplit;
+    const int ks = klo + sp * chunk;
+    const int ke = ks + chunk - 1 < pos0 ? ks + chunk - 1 : pos0;
+    float m[3], l[3], acc[3][16];
+#pragma unroll
+    for (int a = 0; a < 3; a++) {
+        if (sp == 0 && g == 0) {
+            m[a] = sink[kh * 3 + a];
+            l[a] = 1.0f;
+        } else {
+            m[a] = -INFINITY;
+            l[a] = 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < 16; i++) acc[a][i] = 0.0f;
+    }
+    const size_t rowb = (size_t)kvh * 72;
+    const size_t segoff = (size_t)kh * 72;
+    LtDecRaw cur, nxt;
+    int key = ks + g;
+    if (key <= ke) {
+        size_t row = (size_t)(key % cap) * rowb + segoff;
+        lt_dec_load(cur, kc + row, vc + row, blk, half);
+    }
+    for (; key <= ke; key += LT_D_GROUPS) {
+        const int kn = key + LT_D_GROUPS;
+        if (kn <= ke) {
+            size_t row = (size_t)(kn % cap) * rowb + segoff;
+            lt_dec_load(nxt, kc + row, vc + row, blk, half);
+        }
+        const unsigned kw[2] = {cur.kd.x, cur.kd.y};
+        float sc[3];
+        const float kdsc = __half2float(__ushort_as_half(cur.ks));
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+            int ah = 0, al = 0;
+#pragma unroll
+            for (int w = 0; w < 2; w++) {
+                const unsigned e = kw[w] & 0x0F0F0F0Fu, o = (kw[w] >> 4) & 0x0F0F0F0Fu;
+                ah = __dp4a((int)e, (int)qeh[a][w], ah);
+                ah = __dp4a((int)o, (int)qoh[a][w], ah);
+                al = __dp4a((int)e, (int)qel[a][w], al);
+                al = __dp4a((int)o, (int)qol[a][w], al);
+            }
+            float s = (float)(ah * 256 + al - 8 * qsum[a]) * (qsc[a] * kdsc);
+            s += __shfl_xor_sync(gmask, s, 1);
+            s += __shfl_xor_sync(gmask, s, 2);
+            s += __shfl_xor_sync(gmask, s, 4);
+            sc[a] = s;
+        }
+        const int dist = pos0 - key;
+        if (dist < ext) {
+            const float *tb = table + (size_t)dist * dr;
+            const float t0 = tb[2 * sub], t1 = tb[2 * sub + 1];
+#pragma unroll
+            for (int a = 0; a < 3; a++) {
+                float b = rr[a][0] * t0 + rr[a][1] * t1;
+                b += __shfl_xor_sync(gmask, b, 1);
+                b += __shfl_xor_sync(gmask, b, 2);
+                b += __shfl_xor_sync(gmask, b, 4);
+                sc[a] += b;
+            }
+        }
+        float wd[3];
+        const float vdsc = __half2float(__ushort_as_half(cur.vs));
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+            if (sc[a] > m[a]) {
+                const float c = lt_dec_emax(m[a], sc[a]);
+                l[a] *= c;
+#pragma unroll
+                for (int i = 0; i < 16; i++) acc[a][i] *= c;
+                m[a] = sc[a];
+            }
+            const float w = __expf(sc[a] - m[a]);
+            l[a] += w;
+            wd[a] = w * vdsc;
+        }
+        const unsigned v0 = cur.vd.x, v1 = cur.vd.y;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const float x = lt_nib(i < 8 ? v0 : v1, i & 7) - 8.0f;
+#pragma unroll
+            for (int a = 0; a < 3; a++) acc[a][i] = fmaf(wd[a], x, acc[a][i]);
+        }
+        cur = nxt;
+    }
+    __syncwarp();
+#pragma unroll
+    for (int off2 = 8; off2 <= 16; off2 <<= 1) {
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+            const float mo = __shfl_xor_sync(0xffffffffu, m[a], off2), lo = __shfl_xor_sync(0xffffffffu, l[a], off2);
+            const float mn = fmaxf(m[a], mo);
+            const float cs = lt_dec_emax(m[a], mn), co = lt_dec_emax(mo, mn);
+#pragma unroll
+            for (int i = 0; i < 16; i++) acc[a][i] = acc[a][i] * cs + __shfl_xor_sync(0xffffffffu, acc[a][i], off2) * co;
+            l[a] = l[a] * cs + lo * co;
+            m[a] = mn;
+        }
+    }
+    if ((tid & 31) < 8) {
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+#pragma unroll
+            for (int i = 0; i < 16; i++) sAcc[warp][a][dim0 + i] = acc[a][i];
+            if (sub == 0) {
+                sM[warp][a] = m[a];
+                sL[warp][a] = l[a];
+            }
+        }
+    }
+    __syncthreads();
+    for (int t = tid; t < 3 * 128; t += LT_D_THREADS) {
+        const int a = t >> 7, d = t & 127;
+        float mx = -INFINITY;
+        for (int w = 0; w < LT_D_THREADS / 32; w++) mx = fmaxf(mx, sM[w][a]);
+        float lt = 0.0f, at = 0.0f;
+        for (int w = 0; w < LT_D_THREADS / 32; w++) {
+            const float c = lt_dec_emax(sM[w][a], mx);
+            lt += sL[w][a] * c;
+            at += sAcc[w][a][d] * c;
+        }
+        if (ksplit == 1) {  // one split: the sink makes l >= 1, so the merge is a divide; no combine launch
+            ctx[(size_t)(kh * 3 + a) * 128 + d] = at / lt;
+            continue;
+        }
+        float *o = part + ((size_t)(kh * 3 + a) * ksplit + sp) * LT_T_PART;
+        o[2 + d] = at;
+        if (d == 0) {
+            o[0] = mx;
+            o[1] = lt;
+        }
+    }
+}
+
 static int g_loop_attn_tiled = 2;
+static int g_loop_attn_dec = -1;  // streaming decode kernel on 4-bit rings: 1 on (default), 0 off, -1 read the env
 
 extern "C" {
 // 2: key-tiled on window layers (default); 1: everywhere; 0: one warp per (row, head).
 void wg_loop_set_attn_tiled(int on) { g_loop_attn_tiled = on; }
+void wg_loop_set_attn_dec(int on) { g_loop_attn_dec = on; }
 }
 
 static float *d_loop_q = NULL, *d_loop_r = NULL, *d_loop_s = NULL, *d_loop_ctx = NULL, *d_loop_part = NULL;
@@ -8548,6 +8792,35 @@ static int loop_attn_launch(const float *dq, const float *dr, const float *ds, c
                              int n, int h, int kvh, int hd, int dr_, int ext, int window, int cap, int pos0, int first_kept, float scale,
                              float *dctx, int q4) {
     (void)hd;
+    // One decode row on a 4-bit ring: the streaming kernel (any window; `WEAVER_LOOP_ATTN_DEC=0` for the old path).
+    if (q4 && n == 1 && h == kvh * 3 && dr_ == 16 && ext <= 1024) {
+        static int dkeys = 0, dmax = 0;
+        if (g_loop_attn_dec < 0) {
+            const char *e = getenv("WEAVER_LOOP_ATTN_DEC");
+            g_loop_attn_dec = e ? atoi(e) : 1;
+        }
+        const int dec = g_loop_attn_dec;
+        if (!dkeys) {
+            const char *k = getenv("WEAVER_LOOP_ATTN_DEC_KEYS"), *x = getenv("WEAVER_LOOP_ATTN_DEC_MAX");
+            dkeys = k && atoi(k) > 0 ? atoi(k) : 2048;
+            dmax = x && atoi(x) > 0 ? atoi(x) : 128;
+        }
+        int klo = window > 0 ? pos0 + 1 - window : 0;
+        if (klo < first_kept) klo = first_kept;
+        if (klo < 0) klo = 0;
+        int span = pos0 + 1 - klo;
+        int ksplit = (span + dkeys - 1) / dkeys;
+        if (ksplit > dmax) ksplit = dmax;
+        if (ksplit < 1) ksplit = 1;
+        if (dec && loop_grow((void **)&d_loop_part, &c_loop_part, (size_t)h * ksplit * LT_T_PART * 4) == 0) {
+            dim3 gs(kvh, ksplit);
+            loop_attn_dec_kernel<<<gs, LT_D_THREADS, 0, g_stream>>>(dq, dr, ds, (const unsigned char *)kc, (const unsigned char *)vc,
+                                                                   table, h, kvh, dr_, ext, window, cap, pos0, first_kept, ksplit, scale,
+                                                                   d_loop_part, dctx);
+            if (ksplit > 1) loop_attn_combine_kernel<<<(h * 128 + 255) / 256, 256, 0, g_stream>>>(d_loop_part, 1, h, kvh, ksplit, dctx);
+            return cudaGetLastError() == cudaSuccess ? 0 : -6;
+        }
+    }
     // 2 (default): tiled on window layers, and on full layers for a decode-sized
     // row count. During prefill the tiled kernel was slower on full layers at 8k
     // (106 s vs 60 s); at decode it is faster (30.3 vs 35.0 ms a token at 1k,
@@ -8793,8 +9066,8 @@ __global__ void ink_conv_static_kernel(const float *x, float *hist, const float 
 }
 
 // One 4-bit KV block write, same numbers as `kv_q4_pack` on the host. `v` is this
-// lane's value of a 32-value block; `blk` the block's 18 bytes.
-__device__ __forceinline__ void ink_q4_store(float v, uint8_t *blk) {
+// lane's value of a 32-value block; `blk` its 16 nibble bytes, `sc` its f16 scale.
+__device__ __forceinline__ void ink_q4_store(float v, uint8_t *blk, uint8_t *sc) {
     const int lane = threadIdx.x & 31;
     float a = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
@@ -8807,8 +9080,8 @@ __device__ __forceinline__ void ink_q4_store(float v, uint8_t *blk) {
     if (lane == 0) {
         const __half hd = __float2half_rn(d);
         const unsigned short u = *reinterpret_cast<const unsigned short *>(&hd);
-        blk[16] = (uint8_t)(u & 255);
-        blk[17] = (uint8_t)(u >> 8);
+        sc[0] = (uint8_t)(u & 255);
+        sc[1] = (uint8_t)(u >> 8);
     }
 }
 
@@ -8875,7 +9148,8 @@ __global__ void ink_qkv_kernel(InkPrep p, float *q, const float *qscale, float *
     uint8_t *ring = isv ? vring : kring;
     if (p.q4) {
         const int rowb = (c / 32) * 18;
-        ink_q4_store(out, ring + (size_t)p.slot * rowb + (size_t)(i >> 5) * 18);
+        uint8_t *row = ring + (size_t)p.slot * rowb;
+        ink_q4_store(out, row + LT_Q4_DATA(i >> 5), row + LT_Q4_SCALE(i >> 5));
     } else {
         ((__half *)ring)[(size_t)p.slot * c + i] = __float2half_rn(out);
     }
@@ -8989,7 +9263,38 @@ int wg_ink_attn(const float *q, const float *r, const float *sink, const void *k
                float *ctx, int q4) {
     if (hd != 128 || ext > LT_PROF || h % kvh != 0) return -2;
     if (wg_streams() != 0) return -6;
-    return loop_attn_launch(q, r, sink, kc, vc, table, 1, h, kvh, hd, dr, ext, window, cap, pos0, first_kept, scale, ctx, q4);
+    static int timing = -1;
+    if (timing < 0) timing = getenv("WEAVER_ATTN_EVENTS") != NULL;
+    if (!timing) return loop_attn_launch(q, r, sink, kc, vc, table, 1, h, kvh, hd, dr, ext, window, cap, pos0, first_kept, scale, ctx, q4);
+    // `WEAVER_ATTN_EVENTS=1`: device time of every decode attention call (kernels only, no host gaps), summed
+    // by full / window layer and printed at exit. Reading the events syncs, so run it for the numbers, not the speed.
+    struct Rec { cudaEvent_t a, b; int window; };
+    static std::vector<Rec> recs;
+    struct Report {
+        ~Report() {
+            double t[2] = {0, 0};
+            long n[2] = {0, 0};
+            for (auto &r : recs) {
+                float ms = 0;
+                cudaEventSynchronize(r.b);
+                cudaEventElapsedTime(&ms, r.a, r.b);
+                t[r.window > 0] += ms;
+                n[r.window > 0]++;
+            }
+            fprintf(stderr, "attn events: full %ld calls %.3f ms (%.3f each), window %ld calls %.3f ms (%.3f each)\n", n[0], t[0],
+                    n[0] ? t[0] / n[0] : 0.0, n[1], t[1], n[1] ? t[1] / n[1] : 0.0);
+        }
+    };
+    static Report report;
+    Rec r_;
+    cudaEventCreate(&r_.a);
+    cudaEventCreate(&r_.b);
+    r_.window = window;
+    cudaEventRecord(r_.a, g_stream);
+    int rc = loop_attn_launch(q, r, sink, kc, vc, table, 1, h, kvh, hd, dr, ext, window, cap, pos0, first_kept, scale, ctx, q4);
+    cudaEventRecord(r_.b, g_stream);
+    recs.push_back(r_);
+    return rc;
 }
 
 int wg_ink_gate(float *ctx, const float *gate, int n) {
@@ -9275,7 +9580,7 @@ __global__ void pf_kv_put_f16_kernel(const float *k, const float *v, __half *dk,
     dv[slot * kv + i] = __float2half_rn(v[idx]);
 }
 
-__device__ void pf_q4_pack(const float *x, unsigned char *blk) {
+__device__ void pf_q4_pack(const float *x, unsigned char *blk, unsigned char *sc) {
     float amax = 0.f;
     for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(x[j]));
     const float d = amax / 7.0f;
@@ -9286,7 +9591,7 @@ __device__ void pf_q4_pack(const float *x, unsigned char *blk) {
         b = min(max(b, -8), 7) + 8;
         blk[j] = (unsigned char)(a | (b << 4));
     }
-    *reinterpret_cast<__half *>(blk + 16) = __float2half_rn(d);
+    *reinterpret_cast<__half *>(sc) = __float2half_rn(d);
 }
 
 __global__ void pf_kv_put_q4_kernel(const float *k, const float *v, unsigned char *dk, unsigned char *dv, int n, int kv,
@@ -9296,9 +9601,9 @@ __global__ void pf_kv_put_q4_kernel(const float *k, const float *v, unsigned cha
     if (idx >= (long)n * nb) return;
     const int t = (int)(idx / nb), b = (int)(idx % nb);
     const long slot = (slot0 + t) % cap;
-    const long off = slot * (long)nb * 18 + (long)b * 18;
-    pf_q4_pack(k + (long)t * kv + b * 32, dk + off);
-    pf_q4_pack(v + (long)t * kv + b * 32, dv + off);
+    const long off = slot * (long)nb * 18;
+    pf_q4_pack(k + (long)t * kv + b * 32, dk + off + LT_Q4_DATA(b), dk + off + LT_Q4_SCALE(b));
+    pf_q4_pack(v + (long)t * kv + b * 32, dv + off + LT_Q4_DATA(b), dv + off + LT_Q4_SCALE(b));
 }
 
 
@@ -9381,13 +9686,14 @@ __global__ __launch_bounds__(192) void pf_attn_mma_kernel(const float *q, const 
                 if (q4) {
                     // 4-bit ring: 32-value blocks of 16 nibble bytes + f16 scale; this
                     // thread's eight values are four bytes of block c >> 2.
-                    const size_t row = (size_t)(p % cap) * (kvh * 4 * LT_Q4B) + (size_t)(kh * 4 + (c >> 2)) * LT_Q4B;
+                    const size_t row = (size_t)(p % cap) * (kvh * 4 * LT_Q4B);
+                    const int bb = kh * 4 + (c >> 2);
                     const unsigned char *kb = (const unsigned char *)kc + row, *vb = (const unsigned char *)vc + row;
-                    const float kd = loop_q4_scale(kb), vd = loop_q4_scale(vb);
+                    const float kd = loop_q4_scale(kb, bb), vd = loop_q4_scale(vb, bb);
                     __half2 kh2[4], vh2[4];
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        const int kx = kb[(c & 3) * 4 + j], vx = vb[(c & 3) * 4 + j];
+                        const int kx = kb[LT_Q4_DATA(bb) + (c & 3) * 4 + j], vx = vb[LT_Q4_DATA(bb) + (c & 3) * 4 + j];
                         kh2[j] = __floats2half2_rn(((kx & 15) - 8) * kd, ((kx >> 4) - 8) * kd);
                         vh2[j] = __floats2half2_rn(((vx & 15) - 8) * vd, ((vx >> 4) - 8) * vd);
                     }
