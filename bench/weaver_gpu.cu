@@ -7527,12 +7527,16 @@ __global__ __launch_bounds__(32 * NAT2_NW(TY)) void nat2_gemv_kernel(const WgLoo
                 sx[u * SPU + (k ^ (u & (SPU - 1)))] = xe4[i];
             }
         }
-        if (TY == 19) {
-            float *ss8 = reinterpret_cast<float *>(sx + cols / 4);
-            for (int g = tid; g < cols / 8; g += NT) {
-                const float4 a = xe4[2 * g], b = xe4[2 * g + 1];
-                ss8[g] = (a.x + a.y) + (a.z + a.w) + ((b.x + b.y) + (b.z + b.w));
-            }
+    }
+    __syncthreads();
+    if (TY == 19) {
+        // Group sums of the staged vector (so they are of the activation when it is fused).
+        float *ss8 = reinterpret_cast<float *>(sx + cols / 4);
+        for (int g = tid; g < cols / 8; g += NT) {
+            const int i0 = 2 * g, i1 = 2 * g + 1;
+            const int u0 = i0 / SPU, k0 = i0 % SPU, u1 = i1 / SPU, k1 = i1 % SPU;
+            const float4 a = sx[u0 * SPU + (k0 ^ (u0 & (SPU - 1)))], b = sx[u1 * SPU + (k1 ^ (u1 & (SPU - 1)))];
+            ss8[g] = (a.x + a.y) + (a.z + a.w) + ((b.x + b.y) + (b.z + b.w));
         }
     }
     __syncthreads();
