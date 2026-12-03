@@ -7385,7 +7385,332 @@ __global__ __launch_bounds__(256) void nat_gemv_kernel(const WgLoopExpert *tab, 
     }
 }
 
-#define NAT_DISPATCH(ty, K, grid, blk, ...)                                         \
+// --- nat2: the decode-bound batch-1 kernel for the Inkling types ---------------------
+//
+// The kernel above spends ~60 instructions a weight (byte loads of unaligned fields,
+// a table lookup per sign, an int-to-float convert per value, four rows' state in
+// registers). This one is built the other way round:
+//   * a lane owns a UNIT (32 values of an IQ2_* / IQ1_S block, 64 of a Q2_0 block, 16 of an
+//     NVFP4 block) and reads that unit's bytes with a handful of 16-bit loads; L lanes
+//     share a row (8, or 2 for Q2_0), so a warp works on 32 / L rows and every lane's
+//     loop is the same length (no idle lanes at the row end);
+//   * x for the expert is staged once per block in shared memory, float4 slots XOR-swizzled
+//     so the L lanes of a row read distinct banks, and every row of the block reuses it;
+//   * bytes become floats with PRMT + the 2^23 trick (one PRMT builds 0x4B0000uu, one FADD
+//     takes the bias off: no I2F, which runs a quarter rate); a sign is a byte mask from a
+//     shared table applied to four values at once, ((g ^ m) + (m & 0x01010101)), and the
+//     per-sub-block scale multiplies the unit's partial sum once instead of every weight;
+//   * the grid / sign / code tables are shared memory (one lookup per 8 weights).
+// Rounding differs from `nat_gemv_kernel` only by where the scale multiplies (a few ulp).
+#define NAT2_L(TY) ((TY) == 42 ? 2 : 8)
+#define NAT2_UNIT(TY) ((TY) == 42 ? 64 : (TY) == 40 ? 16 : 32)
+#define NAT2_OK(TY) ((TY) == 16 || (TY) == 17 || (TY) == 22 || (TY) == 19 || (TY) == 42 || (TY) == 40)
+
+__device__ __forceinline__ float nat2_fb(uint32_t u, int j) {
+    // u's byte j is (value + 128): 0x4B0000uu is 2^23 + uu exactly.
+    switch (j) {
+        case 0: return __int_as_float(__byte_perm(u, 0x4B000000u, 0x7540)) - 8388736.0f;
+        case 1: return __int_as_float(__byte_perm(u, 0x4B000000u, 0x7541)) - 8388736.0f;
+        case 2: return __int_as_float(__byte_perm(u, 0x4B000000u, 0x7542)) - 8388736.0f;
+        default: return __int_as_float(__byte_perm(u, 0x4B000000u, 0x7543)) - 8388736.0f;
+    }
+}
+// A byte of `t` in 0..3 as (code - 1): Q2_0's values.
+__device__ __forceinline__ float nat2_fc(uint32_t t, int j) {
+    switch (j) {
+        case 0: return __int_as_float(__byte_perm(t, 0x4B000000u, 0x7540)) - 8388609.0f;
+        case 1: return __int_as_float(__byte_perm(t, 0x4B000000u, 0x7541)) - 8388609.0f;
+        case 2: return __int_as_float(__byte_perm(t, 0x4B000000u, 0x7542)) - 8388609.0f;
+        default: return __int_as_float(__byte_perm(t, 0x4B000000u, 0x7543)) - 8388609.0f;
+    }
+}
+// Four unsigned grid bytes `g` with a 0x00 / 0xFF mask per byte `m`: the four signed values + 128.
+__device__ __forceinline__ uint32_t nat2_sgn4(uint32_t g, uint32_t m) {
+    return (g ^ m ^ 0x80808080u) + (m & 0x01010101u);
+}
+__device__ __forceinline__ float nat2_dot4(uint32_t u, const float4 &x) {
+    return (nat2_fb(u, 0) * x.x + nat2_fb(u, 1) * x.y) + (nat2_fb(u, 2) * x.z + nat2_fb(u, 3) * x.w);
+}
+// 8 grid bytes (gr) with sign masks (mm.x low four, mm.y high four) against x[0..7].
+__device__ __forceinline__ float nat2_dot8(uint64_t gr, uint2 mm, const float4 &xa, const float4 &xb) {
+    return nat2_dot4(nat2_sgn4((uint32_t)gr, mm.x), xa) + nat2_dot4(nat2_sgn4((uint32_t)(gr >> 32), mm.y), xb);
+}
+__device__ __forceinline__ uint32_t nat2_ld16(const uint8_t *p) { return (uint32_t)__ldg(reinterpret_cast<const unsigned short *>(p)); }
+__device__ __forceinline__ float nat2_ue4m3(uint32_t x) {
+    if (x == 0u || x == 0x7fu) return 0.0f;
+    const uint32_t e = (x >> 3) & 15u, m = x & 7u;
+    const float raw = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
+    return raw * 0.5f;
+}
+__device__ __forceinline__ uint32_t nat2_expand4(uint32_t bits) {  // 4 bits -> 0x00/0xFF per byte
+    return (((bits >> 0) & 1u) * 0xFFu) | (((bits >> 1) & 1u) * 0xFF00u) | (((bits >> 2) & 1u) * 0xFF0000u) | (((bits >> 3) & 1u) * 0xFF000000u);
+}
+
+// Rows per lane (x read once per unit, applied to RR rows), warps per block.
+// Measured (bench/nat_gemv_bench.cu): four rows a lane for the codebook types and NVFP4; Q2_0 is
+// table-lookup bound and does best with one.
+#ifndef NAT2_RRX
+#define NAT2_RRX 4
+#endif
+#define NAT2_RR_OF(TY) ((TY) == 42 ? 1 : NAT2_RRX)
+#define NAT2_NW(TY) 8
+#define NAT2_ROWS_PER_BLOCK(TY) (NAT2_NW(TY) * (32 / NAT2_L(TY)) * NAT2_RR_OF(TY))
+
+template <int TY>
+__global__ __launch_bounds__(32 * NAT2_NW(TY)) void nat2_gemv_kernel(const WgLoopExpert *tab, int which, int rows, int cols,
+                                                                   const float *x, int x_stride, float *out, float gc, float uc) {
+    constexpr int UNIT = NAT2_UNIT(TY), L = NAT2_L(TY), R = 32 / L, RR = NAT2_RR_OF(TY), SPU = UNIT / 4, NT = 32 * NAT2_NW(TY);
+    __shared__ uint64_t sg[NAT_NG(TY)];
+    __shared__ uint2 mk[(TY == 16 || TY == 17) ? 128 : TY == 22 ? 256 : 1];
+    __shared__ float2 l2[TY == 40 ? 256 : 1];
+    extern __shared__ float4 sx[];  // cols / 4 float4, swizzled; then cols / 8 floats of group sums (IQ1_S)
+    const int tid = threadIdx.x;
+    if (TY == 16 || TY == 17 || TY == 22 || TY == 19) {
+        const uint64_t *g = TY == 16 ? nat_iq2xxs_grid : TY == 17 ? nat_iq2xs_grid : TY == 22 ? nat_iq2s_grid : nat_iq1s_grid;
+        for (int i = tid; i < NAT_NG(TY); i += NT) sg[i] = g[i];
+    }
+    if (TY == 16 || TY == 17) {
+        for (int i = tid; i < 128; i += NT) {
+            const uint32_t sn = nat_ksigns[i];
+            mk[i] = make_uint2(nat2_expand4(sn & 15u), nat2_expand4(sn >> 4));
+        }
+    }
+    if (TY == 22) {
+        for (int i = tid; i < 256; i += NT) mk[i] = make_uint2(nat2_expand4((uint32_t)i & 15u), nat2_expand4((uint32_t)i >> 4));
+    }
+    if (TY == 40) {
+        for (int i = tid; i < 256; i += NT) l2[i] = make_float2((float)nat_kv_fp4[i & 15], (float)nat_kv_fp4[i >> 4]);
+    }
+    const int e = blockIdx.y;
+    const WgLoopExpert t = tab[e];
+    {
+        const float4 *xe4 = reinterpret_cast<const float4 *>(x + (size_t)e * x_stride);
+        if (TY == 42) {
+            // Q2_0 is decoded 16 values a 32-bit word: the word's four (2-bit) fields at bit 2s hold values s, s+4, s+8,
+            // s+12, so slot s of a word's four float4 holds x[s + 4m]: staged transposed, contiguous after the decode.
+            const float *xe = x + (size_t)e * x_stride;
+            for (int i = tid; i < cols / 4; i += NT) {
+                const int u = i / SPU, k = i % SPU;
+                float r[4];
+#pragma unroll
+                for (int m = 0; m < 4; m++) {
+                    const int j = u * UNIT + (k >> 2) * 16 + (k & 3) + 4 * m;
+                    if (gc > 0.0f) {
+                        const float gv = xe[2 * j], uv = xe[2 * j + 1];
+                        const float sg = 1.0f / (1.0f + expf(-gv));
+                        r[m] = gc * tanhf(gv / gc) * sg * (uc * tanhf(uv / uc)) * t.w;
+                    } else {
+                        r[m] = xe[j];
+                    }
+                }
+                sx[u * SPU + (k ^ (u & (SPU - 1)))] = make_float4(r[0], r[1], r[2], r[3]);
+            }
+        } else if (gc > 0.0f) {
+            // Fused activation: x is the gate/up rows (interleaved g, u) and the staged vector is
+            // act[j] = gc tanh(g/gc) sigmoid(g) * uc tanh(u/uc) * w_e, the expression `loop_act_kernel` uses.
+            for (int i = tid; i < cols / 4; i += NT) {
+                const int u = i / SPU, k = i % SPU;
+                const float4 a = xe4[2 * i], b = xe4[2 * i + 1];
+                const float gg[4] = {a.x, a.z, b.x, b.z}, uu[4] = {a.y, a.w, b.y, b.w};
+                float r[4];
+#pragma unroll
+                for (int m = 0; m < 4; m++) {
+                    const float sg = 1.0f / (1.0f + expf(-gg[m]));
+                    r[m] = gc * tanhf(gg[m] / gc) * sg * (uc * tanhf(uu[m] / uc)) * t.w;
+                }
+                sx[u * SPU + (k ^ (u & (SPU - 1)))] = make_float4(r[0], r[1], r[2], r[3]);
+            }
+        } else {
+            for (int i = tid; i < cols / 4; i += NT) {
+                const int u = i / SPU, k = i % SPU;
+                sx[u * SPU + (k ^ (u & (SPU - 1)))] = xe4[i];
+            }
+        }
+        if (TY == 19) {
+            float *ss8 = reinterpret_cast<float *>(sx + cols / 4);
+            for (int g = tid; g < cols / 8; g += NT) {
+                const float4 a = xe4[2 * g], b = xe4[2 * g + 1];
+                ss8[g] = (a.x + a.y) + (a.z + a.w) + ((b.x + b.y) + (b.z + b.w));
+            }
+        }
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31, rsub = lane / L, lu = lane % L;
+    const int rbase = (blockIdx.x * NAT2_NW(TY) + warp) * (R * RR);
+    if (rbase >= rows) return;
+    const uint8_t *p = which ? t.p2 : t.p13;
+    const float outer = which ? t.o2 : t.o13;
+    const size_t rb = (size_t)(cols / NAT_BE(TY)) * NAT_BB(TY);
+    const int nu = cols / UNIT;
+    const uint8_t *rp[RR];
+    float acc[RR];
+#pragma unroll
+    for (int rr = 0; rr < RR; rr++) {
+        const int row = rbase + rr * R + rsub;
+        rp[rr] = p + (size_t)(row < rows ? row : rows - 1) * rb;
+        acc[rr] = 0.0f;
+    }
+#pragma unroll 3
+    for (int u = lu; u < nu; u += L) {
+        const float4 *xu = sx + u * SPU;
+        const int sw = u & (SPU - 1);
+        if (TY == 16) {
+            const int ib = u & 7;
+            float d[RR];
+            uint32_t a0[RR], a1[RR];
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) {
+                const uint8_t *b = rp[rr] + (u >> 3) * 66;
+                d[rr] = __half2float(__ushort_as_half((unsigned short)nat2_ld16(b)));
+                const uint8_t *q = b + 2 + 8 * ib;
+                a0[rr] = nat2_ld16(q) | (nat2_ld16(q + 2) << 16);
+                a1[rr] = nat2_ld16(q + 4) | (nat2_ld16(q + 6) << 16);
+            }
+            float s[RR];
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) s[rr] = 0.0f;
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const float4 xa = xu[(2 * l) ^ sw], xb = xu[(2 * l + 1) ^ sw];
+#pragma unroll
+                for (int rr = 0; rr < RR; rr++) s[rr] += nat2_dot8(sg[(a0[rr] >> (8 * l)) & 255u], mk[(a1[rr] >> (7 * l)) & 127u], xa, xb);
+            }
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) acc[rr] += d[rr] * (0.5f + (float)(a1[rr] >> 28)) * 0.25f * s[rr];
+        } else if (TY == 17) {
+            const int ib = u & 7;
+            float d[RR];
+            uint32_t sc[RR], q[RR][4];
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) {
+                const uint8_t *b = rp[rr] + (u >> 3) * 74;
+                d[rr] = __half2float(__ushort_as_half((unsigned short)nat2_ld16(b)));
+                sc[rr] = __ldg(b + 66 + ib);
+#pragma unroll
+                for (int l = 0; l < 4; l++) q[rr][l] = nat2_ld16(b + 2 + 8 * ib + 2 * l);
+            }
+            float s[RR][4];
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const float4 xa = xu[(2 * l) ^ sw], xb = xu[(2 * l + 1) ^ sw];
+#pragma unroll
+                for (int rr = 0; rr < RR; rr++) s[rr][l] = nat2_dot8(sg[q[rr][l] & 511u], mk[q[rr][l] >> 9], xa, xb);
+            }
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++)
+                acc[rr] += d[rr] * 0.25f * ((0.5f + (float)(sc[rr] & 15u)) * (s[rr][0] + s[rr][1]) + (0.5f + (float)(sc[rr] >> 4)) * (s[rr][2] + s[rr][3]));
+        } else if (TY == 22) {
+            const int ib = u & 7;
+            float d[RR];
+            uint32_t qs[RR], sn[RR], qh[RR], sc[RR];
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) {
+                const uint8_t *b = rp[rr] + (u >> 3) * 82;
+                d[rr] = __half2float(__ushort_as_half((unsigned short)nat2_ld16(b)));
+                qs[rr] = nat2_ld16(b + 2 + 4 * ib) | (nat2_ld16(b + 4 + 4 * ib) << 16);
+                sn[rr] = nat2_ld16(b + 34 + 4 * ib) | (nat2_ld16(b + 36 + 4 * ib) << 16);
+                qh[rr] = __ldg(b + 66 + ib);
+                sc[rr] = __ldg(b + 74 + ib);
+            }
+            float s[RR][4];
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const float4 xa = xu[(2 * l) ^ sw], xb = xu[(2 * l + 1) ^ sw];
+#pragma unroll
+                for (int rr = 0; rr < RR; rr++) {
+                    const uint32_t gi = ((qs[rr] >> (8 * l)) & 255u) | ((qh[rr] << (8 - 2 * l)) & 0x300u);
+                    s[rr][l] = nat2_dot8(sg[gi], mk[(sn[rr] >> (8 * l)) & 255u], xa, xb);
+                }
+            }
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++)
+                acc[rr] += d[rr] * 0.25f * ((0.5f + (float)(sc[rr] & 15u)) * (s[rr][0] + s[rr][1]) + (0.5f + (float)(sc[rr] >> 4)) * (s[rr][2] + s[rr][3]));
+        } else if (TY == 19) {
+            const int ib = u & 7;
+            const float *ss8 = reinterpret_cast<const float *>(sx + cols / 4);
+            float dl[RR], delta[RR], s[RR];
+            uint32_t qs[RR], qh[RR];
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) {
+                const uint8_t *b = rp[rr] + (u >> 3) * 50;
+                const float d = __half2float(__ushort_as_half((unsigned short)nat2_ld16(b)));
+                qs[rr] = nat2_ld16(b + 2 + 4 * ib) | (nat2_ld16(b + 4 + 4 * ib) << 16);
+                qh[rr] = nat2_ld16(b + 34 + 2 * ib);
+                dl[rr] = d * (float)(2 * ((qh[rr] >> 12) & 7u) + 1);
+                delta[rr] = (qh[rr] & 0x8000u) ? -0.125f : 0.125f;
+                s[rr] = 0.0f;
+            }
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const float4 xa = xu[(2 * l) ^ sw], xb = xu[(2 * l + 1) ^ sw];
+                const float sx8 = ss8[u * 4 + l];
+#pragma unroll
+                for (int rr = 0; rr < RR; rr++) {
+                    const uint64_t gr = sg[((qs[rr] >> (8 * l)) & 255u) | (((qh[rr] >> (3 * l)) & 7u) << 8)];
+                    s[rr] += nat2_dot4((uint32_t)gr ^ 0x80808080u, xa) + nat2_dot4((uint32_t)(gr >> 32) ^ 0x80808080u, xb) + delta[rr] * sx8;
+                }
+            }
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) acc[rr] += dl[rr] * s[rr];
+        } else if (TY == 42) {
+            float d[RR], s[RR];
+            const uint8_t *b[RR];
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) {
+                b[rr] = rp[rr] + u * 18;
+                d[rr] = __half2float(__ushort_as_half((unsigned short)nat2_ld16(b[rr])));
+                s[rr] = 0.0f;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                uint32_t w[RR];
+#pragma unroll
+                for (int rr = 0; rr < RR; rr++) w[rr] = nat2_ld16(b[rr] + 2 + 4 * i) | (nat2_ld16(b[rr] + 4 + 4 * i) << 16);
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const float4 xs = xu[(4 * i + q) ^ sw];
+#pragma unroll
+                    for (int rr = 0; rr < RR; rr++) {
+                        const uint32_t tt = (w[rr] >> (2 * q)) & 0x03030303u;
+                        s[rr] += (nat2_fc(tt, 0) * xs.x + nat2_fc(tt, 1) * xs.y) + (nat2_fc(tt, 2) * xs.z + nat2_fc(tt, 3) * xs.w);
+                    }
+                }
+            }
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) acc[rr] += d[rr] * s[rr];
+        } else {  // 40, NVFP4: 16 values of a block, scale byte s, 8 bytes (low nibbles = values 0..7, high = 8..15)
+            const int sb = u & 3;
+            const float4 x0 = xu[0 ^ sw], x1 = xu[1 ^ sw], x2 = xu[2 ^ sw], x3 = xu[3 ^ sw];
+#pragma unroll
+            for (int rr = 0; rr < RR; rr++) {
+                const uint8_t *b = rp[rr] + (u >> 2) * 36;
+                const float d = nat2_ue4m3(__ldg(b + sb));
+                const uint32_t lo = __ldg(reinterpret_cast<const unsigned int *>(b + 4 + 8 * sb)),
+                               hi = __ldg(reinterpret_cast<const unsigned int *>(b + 8 + 8 * sb));
+                float s = 0.0f;
+                {
+                    const float2 c0 = l2[lo & 255u], c1 = l2[(lo >> 8) & 255u], c2 = l2[(lo >> 16) & 255u], c3 = l2[lo >> 24];
+                    s += ((c0.x * x0.x + c1.x * x0.y) + (c2.x * x0.z + c3.x * x0.w)) + ((c0.y * x2.x + c1.y * x2.y) + (c2.y * x2.z + c3.y * x2.w));
+                }
+                {
+                    const float2 c0 = l2[hi & 255u], c1 = l2[(hi >> 8) & 255u], c2 = l2[(hi >> 16) & 255u], c3 = l2[hi >> 24];
+                    s += ((c0.x * x1.x + c1.x * x1.y) + (c2.x * x1.z + c3.x * x1.w)) + ((c0.y * x3.x + c1.y * x3.y) + (c2.y * x3.z + c3.y * x3.w));
+                }
+                acc[rr] += d * s;
+            }
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < RR; rr++) {
+        float a = acc[rr];
+#pragma unroll
+        for (int o = 1; o < L; o <<= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        const int row = rbase + rr * R + rsub;
+        if (lu == 0 && row < rows) out[(size_t)e * rows + row] = a * outer;
+    }
+}
+
+#define NAT_DISPATCH(ty, K, grid, blk, ...)                                     \
     switch (ty) {                                                                   \
         case 16: K<16><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 17: K<17><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
@@ -7406,8 +7731,30 @@ __global__ __launch_bounds__(256) void nat_gemv_kernel(const WgLoopExpert *tab, 
         default: return -1;                                                         \
     }
 
+// True when `nat_gemv` will take the nat2 kernel for a w`which` GEMV of this shape (and so can
+// fold the activation into its input staging: pass gc > 0 and the gate/up rows as x).
+static bool nat2_eligible(int ty, int cols, int x_stride) {
+    static const bool old_kernel = getenv("WEAVER_NAT_OLD") != NULL;
+    return !old_kernel && NAT2_OK(ty) && cols % (NAT2_UNIT(ty) * NAT2_L(ty)) == 0 && (x_stride % 4) == 0;
+}
+
 static int nat_gemv(int ty, int n, const WgLoopExpert *tab, int which, int rows, int cols, const float *x,
-                    int x_stride, float *out) {
+                    int x_stride, float *out, float gc = 0.0f, float uc = 0.0f) {
+    if (nat2_eligible(ty, cols, x_stride)) {
+        const int rpb = NAT2_ROWS_PER_BLOCK(ty);
+        dim3 g2((rows + rpb - 1) / rpb, n);
+        const int nth = 32 * NAT2_NW(ty);
+        const size_t sm = (size_t)cols * 4 + (ty == 19 ? (size_t)cols / 2 : 0);
+        switch (ty) {
+            case 16: nat2_gemv_kernel<16><<<g2, nth, sm, g_stream>>>(tab, which, rows, cols, x, x_stride, out, gc, uc); break;
+            case 17: nat2_gemv_kernel<17><<<g2, nth, sm, g_stream>>>(tab, which, rows, cols, x, x_stride, out, gc, uc); break;
+            case 22: nat2_gemv_kernel<22><<<g2, nth, sm, g_stream>>>(tab, which, rows, cols, x, x_stride, out, gc, uc); break;
+            case 19: nat2_gemv_kernel<19><<<g2, nth, sm, g_stream>>>(tab, which, rows, cols, x, x_stride, out, gc, uc); break;
+            case 42: nat2_gemv_kernel<42><<<g2, nth, sm, g_stream>>>(tab, which, rows, cols, x, x_stride, out, gc, uc); break;
+            default: nat2_gemv_kernel<40><<<g2, nth, sm, g_stream>>>(tab, which, rows, cols, x, x_stride, out, gc, uc); break;
+        }
+        return 0;
+    }
     dim3 g((rows + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
     NAT_DISPATCH(ty, nat_gemv_kernel, g, 256, tab, which, rows, cols, x, x_stride, out);
     return 0;
@@ -7460,11 +7807,15 @@ int wg_loop_moe(int fmt, const WgLoopExpert *tab_host, int n, int d, int inter, 
     } else {
         loop_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_tab, 0, rows13, d, g_x, 0, d_loop_gu);
     }
-    loop_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_loop_tab, n, inter, d_loop_gu, gc, uc,
-                                                                  d_loop_act);
+    const bool fuse = nat && nat2_eligible(fmt & 255, inter, 2 * inter) && gc > 0.0f && uc > 0.0f;
+    if (!fuse)
+        loop_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_loop_tab, n, inter, d_loop_gu, gc, uc,
+                                                                      d_loop_act);
     dim3 g2((d + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
     if (nat) {
-        if (nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y)) return -1;
+        if (fuse ? nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_gu, 2 * inter, d_loop_y, gc, uc)
+                 : nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y))
+            return -1;
     } else {
         loop_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y);
     }
@@ -9056,10 +9407,13 @@ int wg_ink_moe(int fmt, const WgLoopExpert *tab_host, int n, int d, int inter, f
     } else {
         loop_gemv_kernel<<<g1, 256, 0, g_stream>>>(fmt, d_loop_tab, 0, rows13, d, x, 0, d_loop_gu);
     }
-    loop_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_loop_tab, n, inter, d_loop_gu, gc, uc, d_loop_act);
+    const bool fuse = nat && nat2_eligible(fmt & 255, inter, 2 * inter) && gc > 0.0f && uc > 0.0f;
+    if (!fuse) loop_act_kernel<<<(n * inter + 255) / 256, 256, 0, g_stream>>>(d_loop_tab, n, inter, d_loop_gu, gc, uc, d_loop_act);
     dim3 g2((d + LT_GEMV_RPB - 1) / LT_GEMV_RPB, n);
     if (nat) {
-        if (nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y)) return -1;
+        if (fuse ? nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_gu, 2 * inter, d_loop_y, gc, uc)
+                 : nat_gemv(fmt & 255, n, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y))
+            return -1;
     } else {
         loop_gemv_kernel<<<g2, 256, 0, g_stream>>>(fmt, d_loop_tab, 1, d, inter, d_loop_act, inter, d_loop_y);
     }
