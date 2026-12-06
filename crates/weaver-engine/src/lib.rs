@@ -27,6 +27,7 @@
 //! tensor names are resolved by trying every known spelling.
 
 pub mod attn;
+pub mod blocks;
 pub mod budget;
 pub mod calib;
 pub mod calib_seq;

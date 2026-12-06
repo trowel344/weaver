@@ -34,6 +34,8 @@ use std::path::{Path, PathBuf};
 
 use weaver_model::gguf::{block_size, Gguf, GgufValue};
 
+use crate::blocks::hyper::Hyper;
+use crate::blocks::ple::{NgramSpec, Ple, PleState};
 use crate::math::{self, W};
 
 /// The architecture's GGUF name.
@@ -281,6 +283,22 @@ impl Config {
 
     pub fn n_params(&self) -> u64 {
         self.params
+    }
+
+    pub fn ngram_spec(&self) -> NgramSpec {
+        NgramSpec {
+            hidden: self.hidden,
+            hc: self.hc,
+            eps: self.eps,
+            ngram: self.ngram,
+            heads_per_ngram: self.heads_per_ngram,
+            ple_dim: self.ple_dim,
+            ple_conv: self.ple_conv,
+            ple_eos: self.ple_eos,
+            ngram_mult: self.ngram_mult.clone(),
+            ngram_offsets: self.ngram_offsets.clone(),
+            ngram_vocab: self.ngram_vocab.clone(),
+        }
     }
 }
 
@@ -628,108 +646,51 @@ fn dims2(g: &Gguf, name: &str) -> Result<(usize, usize), String> {
 
 // ---- hyper-connections ------------------------------------------------------
 
-struct Hyper {
-    norm: Vec<f32>,
-    down: W,
-    inject: Option<W>,
-    up: W,
-    hc: usize,
-    hidden: usize,
-    low: usize,
-}
+// ---- hyper-connections (the block is in `blocks::hyper`) ------------------
 
-impl Hyper {
-    fn load(
-        g: &Gguf,
-        cfg: &Config,
-        norm: &str,
-        down: &str,
-        up: &str,
-        inject: bool,
-    ) -> Result<Hyper, String> {
-        let width = cfg.hc * cfg.hidden;
-        // The converter folded each gamma to `1 + w` already; adding one here
-        // would apply the shift twice.
-        let norm = read_vec(g, norm, width)?;
-        let (rows, cols) = dims2(g, down)?;
-        let want_cols = width;
-        let want_rows = cfg.hc_low + if inject { cfg.hc } else { 0 };
-        if cols != want_cols || rows != want_rows {
-            return Err(format!("{down}: dims [{cols}, {rows}], want [{want_cols}, {want_rows}]"));
-        }
-        let full = read_f32(g, down)?;
-        let inject_first = std::env::var("WEAVER_QWEN4_INJECT_FIRST").is_ok_and(|v| v == "1");
-        let (down_part, inject_part) = if inject && inject_first {
-            let split = cfg.hc * cols;
-            (&full[split..], Some(&full[..split]))
-        } else {
-            let split = cfg.hc_low * cols;
-            (&full[..split], inject.then(|| &full[split..]))
-        };
-        let down_w = to_dense(down_part, down_part.len() / want_cols, want_cols);
-        let inject_w = inject_part.map(|v| to_dense(v, v.len() / width, width));
-        let (urows, ucols) = dims2(g, up)?;
-        if urows != width || ucols != cfg.hc_low {
-            return Err(format!("{up}: dims [{ucols}, {urows}], want [{} , {width}]", cfg.hc_low));
-        }
-        let up = read_w(g, up, width, cfg.hc_low)?;
-        Ok(Hyper {
-            norm,
-            down: down_w,
-            inject: inject_w,
-            up,
-            hc: cfg.hc,
-            hidden: cfg.hidden,
-            low: cfg.hc_low,
-        })
+fn load_hyper(
+    g: &Gguf,
+    cfg: &Config,
+    norm: &str,
+    down: &str,
+    up: &str,
+    inject: bool,
+) -> Result<Hyper, String> {
+    let width = cfg.hc * cfg.hidden;
+    // The converter folded each gamma to `1 + w` already; adding one here
+    // would apply the shift twice.
+    let norm = read_vec(g, norm, width)?;
+    let (rows, cols) = dims2(g, down)?;
+    let want_cols = width;
+    let want_rows = cfg.hc_low + if inject { cfg.hc } else { 0 };
+    if cols != want_cols || rows != want_rows {
+        return Err(format!("{down}: dims [{cols}, {rows}], want [{want_cols}, {want_rows}]"));
     }
-
-    /// The branch input after reducing the streams, and the normed streams the
-    /// injection coefficient is computed from.
-    fn prepare(&self, x: &[f32], eps: f32) -> (Vec<f32>, Vec<f32>) {
-        let h = self.hidden;
-        let hc = self.hc;
-        let mut normed = x.to_vec();
-        for s in 0..hc {
-            math::rmsnorm(&mut normed[s * h..(s + 1) * h], &self.norm[s * h..(s + 1) * h], eps);
-        }
-        let mut mid = vec![0.0f32; self.low];
-        math::matvec_w(&self.down, self.low, hc * h, &normed, None, &mut mid);
-        for v in &mut mid {
-            *v = math::silu(*v / hc as f32);
-        }
-        let mut mix = vec![0.0f32; hc * h];
-        math::matvec_w(&self.up, hc * h, self.low, &mid, None, &mut mix);
-        let mut branch = vec![0.0f32; h];
-        for s in 0..hc {
-            for i in 0..h {
-                branch[i] += normed[s * h + i] * math::sigmoid(mix[s * h + i]);
-            }
-        }
-        for v in &mut branch {
-            *v /= hc as f32;
-        }
-        (branch, normed)
+    let full = read_f32(g, down)?;
+    let inject_first = std::env::var("WEAVER_QWEN4_INJECT_FIRST").is_ok_and(|v| v == "1");
+    let (down_part, inject_part) = if inject && inject_first {
+        let split = cfg.hc * cols;
+        (&full[split..], Some(&full[..split]))
+    } else {
+        let split = cfg.hc_low * cols;
+        (&full[..split], inject.then(|| &full[split..]))
+    };
+    let down_w = to_dense(down_part, down_part.len() / want_cols, want_cols);
+    let inject_w = inject_part.map(|v| to_dense(v, v.len() / width, width));
+    let (urows, ucols) = dims2(g, up)?;
+    if urows != width || ucols != cfg.hc_low {
+        return Err(format!("{up}: dims [{ucols}, {urows}], want [{} , {width}]", cfg.hc_low));
     }
-
-    fn inject(&self, normed: &[f32], branch: &[f32], residual: &mut [f32], eps: f32) {
-        let (h, hc) = (self.hidden, self.hc);
-        let mut coef = vec![0.0f32; hc];
-        if let Some(w) = &self.inject {
-            math::matvec_w(w, hc, hc * h, normed, None, &mut coef);
-        }
-        let _ = eps;
-        for s in 0..hc {
-            let weight = 2.0 * math::sigmoid(coef[s] / hc as f32);
-            for i in 0..h {
-                residual[s * h + i] += weight * branch[i];
-            }
-        }
-    }
-
-    fn reduce(&self, x: &[f32], eps: f32) -> Vec<f32> {
-        self.prepare(x, eps).0
-    }
+    let up = read_w(g, up, width, cfg.hc_low)?;
+    Ok(Hyper {
+        norm,
+        down: down_w,
+        inject: inject_w,
+        up,
+        hc: cfg.hc,
+        hidden: cfg.hidden,
+        low: cfg.hc_low,
+    })
 }
 
 // ---- full attention ---------------------------------------------------------
@@ -2746,189 +2707,33 @@ impl Moe {
 
 // ---- PLE (hashed n-gram embeddings) -----------------------------------------
 
-struct Ple {
-    key: W,
-    value: W,
-    conv: Vec<f32>,
-    norm_conv: Vec<f32>,
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-}
+// ---- PLE (the block is in `blocks::ple`) -----------------------------------
 
-struct PleState {
-    conv_hist: Vec<f32>,
-}
-
-impl PleState {
-    fn new() -> PleState {
-        PleState { conv_hist: Vec::new() }
+fn load_ple(g: &Gguf, cfg: &Config, b: usize) -> Result<Ple, String> {
+    let p = format!("blk.{b}");
+    let width = cfg.hc * cfg.hidden;
+    let (taps, conv_dim) = {
+        let t = g
+            .tensor(&format!("{p}.ple_conv1d.weight"))
+            .ok_or_else(|| format!("no tensor {p}.ple_conv1d.weight"))?;
+        (t.dims[0] as usize, t.dims[1] as usize)
+    };
+    if taps != cfg.ple_conv || conv_dim != width {
+        return Err(format!(
+            "{p}.ple_conv1d.weight: dims [{taps}, {conv_dim}], want [{}, {width}]",
+            cfg.ple_conv
+        ));
     }
-}
-
-impl Ple {
-    fn load(g: &Gguf, cfg: &Config, b: usize) -> Result<Ple, String> {
-        let p = format!("blk.{b}");
-        let width = cfg.hc * cfg.hidden;
-        let (taps, conv_dim) = {
-            let t = g
-                .tensor(&format!("{p}.ple_conv1d.weight"))
-                .ok_or_else(|| format!("no tensor {p}.ple_conv1d.weight"))?;
-            (t.dims[0] as usize, t.dims[1] as usize)
-        };
-        if taps != cfg.ple_conv || conv_dim != width {
-            return Err(format!(
-                "{p}.ple_conv1d.weight: dims [{taps}, {conv_dim}], want [{}, {width}]",
-                cfg.ple_conv
-            ));
-        }
-        Ok(Ple {
-            key: read_w(g, &format!("{p}.ple_key.weight"), width, cfg.hidden)?,
-            value: read_w(g, &format!("{p}.ple_value.weight"), cfg.hidden, cfg.hidden)?,
-            conv: read_vec(g, &format!("{p}.ple_conv1d.weight"), taps * conv_dim)?,
-            // These gammas are stored as `1 + w` too.
-            norm_conv: read_vec(g, &format!("{p}.ple_norm_conv.weight"), width)?,
-            norm_key: read_vec(g, &format!("{p}.ple_norm_key.weight"), width)?,
-            norm_query: read_vec(g, &format!("{p}.ple_norm_query.weight"), width)?,
-        })
-    }
-
-    fn forward(
-        &self,
-        g: &Gguf,
-        cfg: &Config,
-        residual: &[f32],
-        prev: [u32; 2],
-        token: u32,
-        state: &mut PleState,
-    ) -> Result<Vec<f32>, String> {
-        let h = cfg.hidden;
-        let hc = cfg.hc;
-        let width = hc * h;
-        let hashes = ngram_hashes(cfg, prev, token);
-        let mut emb = Vec::with_capacity(cfg.hidden);
-        for id in hashes {
-            let row = g
-                .read_f32_range(
-                    "per_layer_token_embd.weight",
-                    (id as u64) * cfg.ple_dim as u64,
-                    cfg.ple_dim as u64,
-                )
-                .map_err(|e| format!("per_layer_token_embd.weight: {e}"))?;
-            emb.extend_from_slice(&row);
-        }
-        if emb.len() != h {
-            return Err(format!("PLE lookup produced {} values, want {h}", emb.len()));
-        }
-
-        let mut key = vec![0.0f32; width];
-        math::matvec_w(&self.key, width, h, &emb, None, &mut key);
-        for s in 0..hc {
-            math::rmsnorm(&mut key[s * h..(s + 1) * h], &self.norm_key[s * h..(s + 1) * h], cfg.eps);
-        }
-        let mut query = residual.to_vec();
-        for s in 0..hc {
-            math::rmsnorm(&mut query[s * h..(s + 1) * h], &self.norm_query[s * h..(s + 1) * h], cfg.eps);
-        }
-
-        let inv = 1.0 / (h as f32).sqrt();
-        let mut gate = vec![0.0f32; hc];
-        for s in 0..hc {
-            let mut d = 0.0f32;
-            for i in 0..h {
-                d += key[s * h + i] * query[s * h + i];
-            }
-            let x = d * inv;
-            gate[s] = math::sigmoid(x.abs().max(1e-6).sqrt() * x.signum());
-        }
-
-        let mut value = vec![0.0f32; h];
-        math::matvec_w(&self.value, h, h, &emb, None, &mut value);
-        let mut gated = vec![0.0f32; width];
-        for s in 0..hc {
-            for i in 0..h {
-                gated[s * h + i] = gate[s] * value[i];
-            }
-        }
-        let mut conv_in = gated.clone();
-        for s in 0..hc {
-            math::rmsnorm(
-                &mut conv_in[s * h..(s + 1) * h],
-                &self.norm_conv[s * h..(s + 1) * h],
-                cfg.eps,
-            );
-        }
-
-        let taps = cfg.ple_conv;
-        let dilation = cfg.ngram;
-        let hist = taps.saturating_sub(1) * dilation;
-        if state.conv_hist.len() != hist * width {
-            state.conv_hist = vec![0.0f32; hist * width];
-        }
-        let mut conv = vec![0.0f32; width];
-        for channel in 0..width {
-            let mut sum = 0.0f32;
-            for tap in 0..taps {
-                let pos = tap * dilation;
-                let frame = if pos < hist {
-                    state.conv_hist[pos * width + channel]
-                } else if pos == hist {
-                    conv_in[channel]
-                } else {
-                    0.0
-                };
-                sum += self.conv[channel * taps + tap] * frame;
-            }
-            conv[channel] = math::silu(sum);
-        }
-        // The cache keeps the normalized pre-conv inputs.
-        if hist > 0 {
-            state.conv_hist.drain(..width);
-            state.conv_hist.extend_from_slice(&conv_in);
-        }
-        for i in 0..width {
-            gated[i] += conv[i];
-        }
-        Ok(gated)
-    }
-}
-
-/// The 16 hashed n-gram rows (`(ngram-1) * heads_per_ngram`) for one token.
-fn ngram_hashes(cfg: &Config, prev: [u32; 2], token: u32) -> Vec<i64> {
-    let n = cfg.ngram;
-    // joined = the last n-1 ids, then the current one.
-    let all = [prev[0] as i64, prev[1] as i64, token as i64];
-    let joined = &all[3 - n..];
-    let mut shifts = [0i64; 3];
-    for k in 0..n {
-        let start = n - 1 - k;
-        let mut v = joined[start];
-        for previous in 1..=k {
-            let boundary = joined[n - 1 - previous];
-            if boundary == cfg.ple_eos as i64 {
-                v = cfg.ple_eos as i64;
-            }
-        }
-        shifts[k] = v;
-    }
-    let mut out = Vec::with_capacity((n - 1) * cfg.heads_per_ngram);
-    let mut head = 0;
-    for ngram in 2..=n {
-        let mut mix = shifts[0].wrapping_mul(cfg.ngram_mult[0]);
-        for k in 1..ngram {
-            mix ^= shifts[k].wrapping_mul(cfg.ngram_mult[k]);
-        }
-        for _ in 0..cfg.heads_per_ngram {
-            let modulo = cfg.ngram_vocab[head];
-            if modulo <= 0 {
-                out.push(cfg.ngram_offsets[head]);
-            } else {
-                let h = mix.rem_euclid(modulo);
-                out.push(h + cfg.ngram_offsets[head]);
-            }
-            head += 1;
-        }
-    }
-    out
+    Ok(Ple {
+        spec: cfg.ngram_spec(),
+        key: read_w(g, &format!("{p}.ple_key.weight"), width, cfg.hidden)?,
+        value: read_w(g, &format!("{p}.ple_value.weight"), cfg.hidden, cfg.hidden)?,
+        conv: read_vec(g, &format!("{p}.ple_conv1d.weight"), taps * conv_dim)?,
+        // These gammas are stored as `1 + w` too.
+        norm_conv: read_vec(g, &format!("{p}.ple_norm_conv.weight"), width)?,
+        norm_key: read_vec(g, &format!("{p}.ple_norm_key.weight"), width)?,
+        norm_query: read_vec(g, &format!("{p}.ple_norm_query.weight"), width)?,
+    })
 }
 
 // ---- the decoder ------------------------------------------------------------
@@ -2992,7 +2797,7 @@ impl Qwen4 {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for b in 0..cfg.n_layers {
             let p = format!("blk.{b}");
-            let attn_hc = Hyper::load(
+            let attn_hc = load_hyper(
                 &g,
                 &cfg,
                 &format!("{p}.hc_attn_norm.weight"),
@@ -3000,7 +2805,7 @@ impl Qwen4 {
                 &format!("{p}.hc_attn_up.weight"),
                 true,
             )?;
-            let mlp_hc = Hyper::load(
+            let mlp_hc = load_hyper(
                 &g,
                 &cfg,
                 &format!("{p}.hc_ffn_norm.weight"),
@@ -3015,13 +2820,13 @@ impl Qwen4 {
             };
             let moe = Moe::load(&g, &cfg, b)?;
             let ple = if b == cfg.ple_layer {
-                Some(Ple::load(&g, &cfg, b)?)
+                Some(load_ple(&g, &cfg, b)?)
             } else {
                 None
             };
             layers.push(Layer { attn_hc, mlp_hc, attn, moe, ple });
         }
-        let out_hc = Hyper::load(
+        let out_hc = load_hyper(
             &g,
             &cfg,
             "output_hc_norm.weight",
@@ -3142,7 +2947,6 @@ impl Qwen4 {
                 if let Some(ple) = &self.layers[b].ple {
                     let add = ple.forward(
                         ple_g,
-                        &self.cfg,
                         &residual,
                         self.prev_tokens,
                         token,
@@ -3223,6 +3027,7 @@ impl Qwen4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocks::ple::ngram_hashes;
 
     fn tiny_cfg() -> Config {
         Config {
@@ -3292,7 +3097,7 @@ mod tests {
     #[test]
     fn hashes_are_in_each_heads_vocabulary_and_shift() {
         let cfg = tiny_cfg();
-        let ids = ngram_hashes(&cfg, [1, 2], 3);
+        let ids = ngram_hashes(&cfg.ngram_spec(), [1, 2], 3);
         assert_eq!(ids.len(), 2);
         for (head, id) in ids.iter().enumerate() {
             assert!(*id >= cfg.ngram_offsets[head]);
@@ -3308,7 +3113,7 @@ mod tests {
     fn an_eos_boundary_resets_the_older_ngram_terms() {
         let cfg = tiny_cfg();
         // Previous token is EOS: the 2-gram uses EOS, not 2.
-        let ids = ngram_hashes(&cfg, [1, cfg.eos], 3);
+        let ids = ngram_hashes(&cfg.ngram_spec(), [1, cfg.eos], 3);
         let mix = 3i64.wrapping_mul(3) ^ (cfg.eos as i64).wrapping_mul(5);
         assert_eq!(ids[0], mix.rem_euclid(4));
     }
