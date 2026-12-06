@@ -383,3 +383,61 @@ mod tests {
         std::fs::remove_file(&tmp).ok();
     }
 }
+
+/// Experts read on demand from the checkpoint's own tensors (safetensors or a
+/// GGUF seen through [`crate::gguf_map`]), dequantized to f32, with a small
+/// LRU. The slow, exact source: for checking a model on the host before its
+/// experts have a packed container, not for decoding at speed.
+pub struct ShardExperts {
+    sh: crate::weights::Shards,
+    hidden: usize,
+    inter: usize,
+    cap: usize,
+    cache: std::collections::HashMap<(usize, usize), Vec<f32>>,
+    order: std::collections::VecDeque<(usize, usize)>,
+}
+
+impl ShardExperts {
+    pub fn open(dir: &std::path::Path, hidden: usize, inter: usize, cap: usize) -> std::io::Result<Self> {
+        Ok(Self {
+            sh: crate::weights::Shards::open_dir(dir)?,
+            hidden,
+            inter,
+            cap: cap.max(1),
+            cache: Default::default(),
+            order: Default::default(),
+        })
+    }
+}
+
+impl ExpertSource for ShardExperts {
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn inter(&self) -> usize {
+        self.inter
+    }
+
+    fn weights(&mut self, layer: usize, expert: usize) -> &[f32] {
+        let key = (layer, expert);
+        if !self.cache.contains_key(&key) {
+            if self.cache.len() >= self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.cache.remove(&old);
+                }
+            }
+            let p = format!("{}layers.{layer}.mlp.experts.{expert}", self.sh.prefix());
+            let mut w = Vec::with_capacity(3 * self.hidden * self.inter);
+            for part in ["gate_proj", "up_proj", "down_proj"] {
+                let name = format!("{p}.{part}.weight");
+                let v = self.sh.get(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(v.len(), self.hidden * self.inter, "{name}");
+                w.extend_from_slice(&v);
+            }
+            self.cache.insert(key, w);
+            self.order.push_back(key);
+        }
+        &self.cache[&key]
+    }
+}

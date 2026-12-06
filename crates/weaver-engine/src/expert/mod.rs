@@ -40,5 +40,5 @@ mod stats;
 pub use container::{write_container, write_q4_container};
 pub use layout::{blob_bytes, packed_bytes};  pub use paged::{Pending, Q4Paged, reader_io_ns};
 pub use q4::{Q4Expert, Q4Mat};
-pub use source::{ExpertSource, ExpertWeights, NoExperts, PagedExperts, ResidentExperts};
+pub use source::{ExpertSource, ExpertWeights, NoExperts, PagedExperts, ResidentExperts, ShardExperts};
 pub use stats::PagingStats;

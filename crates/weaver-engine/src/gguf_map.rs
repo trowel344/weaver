@@ -162,7 +162,7 @@ impl GgufStore {
 
     fn build(&mut self) -> io::Result<()> {
         let arch = self.arch.clone();
-        let supported = ["llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "qwen35", "qwen35moe"];
+        let supported = ["llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "qwen35", "qwen35moe", "qwen4exp"];
         if !supported.contains(&arch.as_str()) {
             return Err(bad(format!(
                 "gguf architecture `{arch}` is not supported (supported: {})",
@@ -178,6 +178,11 @@ impl GgufStore {
         self.add("model.embed_tokens.weight".into(), "token_embd.weight", None, vec![], None);
         self.add("model.norm.weight".into(), "output_norm.weight", None, norm_post(), None);
         self.add("lm_head.weight".into(), "output.weight", None, vec![], None);
+        // Hyper-connection models reduce their streams before the head instead
+        // of a final norm.
+        self.add("model.hyper_connection_mixer.hc_norm.weight".into(), "output_hc_norm.weight", None, vec![], None);
+        self.add("model.hyper_connection_mixer.input_mix_weight_down.weight".into(), "output_hc_down.weight", None, vec![], None);
+        self.add("model.hyper_connection_mixer.input_mix_weight_up.weight".into(), "output_hc_up.weight", None, vec![], None);
 
         for b in 0..n_layer {
             self.layer(b, &format!("model.layers.{b}"))?;
@@ -222,6 +227,39 @@ impl GgufStore {
         self.add(format!("{p}.self_attn.q_norm.weight"), &t("attn_q_norm.weight"), None, norm_post(), None);
         self.add(format!("{p}.self_attn.k_norm.weight"), &t("attn_k_norm.weight"), None, norm_post(), None);
 
+        // Hyper-connections. The file fuses each mix-down with its inject rows
+        // (`[low + hc, hc * hidden]`, mix rows first); HF keeps them apart.
+        for (hf, g) in [("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn")] {
+            let down = t(&format!("{g}_down_inject.weight"));
+            let Some(d) = self.g.tensor(&down).map(|x| x.dims.clone()) else { continue };
+            let hc = self.meta_u("hyper_connection.count").or_else(|| self.meta_u("hc_count")).unwrap_or(0);
+            let (cols, rows) = (d[0] as usize, d[1] as usize);
+            if hc == 0 || rows <= hc {
+                return Err(bad(format!("{down}: dims {d:?} with {hc} streams")));
+            }
+            let low = rows - hc;
+            let q = format!("{p}.{hf}");
+            self.add(format!("{q}.hc_norm.weight"), &t(&format!("{g}_norm.weight")), None, vec![], None);
+            self.add(format!("{q}.input_mix_weight_down.weight"), &down, Some((0, (low * cols) as u64)), vec![], Some(vec![low, cols]));
+            self.add(format!("{q}.block_inject_weight.weight"), &down, Some(((low * cols) as u64, (hc * cols) as u64)), vec![], Some(vec![hc, cols]));
+            self.add(format!("{q}.input_mix_weight_up.weight"), &t(&format!("{g}_up.weight")), None, vec![], None);
+        }
+        // The sparse-attention indexer of a full-attention layer.
+        for (hf, g) in [("q_proj", "q_proj"), ("k_proj", "k_proj"), ("q_layernorm", "q_norm"), ("k_layernorm", "k_norm")] {
+            self.add(format!("{p}.self_attn.indexer.{hf}.weight"), &t(&format!("indexer.{g}.weight")), None, vec![], None);
+        }
+        // Hashed n-gram embeddings (the table itself is read by the block).
+        for (hf, g) in [
+            ("key_proj", "ple_key"),
+            ("value_proj", "ple_value"),
+            ("norm_key", "ple_norm_key"),
+            ("norm_query", "ple_norm_query"),
+            ("norm_conv", "ple_norm_conv"),
+            ("conv1d", "ple_conv1d"),
+        ] {
+            self.add(format!("{p}.ple.{hf}.weight"), &t(&format!("{g}.weight")), None, vec![], None);
+        }
+
         // GatedDeltaNet.
         if self.has_t(&t("ssm_a")) {
             let nk = self.meta_u("ssm.group_count").ok_or_else(|| bad("gguf: no ssm.group_count"))?;
@@ -241,10 +279,22 @@ impl GgufStore {
             };
             let n_qkv = 2 * qk + inner;
             let l = format!("{p}.linear_attn");
-            self.add(format!("{l}.in_proj_qkv.weight"), &t("attn_qkv.weight"), None, reorder(hv * hidden, 2 * qk * hidden, n_qkv * hidden), None);
-            self.add(format!("{l}.in_proj_z.weight"), &t("attn_gate.weight"), None, reorder(hv * hidden, 0, inner * hidden), None);
-            self.add(format!("{l}.in_proj_a.weight"), &t("ssm_alpha.weight"), None, reorder(hidden, 0, nv * hidden), None);
-            self.add(format!("{l}.in_proj_b.weight"), &t("ssm_beta.weight"), None, reorder(hidden, 0, nv * hidden), None);
+            if self.has_t(&t("attn_qkv_gate.weight")) {
+                // qwen4exp fuses qkv with z, and beta with alpha (beta first).
+                let fz = t("attn_qkv_gate.weight");
+                let (qkv_n, z_n) = ((n_qkv * hidden) as u64, (inner * hidden) as u64);
+                self.add(format!("{l}.in_proj_qkv.weight"), &fz, Some((0, qkv_n)), reorder(hv * hidden, 2 * qk * hidden, n_qkv * hidden), Some(vec![n_qkv, hidden]));
+                self.add(format!("{l}.in_proj_z.weight"), &fz, Some((qkv_n, z_n)), reorder(hv * hidden, 0, inner * hidden), Some(vec![inner, hidden]));
+                let fb = t("ssm_beta_alpha.weight");
+                let nb = (nv * hidden) as u64;
+                self.add(format!("{l}.in_proj_b.weight"), &fb, Some((0, nb)), reorder(hidden, 0, nv * hidden), Some(vec![nv, hidden]));
+                self.add(format!("{l}.in_proj_a.weight"), &fb, Some((nb, nb)), reorder(hidden, 0, nv * hidden), Some(vec![nv, hidden]));
+            } else {
+                self.add(format!("{l}.in_proj_qkv.weight"), &t("attn_qkv.weight"), None, reorder(hv * hidden, 2 * qk * hidden, n_qkv * hidden), None);
+                self.add(format!("{l}.in_proj_z.weight"), &t("attn_gate.weight"), None, reorder(hv * hidden, 0, inner * hidden), None);
+                self.add(format!("{l}.in_proj_a.weight"), &t("ssm_alpha.weight"), None, reorder(hidden, 0, nv * hidden), None);
+                self.add(format!("{l}.in_proj_b.weight"), &t("ssm_beta.weight"), None, reorder(hidden, 0, nv * hidden), None);
+            }
             self.add(
                 format!("{l}.conv1d.weight"),
                 &t("ssm_conv1d.weight"),

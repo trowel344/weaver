@@ -98,6 +98,16 @@ fn renormalizes_by_default(j: &Json) -> bool {
     }
 }
 
+/// Qwen4's QSA indexer: `heads` query heads of `dim` score pooled keys
+/// (`ratio` tokens per block); attention reads at most `budget` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indexer {
+    pub heads: usize,
+    pub dim: usize,
+    pub ratio: usize,
+    pub budget: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArchConfig {
     pub hidden: usize,
@@ -159,6 +169,18 @@ pub struct ArchConfig {
     /// property the config states. Each one is a place where a new release could
     /// silently get the wrong behaviour; `weaver inspect` lists them.
     pub by_name: Vec<&'static str>,
+    /// Hyper-connection streams (`hc_count`); 0 is the plain residual.
+    pub hc: usize,
+    /// The streams' low-rank mixing width (`hc_lowrank`).
+    pub hc_low: usize,
+    /// The layer (0-based) that adds hashed n-gram embeddings (`ple_layer_ids`,
+    /// which the reference config counts from 1).
+    pub ple_layer: Option<usize>,
+    /// The sparse-attention selector on full-attention layers.
+    pub indexer: Option<Indexer>,
+    /// The GatedDeltaNet output gate (`output_gate_type`, else `hidden_act`):
+    /// `norm(o) * act(z)`. Qwen3.5 uses silu, Qwen4 sigmoid.
+    pub lin_gate_sigmoid: bool,
 }
 
 impl ArchConfig {
@@ -167,7 +189,29 @@ impl ArchConfig {
         let text = std::fs::read_to_string(&p)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
         let j = Json::parse(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Self::from_json(&j)
+        let mut c = Self::from_json(&j)?;
+        // A qwen4exp GGUF import wrote its config.json before the engine read
+        // these keys; its GGUF header has them.
+        if c.hc == 0 {
+            if let Ok(Some(q)) = crate::qwen4::Config::from_dir(dir.as_ref()) {
+                c.hc = q.hc;
+                c.hc_low = q.hc_low;
+                // Its config.json predates `output_gate_type`, and the GGUF
+                // header has no key for it: the architecture fixes it.
+                if !c.lin_gate_sigmoid {
+                    c.lin_gate_sigmoid = true;
+                    c.by_name.push("GatedDeltaNet sigmoid output gate (qwen4exp GGUF)");
+                }
+                c.ple_layer = Some(q.ple_layer);
+                c.indexer = (q.indexer_budget > 0).then_some(Indexer {
+                    heads: q.indexer_heads,
+                    dim: q.indexer_dim,
+                    ratio: q.indexer_ratio,
+                    budget: q.indexer_budget,
+                });
+            }
+        }
+        Ok(c)
     }
 
     pub fn from_json(j: &Json) -> io::Result<Self> {
@@ -291,6 +335,23 @@ impl ArchConfig {
             rotary_dim,
             zero_centered_norm,
             by_name,
+            lin_gate_sigmoid: j
+                .get("output_gate_type")
+                .and_then(|v| v.as_str())
+                .or_else(|| j.get("hidden_act").and_then(|v| v.as_str()))
+                == Some("sigmoid"),
+            hc: us(j, &["hc_count"]).filter(|&n| n > 1).unwrap_or(0),
+            hc_low: us(j, &["hc_lowrank"]).unwrap_or(0),
+            ple_layer: j
+                .get("ple_layer_ids")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_usize())
+                .and_then(|l| l.checked_sub(1)),
+            indexer: match (us(j, &["indexer_n_heads"]), us(j, &["indexer_head_dim"]), us(j, &["compress_ratio"]), us(j, &["indexer_budget"])) {
+                (Some(heads), Some(dim), Some(ratio), Some(budget)) if budget > 0 => Some(Indexer { heads, dim, ratio, budget }),
+                _ => None,
+            },
         })
     }
 

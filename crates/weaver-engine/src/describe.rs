@@ -206,7 +206,7 @@ impl ModelDesc {
                         clip: false,
                         value_norm: false,
                         kv_conv: None,
-                        select: None,
+                        select: cfg.indexer.map(|x| Selector { heads: x.heads, dim: x.dim, compress: x.ratio, budget: x.budget }),
                     })
                 };
                 let ffn = if cfg.is_moe_layer(i) {
@@ -231,14 +231,24 @@ impl ModelDesc {
                 } else {
                     Ffn::Dense { inter: cfg.intermediate }
                 };
-                Layer { mixer, ffn, extras: Vec::new() }
+                let mut extras = Vec::new();
+                if cfg.ple_layer == Some(i) {
+                    // The n-gram geometry lives in the table's metadata; the
+                    // description names the block and where it acts.
+                    extras.push(Extra::NgramEmbedding { order: 0, heads: 0, dim: 0, conv: 0 });
+                }
+                Layer { mixer, ffn, extras }
             })
             .collect();
         ModelDesc {
             engine: Engine::General,
             hidden: cfg.hidden,
             vocab: cfg.vocab,
-            residual: Residual::Plain,
+            residual: if cfg.hc > 1 {
+                Residual::Hyper { streams: cfg.hc, lowrank: cfg.hc_low }
+            } else {
+                Residual::Plain
+            },
             zero_centered_norm: cfg.zero_centered_norm,
             layers,
             looped: None,
@@ -468,6 +478,7 @@ impl fmt::Display for Ffn {
 impl fmt::Display for Extra {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Extra::NgramEmbedding { order: 0, .. } => write!(f, "ngram-embed"),
             Extra::NgramEmbedding { order, heads, dim, conv } => {
                 write!(f, "ngram-embed(order {order}, {heads} heads, {dim}, conv {conv})")
             }

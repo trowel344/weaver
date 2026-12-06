@@ -46,6 +46,9 @@ fn main() {
     let mut tokens = 512usize;
     let mut save: Option<PathBuf> = None;
     let mut reference: Option<PathBuf> = None;
+    // `--engine general`: run the checkpoint on the general engine (blocks from
+    // its description, experts read from the GGUF) instead of qwen4.rs.
+    let mut general = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -60,6 +63,10 @@ fn main() {
             "--ref-argmax" => {
                 i += 1;
                 reference = args.get(i).map(PathBuf::from);
+            }
+            "--engine" => {
+                i += 1;
+                general = args.get(i).map(|v| v == "general").unwrap_or(false);
             }
             other => {
                 eprintln!("unknown argument: {other}");
@@ -88,15 +95,30 @@ fn main() {
         std::process::exit(1);
     }
     let ids = &ids[..n + 1];
-    let mut model = Qwen4::load(&dir, n + 1).unwrap_or_else(|e| {
-        eprintln!("load {}: {e}", dir.display());
-        std::process::exit(1);
-    });
+    let mut model: Box<dyn FnMut(u32) -> Result<Vec<f32>, String>> = if general {
+        let loaded = weaver_engine::model::Model::load_dense(&dir).unwrap_or_else(|e| {
+            eprintln!("load {}: {e}", dir.display());
+            std::process::exit(1);
+        });
+        let mut m = loaded.model;
+        let (h, inter) = (m.cfg.hidden, m.cfg.moe_intermediate);
+        let mut ex = weaver_engine::expert::ShardExperts::open(&dir, h, inter, 64).unwrap_or_else(|e| {
+            eprintln!("experts {}: {e}", dir.display());
+            std::process::exit(1);
+        });
+        Box::new(move |t: u32| Ok(m.forward(&[t], &mut ex)))
+    } else {
+        let mut q = Qwen4::load(&dir, n + 1).unwrap_or_else(|e| {
+            eprintln!("load {}: {e}", dir.display());
+            std::process::exit(1);
+        });
+        Box::new(move |t: u32| q.forward(t))
+    };
     let mut sum = 0.0f64;
     let mut picks = Vec::with_capacity(n);
     let started = std::time::Instant::now();
     for (at, pair) in ids.windows(2).enumerate() {
-        let logits = model.forward(pair[0]).unwrap_or_else(|e| {
+        let logits = model(pair[0]).unwrap_or_else(|e| {
             eprintln!("forward at {at}: {e}");
             std::process::exit(1);
         });

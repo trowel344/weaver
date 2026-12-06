@@ -337,9 +337,70 @@ fn shared_mlp(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Option<Dens
     Ok(Some(DenseMlp { gate, up, down }))
 }
 
+/// One hyper-connection: `q` is its tensor prefix (`...attn_hyper_connection`).
+/// `inject`: a block's connection (mix in and inject); the head's reduce has
+/// only the mix-in half.
+pub fn load_hyper(sh: &Shards, cfg: &ArchConfig, q: &str, inject: bool) -> io::Result<crate::blocks::hyper::Hyper> {
+    let width = cfg.hc * cfg.hidden;
+    let one = |s: &str| vec![format!("{q}.{s}")];
+    let norm = sh.require(&one("hc_norm.weight"), "hc_norm")?;
+    let down = sh.require_proj(&one("input_mix_weight_down.weight"), "input_mix_weight_down")?;
+    let up = sh.require_proj(&one("input_mix_weight_up.weight"), "input_mix_weight_up")?;
+    expect("hc_norm", norm.len(), width)?;
+    expect("input_mix_weight_down", down.len(), cfg.hc_low * width)?;
+    expect("input_mix_weight_up", up.len(), width * cfg.hc_low)?;
+    let inject = if inject {
+        let w = sh.require_proj(&one("block_inject_weight.weight"), "block_inject_weight")?;
+        expect("block_inject_weight", w.len(), cfg.hc * width)?;
+        Some(w)
+    } else {
+        None
+    };
+    Ok(crate::blocks::hyper::Hyper { norm, down, inject, up, hc: cfg.hc, hidden: cfg.hidden, low: cfg.hc_low })
+}
+
+/// Layer `i`'s hashed n-gram block. The hash geometry comes from the table's
+/// metadata (`spec`); the projections and norms are ordinary tensors.
+pub fn load_ple(sh: &Shards, cfg: &ArchConfig, i: usize, spec: crate::blocks::ple::NgramSpec) -> io::Result<crate::blocks::ple::Ple> {
+    let width = cfg.hc * cfg.hidden;
+    let get = |s: &str| sh.require(&names(sh, i, &[s]), s);
+    let key = sh.require_proj(&names(sh, i, &["ple.key_proj.weight"]), "ple.key_proj")?;
+    let value = sh.require_proj(&names(sh, i, &["ple.value_proj.weight"]), "ple.value_proj")?;
+    expect("ple.key_proj", key.len(), width * cfg.hidden)?;
+    expect("ple.value_proj", value.len(), cfg.hidden * cfg.hidden)?;
+    let conv = get("ple.conv1d.weight")?;
+    expect("ple.conv1d", conv.len(), width * spec.ple_conv)?;
+    Ok(crate::blocks::ple::Ple {
+        spec,
+        key,
+        value,
+        conv,
+        norm_conv: get("ple.norm_conv.weight")?,
+        norm_key: get("ple.norm_key.weight")?,
+        norm_query: get("ple.norm_query.weight")?,
+    })
+}
+
 pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> {
-    let input_norm = sh.require(&names(sh, i, &["input_layernorm.weight"]), "input_layernorm")?;
-    let post_norm = sh.require(&names(sh, i, &["post_attention_layernorm.weight"]), "post_attention_layernorm")?;
+    // A hyper-connection model has no per-layer norms: each connection norms
+    // its own streams.
+    let hyper = if cfg.hc > 1 {
+        let p = format!("{}layers.{i}", sh.prefix());
+        Some(Box::new(crate::model::LayerHyper {
+            attn: load_hyper(sh, cfg, &format!("{p}.attn_hyper_connection"), true)?,
+            mlp: load_hyper(sh, cfg, &format!("{p}.mlp_hyper_connection"), true)?,
+        }))
+    } else {
+        None
+    };
+    let (input_norm, post_norm) = if hyper.is_some() {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            sh.require(&names(sh, i, &["input_layernorm.weight"]), "input_layernorm")?,
+            sh.require(&names(sh, i, &["post_attention_layernorm.weight"]), "post_attention_layernorm")?,
+        )
+    };
 
     let attn = match cfg.layer_kind(i) {
         LayerKind::Linear => {
@@ -432,7 +493,7 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
         Mlp::Dense(DenseMlp { gate, up, down })
     };
 
-    let mut layer = Layer { input_norm, post_norm, attn, mlp };
+    let mut layer = Layer { input_norm, post_norm, attn, mlp, hyper, ple: None };
     if cfg.zero_centered_norm {
         // Qwen3.5 stores norm weights around zero and applies `x * (1 + w)`.
         // Folding the 1 in here keeps every consumer at `x * w`. The GDN gated

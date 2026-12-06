@@ -68,10 +68,70 @@ fn resident_bytes() -> u64 {
 }
 
 pub struct Layer {
+    /// Empty when the model carries its residual as hyper-connection streams.
     pub input_norm: Vec<f32>,
     pub post_norm: Vec<f32>,
     pub attn: Attn,
     pub mlp: Mlp,
+    /// The streams' connections into this layer's attention and MLP.
+    pub hyper: Option<Box<LayerHyper>>,
+    /// Hashed n-gram embeddings added to the streams before this layer.
+    pub ple: Option<Box<crate::blocks::ple::Ple>>,
+}
+
+/// What a hyper-connection model carries beyond its layers: the reduce of the
+/// streams before the head, and the hashed n-gram block's table and state.
+pub struct Streams {
+    pub out: crate::blocks::hyper::Hyper,
+    /// The GGUF holding `per_layer_token_embd.weight` (the n-gram table).
+    pub table: Option<weaver_model::gguf::Gguf>,
+    pub ple_state: crate::blocks::ple::PleState,
+    /// The two previous token ids, for the n-gram hash.
+    pub prev: [u32; 2],
+    /// The id n-gram windows reset on.
+    pub ple_eos: u32,
+}
+
+impl Streams {
+    fn load(dir: &Path, sh: &Shards, cfg: &ArchConfig, layers: &mut [Layer]) -> io::Result<Streams> {
+        let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+        let out = weights::load_hyper(sh, cfg, &format!("{}hyper_connection_mixer", sh.prefix()), false)?;
+        let (mut table, mut ple_eos) = (None, 0);
+        if let Some(l) = cfg.ple_layer {
+            // The n-gram geometry (hash multipliers, per-head primes, offsets)
+            // is metadata of the GGUF that carries the table.
+            let q = crate::qwen4::Config::from_dir(dir)
+                .map_err(bad)?
+                .ok_or_else(|| bad(format!("{}: n-gram embeddings need the qwen4exp GGUF metadata", dir.display())))?;
+            let spec = q.ngram_spec();
+            ple_eos = spec.ple_eos;
+            let ple = weights::load_ple(sh, cfg, l, spec)?;
+            layers.get_mut(l).ok_or_else(|| bad(format!("ple layer {l} is past the stack")))?.ple = Some(Box::new(ple));
+            let main = crate::qwen4::gguf_path(dir).ok_or_else(|| bad(format!("{}: no GGUF for the n-gram table", dir.display())))?;
+            let g = weaver_model::gguf::Gguf::open(&main)?;
+            table = Some(if g.tensor("per_layer_token_embd.weight").is_some() {
+                g
+            } else {
+                let p = crate::qwen4::ngram_file(dir, &main, &g)
+                    .map_err(bad)?
+                    .ok_or_else(|| bad(crate::qwen4::ngram_missing(dir, &main, &g)))?;
+                weaver_model::gguf::Gguf::open(&p)?
+            });
+        }
+        Ok(Streams { out, table, ple_state: crate::blocks::ple::PleState::new(), prev: [ple_eos; 2], ple_eos })
+    }
+
+    fn reset(&mut self) {
+        self.ple_state = crate::blocks::ple::PleState::new();
+        self.prev = [self.ple_eos; 2];
+    }
+}
+
+/// A layer's hyper-connections (`docs/design/unified-engine.md`, residual
+/// topology): one before the attention, one before the MLP.
+pub struct LayerHyper {
+    pub attn: crate::blocks::hyper::Hyper,
+    pub mlp: crate::blocks::hyper::Hyper,
 }
 
 impl Layer {
@@ -108,6 +168,10 @@ pub struct Model {
     shed_on_load: bool,
     /// How many layer projections that pass already registered.
     shed_layers: usize,
+    /// Hyper-connection models: the reduce before the head, the n-gram table
+    /// and the per-sequence state of the n-gram block. `None` for a plain
+    /// residual.
+    pub streams: Option<Box<Streams>>,
 }
 
 /// Move one layer's dense projections to 4 bits on the card and drop their host
@@ -450,16 +514,19 @@ impl Model {
             eprintln!("  load: embed {:.2}s", phase.elapsed().as_secs_f64());
         }
         let phase = std::time::Instant::now();
-        let mut norm = sh.require(
-            &[format!("{prefix}norm.weight"), "model.norm.weight".to_string()],
-            "final norm",
-        )?;
+        // A hyper-connection model reduces its streams before the head and has
+        // no final norm.
+        let mut norm = if cfg.hc > 1 {
+            Vec::new()
+        } else {
+            sh.require(&[format!("{prefix}norm.weight"), "model.norm.weight".to_string()], "final norm")?
+        };
         if cfg.zero_centered_norm {
             for v in norm.iter_mut() {
                 *v += 1.0;
             }
         }
-        if norm.len() != cfg.hidden {
+        if cfg.hc <= 1 && norm.len() != cfg.hidden {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("final norm is {} elements, expected hidden={}", norm.len(), cfg.hidden),
@@ -630,6 +697,11 @@ impl Model {
             crate::gpu::kv_plan(ctx_hint);
         }
 
+        let streams = if cfg.hc > 1 {
+            Some(Box::new(Streams::load(dir, &sh, &cfg, &mut layers)?))
+        } else {
+            None
+        };
         Ok(Loaded {
             model: Model {
                 cache: KvCache::new_with_width(cfg.n_layers, 0, width),
@@ -644,6 +716,7 @@ impl Model {
                 norm,
                 lm_head,
                 tied,
+                streams,
             },
             experts,
             unused,
@@ -1338,6 +1411,9 @@ impl Model {
         // Nothing of the old conversation survives, so nothing comes home.
         self.dev.discard();
         self.cache.reset();
+        if let Some(s) = self.streams.as_mut() {
+            s.reset();
+        }
     }
 
     /// Build the device-resident decode's engine now (see
@@ -1548,6 +1624,9 @@ impl Model {
         let n = tokens.len();
         assert!(n > 0, "need at least one token");
         let hidden = self.cfg.hidden;
+        if self.streams.is_some() {
+            return self.forward_streams(tokens, experts, opts);
+        }
 
         // Decode on the device when everything it needs is there. Anything that
         // wants to look inside the step (a trace, a calibration pass, the probe,
@@ -1840,6 +1919,98 @@ impl Model {
         ForwardOut { last, rows, exit, hidden: hidden_out }
     }
 
+    /// The forward pass of a hyper-connection model, on the host.
+    ///
+    /// The residual is `hc` streams of `hidden` per row. Each block reads the
+    /// streams through its connection (`prepare`: norm, low-rank mix, mean) and
+    /// writes back through it (`inject`); the n-gram block, where there is one,
+    /// adds into the streams before its layer; the head reads the streams'
+    /// reduce. The attention, GatedDeltaNet and MoE are the plain model's own.
+    /// Prefill rows run one layer at a time like `run_rows`; the n-gram block is
+    /// sequential over rows (its convolution and hash carry state).
+    fn forward_streams(&mut self, tokens: &[u32], experts: &mut dyn ExpertSource, opts: ForwardOpts) -> ForwardOut {
+        let n = tokens.len();
+        let (h, eps) = (self.cfg.hidden, self.cfg.rms_eps);
+        let hc = self.cfg.hc;
+        let width = hc * h;
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        let mut x = vec![0.0f32; n * width];
+        let mut row = vec![0.0f32; h];
+        for (r, &t) in tokens.iter().enumerate() {
+            assert!((t as usize) < self.cfg.vocab, "token {t} outside vocab {}", self.cfg.vocab);
+            self.embed.row_into(t as usize, h, &mut row);
+            for st in 0..hc {
+                x[r * width + st * h..r * width + (st + 1) * h].copy_from_slice(&row);
+            }
+        }
+        let streams = self.streams.as_mut().expect("forward_streams without streams");
+        let prev0 = streams.prev;
+        let mut branch = vec![0.0f32; n * h];
+        let mut normed = vec![0.0f32; n * width];
+        for i in 0..self.layers.len() {
+            let layer = &self.layers[i];
+            let hy = layer.hyper.as_ref().expect("a hyper-connection model's layer without connections");
+            if let (Some(ple), Some(table)) = (layer.ple.as_ref(), streams.table.as_ref()) {
+                let mut prev = streams.prev;
+                for (r, &t) in tokens.iter().enumerate() {
+                    let xr = &mut x[r * width..(r + 1) * width];
+                    let add = ple
+                        .forward(table, xr, prev, t, &mut streams.ple_state)
+                        .unwrap_or_else(|e| panic!("n-gram block: {e}"));
+                    for (a, b) in xr.iter_mut().zip(&add) {
+                        *a += b;
+                    }
+                    prev = [prev[1], t];
+                }
+            }
+            for (conn, is_attn) in [(&hy.attn, true), (&hy.mlp, false)] {
+                for r in 0..n {
+                    let (b, nm) = conn.prepare(&x[r * width..(r + 1) * width], eps);
+                    branch[r * h..(r + 1) * h].copy_from_slice(&b);
+                    normed[r * width..(r + 1) * width].copy_from_slice(&nm);
+                }
+                let out = if is_attn {
+                    layer.attn.forward(&self.cfg, &mut self.cache.layers[i], &branch, n)
+                } else {
+                    match &layer.mlp {
+                        Mlp::Moe(p) => moe::moe_block(p, &branch, n, h, i, experts),
+                        Mlp::Dense(d) => {
+                            let inter = d.down.len() / h;
+                            moe::expert_mlp_rows(&branch, n, &d.gate, &d.up, &d.down, h, inter)
+                        }
+                    }
+                };
+                for r in 0..n {
+                    conn.inject(
+                        &normed[r * width..(r + 1) * width],
+                        &out[r * h..(r + 1) * h],
+                        &mut x[r * width..(r + 1) * width],
+                        eps,
+                    );
+                }
+            }
+        }
+        // The n-gram window advances by the rows this forward consumed.
+        let mut prev = prev0;
+        for &t in tokens {
+            prev = [prev[1], t];
+        }
+        streams.prev = prev;
+
+        let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+        let want: Vec<usize> = if opts.all_logits { (0..n).collect() } else { vec![n - 1] };
+        let mut rows = Vec::with_capacity(want.len());
+        for r in want {
+            let hidden = streams.out.reduce(&x[r * width..(r + 1) * width], eps);
+            let mut logits = vec![0.0f32; self.cfg.vocab];
+            math::matvec_w(head, self.cfg.vocab, h, &hidden, None, &mut logits);
+            rows.push(logits);
+        }
+        let last = rows.last().cloned().unwrap_or_default();
+        ForwardOut { last, rows, exit: None, hidden: Vec::new() }
+    }
+
     /// A forward pass with explicit [`ForwardOpts`].
     pub fn forward_opts(&mut self, tokens: &[u32], experts: &mut dyn ExpertSource, opts: ForwardOpts) -> ForwardOut {
         self.forward_inner(tokens, experts, None, opts)
@@ -1874,6 +2045,7 @@ impl Model {
             cfg,
             shed_on_load: false,
             shed_layers: 0,
+            streams: None,
         }
     }
 

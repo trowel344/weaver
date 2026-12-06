@@ -53,6 +53,11 @@ pub(super) fn cfg() -> ArchConfig {
         rotary_dim: 4,
         zero_centered_norm: false,
         by_name: Vec::new(),
+        hc: 0,
+        hc_low: 0,
+        ple_layer: None,
+        indexer: None,
+        lin_gate_sigmoid: false,
     }
 }
 

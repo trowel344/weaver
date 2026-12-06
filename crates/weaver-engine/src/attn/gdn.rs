@@ -94,7 +94,8 @@ impl Gdn {
     /// touched, when it does not apply or the card declines; the caller then
     /// runs [`Gdn::forward`] on the host.
     pub(super) fn forward_rs(&self, cfg: &ArchConfig, cache: &mut LayerCache, n: usize, x_dev: u64, r_dev: u64) -> bool {
-        if n < crate::gpu::prefill_min_rows() || crate::calib::capture(|_| true).is_some() || checkpointing() {
+        // The device kernels gate with silu.
+        if n < crate::gpu::prefill_min_rows() || crate::calib::capture(|_| true).is_some() || checkpointing() || cfg.lin_gate_sigmoid {
             return false;
         }
         let hidden = cfg.hidden;
@@ -198,7 +199,7 @@ impl Gdn {
         // A long batch, outside calibration (which needs the intermediates on
         // the host), with the three big projections at 4 bits on the card: the
         // whole layer runs there and only the result comes home.
-        if n >= crate::gpu::prefill_min_rows() && crate::calib::capture(|_| true).is_none() && !checkpointing() {
+        if n >= crate::gpu::prefill_min_rows() && crate::calib::capture(|_| true).is_none() && !checkpointing() && !cfg.lin_gate_sigmoid {
             let dev = (
                 crate::gpu::q4_device_of(&self.in_qkv, conv_dim, hidden),
                 crate::gpu::q4_device_of(&self.in_z, vd, hidden),
@@ -233,6 +234,7 @@ impl Gdn {
         // gated output, the state is advanced in place, and the conv history is
         // rolled forward here exactly as the host loop would.
         if n >= crate::gpu::prefill_min_rows()
+            && !cfg.lin_gate_sigmoid
             && crate::gpu::gdn_prefill(
                 &mixed_all, &cache.conv, &self.conv, &mut z_all, &b_all, &a_all, &self.a_log,
                 &self.dt_bias, &self.norm, &mut cache.state, n, conv_dim, taps, nkh, nvh, dk, dv,
@@ -336,8 +338,14 @@ impl Gdn {
                     }
                 }
                 math::rmsnorm(&mut head, &self.norm, cfg.rms_eps);
-                for v in 0..dv {
-                    head[v] *= math::silu(z[h * dv + v]);
+                if cfg.lin_gate_sigmoid {
+                    for v in 0..dv {
+                        head[v] *= math::sigmoid(z[h * dv + v]);
+                    }
+                } else {
+                    for v in 0..dv {
+                        head[v] *= math::silu(z[h * dv + v]);
+                    }
                 }
                 o[h * dv..(h + 1) * dv].copy_from_slice(&head);
             }
