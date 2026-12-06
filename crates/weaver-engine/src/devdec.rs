@@ -1879,14 +1879,22 @@ mod imp {
                         // `begin_layer` makes everything look resident. Not in
                         // the chunked path, whose slots are reused within the layer.
                         let deferred_in = crate::defer::take(i);
+                        // A native source runs the layer's routed experts itself:
+                        // one call, its own pools and kernels (`expert::native`).
+                        let native_ran = experts
+                            .moe_dev(i, &sel, &w, b.normed, b.y, 1)
+                            .map(|done| done && dev::axpy(b.x, b.y, 1.0, hidden));
                         // Deferral moves a layer's experts into the next layer;
                         // a stream model injects each layer's output first.
-                        let (late_ids, late_w) = if wanted.len() > room || hcn > 0 {
+                        let (late_ids, late_w) = if wanted.len() > room || hcn > 0 || native_ran.is_some() {
                             (Vec::new(), Vec::new())
                         } else {
                             moe::deferred_of(i, &(sel.clone(), w.clone()), experts)
                         };
-                        let shared_in = if wanted.len() > room {
+                        let shared_in = if let Some(done) = native_ran {
+                            ok = ok && done;
+                            false
+                        } else if wanted.len() > room {
                             if room == 0 {
                                 return None;
                             }

@@ -46,6 +46,9 @@ fn main() {
     let mut payload_only = false;
     let mut rtn = false;
     let mut roots_bf16 = false;
+    // `--native PREFIX`: write only the native expert container (the GGUF's own
+    // blocks, `PREFIX.bin` / `.json`) for a GGUF-backed `--src`.
+    let mut native: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -58,6 +61,7 @@ fn main() {
             "--payload-only" => payload_only = true,
             "--rtn-payload" => rtn = true,
             "--roots-bf16" => roots_bf16 = true,
+            "--native" => native = args.get(i + 1).cloned().map(PathBuf::from),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -70,10 +74,23 @@ fn main() {
         i += 1;
         if matches!(
             args[i - 1].as_str(),
-            "--src" | "--dense" | "--container" | "--group"
+            "--src" | "--dense" | "--container" | "--group" | "--native"
         ) {
             i += 1;
         }
+    }
+    if let (Some(src), Some(prefix)) = (&src, &native) {
+        let r = (|| -> Result<(), String> {
+            let cfg = weaver_engine::cfg::ArchConfig::from_dir(src).map_err(|e| e.to_string())?;
+            let gguf = weaver_engine::qwen4::gguf_path(src).ok_or_else(|| format!("no GGUF in {}", src.display()))?;
+            eprintln!("pack-q4: native experts of {} -> {}.bin", gguf.display(), prefix.display());
+            weaver_engine::expert::native::write_container(&gguf, prefix, cfg.n_layers, cfg.n_experts, cfg.hidden, cfg.moe_intermediate)
+        })();
+        if let Err(e) = r {
+            eprintln!("pack-q4: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let (Some(src), Some(dense)) = (src, dense) else {
         eprintln!(

@@ -32,6 +32,7 @@ mod container;
 #[cfg(test)]
 mod fixtures;
 mod layout;
+pub mod native;
 mod paged;
 mod q4;
 mod source;

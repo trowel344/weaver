@@ -2015,25 +2015,43 @@ impl Model {
         let (h, eps) = (self.cfg.hidden, self.cfg.rms_eps);
         let hc = self.cfg.hc;
         let width = hc * h;
-        // One token: the device-resident step, with the streams on the card.
-        if n == 1 && !opts.all_logits && !opts.want_hidden && crate::devdec::enabled() {
-            let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
-            let parts = crate::devdec::Parts {
-                cfg: &self.cfg,
-                layers: &self.layers,
-                embed: &self.embed,
-                head,
-                norm: &self.norm,
-                cache: &mut self.cache,
-                streams: self.streams.as_deref_mut(),
-            };
-            if let Some(last) = self.dev.step(parts, tokens[0], experts) {
-                if let Some(st) = self.streams.as_mut() {
-                    st.prev = [st.prev[1], tokens[0]];
+        // A token, or a prompt too short for the on-card prefill: the
+        // device-resident step, a token at a time, with the streams on the card.
+        // Whatever it declines (from the first token it cannot take) runs on
+        // the host below.
+        let mut tokens = tokens;
+        if n < crate::gpu::prefill_min_rows() && !opts.all_logits && !opts.want_hidden && crate::devdec::enabled() {
+            let mut last = None;
+            let mut done = 0;
+            for &t in tokens {
+                let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+                let parts = crate::devdec::Parts {
+                    cfg: &self.cfg,
+                    layers: &self.layers,
+                    embed: &self.embed,
+                    head,
+                    norm: &self.norm,
+                    cache: &mut self.cache,
+                    streams: self.streams.as_deref_mut(),
+                };
+                match self.dev.step(parts, t, experts) {
+                    Some(l) => {
+                        if let Some(st) = self.streams.as_mut() {
+                            st.prev = [st.prev[1], t];
+                        }
+                        last = Some(l);
+                        done += 1;
+                    }
+                    None => break,
                 }
+            }
+            if done == n {
+                let last = last.unwrap_or_default();
                 return ForwardOut { rows: vec![last.clone()], last, exit: None, hidden: Vec::new() };
             }
+            tokens = &tokens[done..];
         }
+        let n = tokens.len();
         self.dev.sync_host(&mut self.cache);
         self.dev.invalidate();
         let mut x = vec![0.0f32; n * width];

@@ -742,6 +742,26 @@ pub fn moe_block_rs(
     }
     crate::pftrace::add(14, tpg);
 
+    // A native source runs every row's routed experts in one call; their sum
+    // goes straight into the residual (the shared expert still accumulates).
+    let mut native_done = false;
+    if experts.runs_moe() {
+        let ids: Vec<u32> = routes.iter().flat_map(|(s, _)| s.iter().copied()).collect();
+        let wts: Vec<f32> = routes.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+        if ids.len() == n * p.top_k {
+            if let Some(tmp) = crate::gpu::alloc(n * hidden * 4) {
+                let r = experts.moe_dev(layer, &ids, &wts, x_dev, tmp, n);
+                let added = r == Some(true) && crate::gpu::dev::axpy(r_dev, tmp, 1.0, n * hidden);
+                crate::gpu::free_ptr(tmp);
+                match r {
+                    Some(_) if !added => return false,
+                    Some(_) => native_done = true,
+                    None => {}
+                }
+            }
+        }
+    }
+
     let tst = std::time::Instant::now();
     if !crate::gpu::moe_begin_dev(x_dev, n, hidden) {
         return false;
@@ -749,7 +769,7 @@ pub fn moe_block_rs(
     crate::pftrace::add(15, tst);
     // From here on experts land in the device accumulator: there is no host
     // copy of the rows to fall back on (`run_group` with empty `x` asserts).
-    let mut remaining = wanted.clone();
+    let mut remaining = if native_done { Vec::new() } else { wanted.clone() };
     loop {
         let tw = std::time::Instant::now();
         let Some(first) = experts.next_ready(layer, &mut remaining) else {

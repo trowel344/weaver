@@ -40,7 +40,7 @@
 //! history for each of the four convolutions. The depth mixture is per token,
 use std::io;
 
-mod cache;
+pub(crate) mod cache;
 mod config;
 mod experts;
 pub mod gguf;

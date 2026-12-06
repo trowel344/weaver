@@ -140,6 +140,18 @@ pub trait ExpertSource {
     /// a stream sync; batching the *experts* turns 2 x top_k of those into 2. The
     /// default is `false` (call `expert()` per id), so a source holding f32
     /// weights, and every CPU build, is unaffected.
+    /// Run layer `layer`'s routed experts for `n` rows on the card: `ids` and
+    /// `weights` are `n * top_k` (row-major), `x_dev` / `out_dev` are `[n][hidden]`
+    /// device rows, and `out_dev` is overwritten with each row's weighted sum.
+    /// `None`: this source does not (the caller computes them itself).
+    fn runs_moe(&self) -> bool {
+        false
+    }
+
+    fn moe_dev(&mut self, _layer: usize, _ids: &[u32], _weights: &[f32], _x_dev: u64, _out_dev: u64, _n: usize) -> Option<bool> {
+        None
+    }
+
     fn expert_mlp_batch(
         &mut self,
         _layer: usize,

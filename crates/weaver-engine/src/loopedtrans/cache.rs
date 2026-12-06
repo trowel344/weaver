@@ -11,7 +11,7 @@ use weaver_model::safetensors::SafeTensors;
 /// Slots for one encoding's experts (all such layers share a shape).
 #[derive(Default)]
 pub(crate) struct Pool {
-    slot_bytes: usize,
+    pub(crate) slot_bytes: usize,
     /// Experts of this encoding in the model.
     count: usize,
     pub(crate) slots: Vec<u64>,
@@ -74,6 +74,8 @@ pub struct ExpertGeom {
     /// `heads * head_dim` of the widest attention, for the scratch reserve.
     pub attn_width: usize,
     pub core: (usize, usize),
+    /// VRAM left free beyond the KV and the scratch estimate.
+    pub headroom: usize,
 }
 
 impl LoopConfig {
@@ -88,6 +90,9 @@ impl LoopConfig {
             vocab: self.vocab,
             attn_width: self.heads * self.head_dim,
             core: self.looped.as_ref().map_or((0, 0), |l| (l.start, l.end)),
+            // 1.2 GiB, not 640 MiB: with the smaller reserve Inkling's attention
+            // scratch could not allocate at prefill (measured 2026-11-25).
+            headroom: 1228 << 20,
         }
     }
 }
@@ -652,6 +657,13 @@ fn nat_autoload(dir: &std::path::Path) {
     });
 }
 
+/// Use the native container at `prefix` (`.json` / `.bin`) for this process,
+/// when none has been chosen yet: the general engine's packed checkpoints keep
+/// theirs beside `dense/`, not at Inkling's `<dir>-nat`.
+pub(crate) fn nat_use(prefix: &str) {
+    NAT_PREFIX.get_or_init(|| Some(prefix.to_string()));
+}
+
 pub(crate) fn nat_store() -> Option<&'static NatStore> {
     static S: std::sync::OnceLock<Option<NatStore>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
@@ -792,7 +804,7 @@ impl GpuExperts {
                 // run fell back to host attention or refused outright — 512
                 // tokens of prefill panicked at the default budget and worked at
                 // WEAVER_LOOP_EXPERT_MIB=5200 (measured 2026-11-25).
-                (free.max(0) as usize).saturating_sub((1228 << 20) + kv_reserve + scratch)
+                (free.max(0) as usize).saturating_sub(cfg.headroom + kv_reserve + scratch)
             }
         };
         let total: usize = bytes_by.iter().sum();

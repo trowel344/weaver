@@ -134,6 +134,66 @@ fn rss_mib() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The native-expert run: same prompt, same teacher-forced decode and the same
+/// result lines as the int4 pager's, without its pager-specific statistics.
+fn native_bench(dense: &std::path::Path, prompt: usize, decode: usize) {
+    let mut model = Model::load_dense(dense).expect("load dense weights").model;
+    let c = model.cfg.clone();
+    model.upload_to_gpu();
+    if std::env::var("WEAVER_DENSE_Q4").map(|v| v == "1").unwrap_or(false) {
+        model.shed_dense_to_q4();
+        // The 4-bit copies are on the card: their host pages are RAM the
+        // expert tier can use.
+        let freed = model.release_host_pages();
+        eprintln!("  host pages released: {:.0} MiB", freed as f64 / MIB);
+    }
+    model.prepare_device_decode();
+    let kv = model.reserve_kv_mirrors();
+    let mut experts = weaver_engine::expert::native::NativeExperts::for_model(&c, dense, kv as usize).expect("native experts");
+    let (stream, input) = tokens_for(c.vocab, prompt + decode, dense);
+    eprintln!("A2INPUT {input}");
+    let t = Instant::now();
+    let mut prev = model.forward(&stream[..prompt], &mut experts);
+    let ttft = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let mut nll = 0.0f64;
+    let mut half_t = None;
+    let mut half_hits = (0, 0);
+    for i in 0..decode {
+        if i == decode / 2 {
+            half_t = Some(Instant::now());
+            half_hits = experts.hits();
+        }
+        let tok = stream[prompt + i];
+        let m = prev.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let lse = m + prev.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln();
+        nll += lse - prev[tok as usize] as f64;
+        prev = model.forward(&[tok], &mut experts);
+    }
+    let secs = t.elapsed().as_secs_f64();
+    let n = decode.max(1) as f64;
+    let (hits, misses) = experts.hits();
+    if let Some(h) = half_t {
+        let (dh, dm) = (hits - half_hits.0, misses - half_hits.1);
+        println!(
+            "A2HALF second_half_tok_s={:.2} hit_rate={:.4}",
+            (decode - decode / 2) as f64 / h.elapsed().as_secs_f64(),
+            dh as f64 / (dh + dm).max(1) as f64
+        );
+    }
+    println!("A2NLL mean_nll={:.6} ppl={:.4} tokens={decode}", nll / n, (nll / n).exp());
+    println!("A2TTFT ms={ttft:.0} prompt={prompt}");
+    let (rb, rh, rs) = experts.ram_stats();
+    println!("A2RAM bytes_mib={:.0} hits={rh} saved={rs}", rb as f64 / MIB);
+    println!(
+        "A2RESULT decode_tok_s={:.2} decode_ms={:.0} steps={decode} native_hit_rate={:.4} vram_used_mib={:.0}",
+        decode as f64 / secs,
+        secs * 1e3,
+        hits as f64 / (hits + misses).max(1) as f64,
+        gpu::resident_bytes() as f64 / MIB
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dense = PathBuf::from(args.first().cloned().unwrap_or_else(|| {
@@ -145,6 +205,11 @@ fn main() {
     let prompt: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
     let decode: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(16);
 
+    // A native container (`.../experts-nat`): the shared native pager.
+    if container_path.with_extension("json").is_file() && container_path.to_string_lossy().ends_with("-nat") {
+        native_bench(&dense, prompt, decode);
+        return;
+    }
     let (layout, blobs) = q4::layout_of_file(&container_path).expect("container header");
     let loaded = Model::load_dense(&dense).expect("load dense weights");
     let mut model = loaded.model;

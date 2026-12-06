@@ -739,6 +739,37 @@ impl Session {
                         c.n_layers * c.n_experts
                     ));
                 }
+                // Which form of the experts to page: the GGUF's own blocks
+                // (`experts-nat`, exact) or Weaver's int4 (`experts.q4`). Bytes
+                // are what limit decode, so the smaller one, unless
+                // `WEAVER_EXPERTS=native|int4` says otherwise. (Qwen4 Q4_K_M:
+                // int4 17.1 GB, 28-30 tok/s, NLL 1.608; native 19.5 GB, 20 tok/s,
+                // NLL 1.522. An IQ2/IQ3 GGUF's own blocks are the smaller.)
+                let nat = crate::expert::native::container_beside(dense);
+                let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX);
+                let native = use_gpu
+                    && match std::env::var("WEAVER_EXPERTS").as_deref() {
+                        Ok("native") => nat.is_some(),
+                        Ok("int4") => false,
+                        _ => nat.as_ref().is_some_and(|p| size(&p.with_extension("bin")) < size(container)),
+                    };
+                let native_src = if native {
+                    match crate::expert::native::NativeExperts::for_model(&c, dense, 0) {
+                        Ok(nx) => {
+                            note!("  experts: the checkpoint's own blocks (native pager)");
+                            Some(nx)
+                        }
+                        Err(e) => {
+                            note!("  experts: native pager unavailable ({e}); paging int4");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (src, slots): (Box<dyn ExpertSource>, usize) = if let Some(nx) = native_src {
+                    (Box::new(nx), 0)
+                } else {
                 let slots = opts
                     .slots
                     .unwrap_or_else(|| match gpu::mem_info() {
@@ -800,6 +831,8 @@ impl Session {
                         note!("  experts: + {staged} prefetch slots (router lookahead)");
                     }
                 }
+                (Box::new(paged), slots)
+                };
                 let name = dense
                     .parent()
                     .and_then(|p| p.file_name())
@@ -808,7 +841,7 @@ impl Session {
                     .to_string();
                 (
                     model,
-                    Box::new(paged) as Box<dyn ExpertSource>,
+                    src,
                     name,
                     slots,
                     Some(dense.clone()),
