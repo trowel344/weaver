@@ -41,6 +41,9 @@ pub struct Gqa {
     /// whole projection — the size tells us which, so no config flag is needed.
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+    /// The sparse-attention selector (Qwen4): past its exact range, a row
+    /// attends only to the positions it selects.
+    pub indexer: Option<Box<crate::blocks::qsa::QsaWeights>>,
 }
 
 /// Apply a QK-norm weight that may be sized per head or over the whole
@@ -168,6 +171,10 @@ impl Gqa {
     /// The device-resident form over the residual stream: rows from `x_dev`,
     /// the output added into `r_dev`. `false`, nothing touched, if it declines.
     pub(super) fn forward_rs(&self, cfg: &ArchConfig, cache: &mut LayerCache, n: usize, x_dev: u64, r_dev: u64) -> bool {
+        // The selector needs each row's input on the host (its keys are state).
+        if self.indexer.is_some() {
+            return false;
+        }
         let io = crate::gpu::RsIo { x: x_dev, r: r_dev, gates: None };
         self.forward_device_io(cfg, cache, &[], n, Some(&io)).is_some()
     }
@@ -274,10 +281,23 @@ impl Gqa {
         let qw = nh * stride;
         let rd = cfg.rotary_dim.min(hd);
 
+        // The selector sees every row (its pooled keys are sequence state);
+        // rows past its exact range get the positions they may read.
+        let base0 = cache.len;
+        let sels: Vec<Option<Vec<usize>>> = match (&self.indexer, cfg.qsa_spec()) {
+            (Some(w), Some(spec)) => (0..n)
+                .map(|r| crate::blocks::qsa::update(&spec, w, &mut cache.qsa, &x[r * hidden..(r + 1) * hidden], base0 + r))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let sparse = sels.iter().any(|s| s.is_some());
+
         // A prefill-sized batch, outside calibration, with all four projections
         // at 4 bits on the card and no biases: the whole layer runs there.
-        if let Some(res) = self.forward_device(cfg, cache, x, n) {
-            return res;
+        if !sparse {
+            if let Some(res) = self.forward_device(cfg, cache, x, n) {
+                return res;
+            }
         }
 
         let mut q = vec![0.0f32; n * qw];
@@ -484,6 +504,31 @@ impl Gqa {
             }
         }
 
+        // Rows past the selector's exact range: attention over the selected
+        // positions only, gathered (widened to f32) from the cache.
+        if sparse {
+            let k = cache.k.reader();
+            let v = cache.v.reader();
+            let (mut ksc, mut vsc) = (vec![0.0f32; kd], vec![0.0f32; kd]);
+            for (r, sel) in sels.iter().enumerate() {
+                let Some(sel) = sel else { continue };
+                let mut kg = Vec::with_capacity(sel.len() * kd);
+                let mut vg = Vec::with_capacity(sel.len() * kd);
+                for &t in sel {
+                    kg.extend_from_slice(k.row(t * kd, kd, &mut ksc));
+                    vg.extend_from_slice(v.row(t * kd, kd, &mut vsc));
+                }
+                let (kr, vr) = (super::cache::F32Rows { data: &kg }, super::cache::F32Rows { data: &vg });
+                let mut scores = vec![0.0f32; group * sel.len()];
+                let mut acc = vec![0.0f32; group * hd];
+                let (mut ks, mut vs) = (Vec::new(), Vec::new());
+                scan_rows(
+                    &q[r * qw..(r + 1) * qw], &mut out[r * qd..(r + 1) * qd], &kr, &vr, sel.len(), nkv, group, hd,
+                    stride, gated, inv, &mut scores, &mut acc, &mut ks, &mut vs,
+                );
+            }
+        }
+
         // The attention's own output: the input of `o_proj`, and one of the
         // five things a calibration pass collects.
         crate::pftrace::add(4, tp);
@@ -519,6 +564,7 @@ mod tests {
             o: wb(64, 4),
             q_norm: None,
             k_norm: None,
+            indexer: None,
         });
         let x = basis(8 * 3, 5);
         let mut cache = LayerCache::default();
@@ -552,6 +598,7 @@ mod tests {
             o: wb(8 * 16, 4),
             q_norm: None,
             k_norm: None,
+            indexer: None,
         });
         let gqa = match &g {
             Attn::Gqa(x) => x,
@@ -628,6 +675,7 @@ mod tests {
             o: wb(8 * 16, 4),
             q_norm: None,
             k_norm: None,
+            indexer: None,
         });
         // 2048 rows at 2048 of context is 2M query-key pairs: past the point where
         // the scan decides to thread, so the parallel path is what runs here.
@@ -672,6 +720,7 @@ mod tests {
             o: wb(8 * 16, 4),
             q_norm: None,
             k_norm: None,
+            indexer: None,
         });
         let x = basis(8 * 6, 5);
         let mut wide = LayerCache::new(KvWidth::F32);
@@ -1080,6 +1129,7 @@ mod tests {
             o: wb(hidden * qd, 14),
             q_norm: Some(basis(hd, 15).iter().map(|v| 1.0 + v).collect()),
             k_norm: Some(basis(hd, 16).iter().map(|v| 1.0 + v).collect()),
+            indexer: None,
         };
         // The 4-bit registry is keyed by host address; this layer must outlive
         // every later test, even if an assertion below unwinds.

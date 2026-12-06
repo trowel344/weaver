@@ -290,7 +290,7 @@ fn main() {
     println!();
 
     let s = experts.stats();
-    if let Some(t) = kv_tier.as_mut() {
+    if let Some(t) = kv_tier.as_mut().filter(|_| model.can_park()) {
         let mut ctx = ids.clone();
         ctx.extend_from_slice(&fed);
         match t.put(&conv_id, model.take_cache(), ctx) {

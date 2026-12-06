@@ -782,6 +782,9 @@ pub struct LayerCache {
     pub conv: Vec<f32>,
     /// GDN recurrent state, `[n_v_heads][k_dim][v_dim]` f32.
     pub state: Vec<f32>,
+    /// The sparse-attention selector's pooled keys (`blocks::qsa`): sequence
+    /// state like K/V, but not rebuildable from them.
+    pub qsa: crate::blocks::qsa::QsaState,
     /// Identifies the conversation this layer's cache holds. Bumped by
     /// [`KvCache::new`] and [`KvCache::reset`], so the device KV mirror — which
     /// appends by length — cannot serve another conversation's keys when a

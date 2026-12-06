@@ -6458,6 +6458,47 @@ extern "C" int wg_d_gated_norm_ex(float *o, const float *z, const float *w, int 
     return 0;
 }
 
+// ---- sparse-attention selector (blocks::qsa on the card) ----------------------
+// scores[b] = sum_h relu(q_h . blocks[b]) / sqrt(dim); one thread per block.
+__global__ void wg_d_qsa_scores_k(const float *q, const float *blocks, int n, int heads, int dim, float *out) {
+    extern __shared__ float qs[];
+    for (int i = threadIdx.x; i < heads * dim; i += blockDim.x) qs[i] = q[i];
+    __syncthreads();
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n) return;
+    const float *kb = blocks + (size_t)b * dim;
+    float s = 0.0f;
+    for (int h = 0; h < heads; ++h) {
+        float d = 0.0f;
+        for (int i = 0; i < dim; ++i) d += qs[h * dim + i] * kb[i];
+        s += fmaxf(d, 0.0f);
+    }
+    out[b] = s / sqrtf((float)dim);
+}
+
+extern "C" int wg_d_qsa_scores(const float *q, const float *blocks, int n, int heads, int dim, float *out) {
+    if (n <= 0) return 0;
+    wg_d_qsa_scores_k<<<(n + 127) / 128, 128, (size_t)heads * dim * sizeof(float), g_stream>>>(q, blocks, n, heads, dim, out);
+    return 0;
+}
+
+// dst row r = src row idx[r], rows of `words` 32-bit words.
+__global__ void wg_d_gather_rows_k(const unsigned *src, unsigned *dst, const int *idx, int n, int words) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)n * words) return;
+    const long r = i / words, w = i % words;
+    dst[i] = src[(size_t)idx[r] * words + w];
+}
+
+extern "C" int wg_d_gather_rows(const void *src, void *dst, const int *idx, int n, int row_bytes) {
+    if (n <= 0) return 0;
+    if (row_bytes % 4 != 0) return -2;
+    const int words = row_bytes / 4;
+    const long total = (long)n * words;
+    wg_d_gather_rows_k<<<(unsigned)((total + 255) / 256), 256, 0, g_stream>>>((const unsigned *)src, (unsigned *)dst, idx, n, words);
+    return 0;
+}
+
 // ---- hyper-connections (blocks::hyper on the card) ---------------------------
 // prepare: streams normed (per-stream rmsnorm launches), m = down_inject . hn,
 // m[:low] = silu(m[:low] / hc), mix = up . m[:low], then

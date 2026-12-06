@@ -365,6 +365,20 @@ impl ArchConfig {
         }
     }
 
+    /// The sparse-attention selector's geometry, when the model has one.
+    pub fn qsa_spec(&self) -> Option<crate::blocks::qsa::QsaSpec> {
+        self.indexer.map(|x| crate::blocks::qsa::QsaSpec {
+            hidden: self.hidden,
+            eps: self.rms_eps,
+            rope_dim: self.rotary_dim.min(self.head_dim),
+            theta: self.rope_theta,
+            heads: x.heads,
+            dim: x.dim,
+            ratio: x.ratio,
+            budget: x.budget,
+        })
+    }
+
     pub fn has_linear_attention(&self) -> bool {
         self.linear_layers.iter().any(|l| *l)
     }

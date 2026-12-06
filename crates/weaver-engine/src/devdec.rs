@@ -529,8 +529,43 @@ mod imp {
         /// `(weight, per_head)`.
         q_norm: Option<(u64, bool)>,
         k_norm: Option<(u64, bool)>,
-        /// Offset of this layer's K/V rows in the pinned output.
+        /// Offset of this layer's K/V rows in the pinned output (and, with a
+        /// selector, its raw indexer key right after them).
         kv_at: usize,
+        /// The sparse-attention selector, when the layer has one.
+        ix: Option<IxDev>,
+    }
+
+    /// One layer's selector on the card: its two projections, the host norms
+    /// (query prep and pooling run on the host), and the device copy of the
+    /// pooled block keys, valid for `dev_n` blocks of conversation `dev_epoch`.
+    struct IxDev {
+        qp: DevW,
+        kp: DevW,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        blocks: u64,
+        cap_blocks: usize,
+        dev_n: std::cell::Cell<usize>,
+        dev_epoch: std::cell::Cell<u64>,
+    }
+
+    /// Scratch shared by the selector layers: the gathered K/V rows (and 8-bit
+    /// scales), the index list, the prepared query and the block scores.
+    struct QsaBufs {
+        k: u64,
+        v: u64,
+        ks: u64,
+        vs: u64,
+        idx: u64,
+        q: u64,
+        scores: u64,
+        cap_rows: usize,
+        cap_blocks: usize,
+        in_q: usize,
+        in_idx: usize,
+        out_q: usize,
+        out_s: usize,
     }
 
     struct GdnDev {
@@ -672,6 +707,7 @@ mod imp {
         out_hc: Option<HcDev>,
         /// The n-gram block: its layer and its two projections on the card.
         ple: Option<(usize, DevW, DevW)>,
+        qsa: Option<QsaBufs>,
         /// Pinned offsets: the n-gram embedding and add going up; the streams
         /// and the projections coming home.
         in_pemb: usize,
@@ -960,6 +996,7 @@ mod imp {
                     })
                 };
                 let mut ple = None;
+                let mut qsa_blocks = 0usize;
                 for l in parts.layers {
                     let (input_norm, post_norm) = if hc > 0 { (0, 0) } else { (own(&l.input_norm)?, own(&l.post_norm)?) };
                     let hyper = match &l.hyper {
@@ -997,8 +1034,28 @@ mod imp {
                                 q_norm: norm(&g.q_norm, qd)?,
                                 k_norm: norm(&g.k_norm, kd)?,
                                 kv_at,
+                                ix: match (&g.indexer, cfg.qsa_spec()) {
+                                    (Some(w), Some(sp)) => {
+                                        let cap_blocks = crate::gpu::kv_plan_tokens().max(8192) / sp.ratio + 64;
+                                        let blocks = dev::zeros(cap_blocks * sp.dim)?;
+                                        owned.push(blocks);
+                                        qsa_blocks = qsa_blocks.max(cap_blocks);
+                                        Some(IxDev {
+                                            qp: proj(&w.q_proj, sp.heads * sp.dim, hidden, false, &mut perms)?,
+                                            kp: proj(&w.k_proj, sp.dim, hidden, false, &mut perms)?,
+                                            q_norm: w.q_norm.clone(),
+                                            k_norm: w.k_norm.clone(),
+                                            blocks,
+                                            cap_blocks,
+                                            dev_n: std::cell::Cell::new(0),
+                                            dev_epoch: std::cell::Cell::new(0),
+                                        })
+                                    }
+                                    (Some(_), None) => return None,
+                                    _ => None,
+                                },
                             };
-                            kv_at += 2 * kd;
+                            kv_at += 2 * kd + d.ix.as_ref().and(cfg.qsa_spec()).map_or(0, |sp| sp.dim);
                             AttnDev::Gqa(d)
                         }
                         Attn::Gdn(d) => {
@@ -1174,7 +1231,12 @@ mod imp {
                 let in_y = in_cs + align(cfg.rotary_dim.max(2));
                 let in_pemb = in_y + align(top_k.max(1) * hidden);
                 let in_padd = in_pemb + align(hidden);
-                let pin_in = match Pinned::new(in_padd + hw) {
+                let sp = cfg.qsa_spec().filter(|_| qsa_blocks > 0);
+                let q_n = sp.map_or(0, |s| s.heads * s.dim);
+                let cap_rows = sp.map_or(0, |s| s.budget + 2 * s.ratio);
+                let in_q = in_padd + align(hw);
+                let in_idx = in_q + align(q_n.max(1));
+                let pin_in = match Pinned::new(in_idx + cap_rows.max(1)) {
                     Some(p) => p,
                     None => {
                         crate::gpu::free_ptr(arena);
@@ -1187,7 +1249,9 @@ mod imp {
                 let out_hx = out_logits + align(vocab);
                 let out_pk = out_hx + align(hw);
                 let out_pv = out_pk + align(hw);
-                let pin_out = match Pinned::new(out_pv + hidden) {
+                let out_q = out_pv + align(hidden);
+                let out_s = out_q + align(q_n.max(1));
+                let pin_out = match Pinned::new(out_s + qsa_blocks.max(1)) {
                     Some(p) => p,
                     None => {
                         crate::gpu::free_ptr(arena);
@@ -1202,6 +1266,35 @@ mod imp {
                         crate::gpu::free_ptr(arena);
                         return None;
                     }
+                };
+                // The selector's scratch: rows gathered at f32 (the widest
+                // cache), the 8-bit scales, indices, query and scores.
+                let qsa = match sp {
+                    Some(s) => {
+                        let row = kd * 4;
+                        let srow = (kd / 32).max(1) * 2;
+                        let mut take = |bytes: usize| -> Option<u64> {
+                            let p = crate::gpu::alloc(bytes)?;
+                            owned.push(p);
+                            Some(p)
+                        };
+                        Some(QsaBufs {
+                            k: take(cap_rows * row)?,
+                            v: take(cap_rows * row)?,
+                            ks: take(cap_rows * srow)?,
+                            vs: take(cap_rows * srow)?,
+                            idx: take(cap_rows * 4)?,
+                            q: take(q_n * 4)?,
+                            scores: take(qsa_blocks * 4)?,
+                            cap_rows,
+                            cap_blocks: qsa_blocks,
+                            in_q,
+                            in_idx,
+                            out_q,
+                            out_s,
+                        })
+                    }
+                    None => None,
                 };
                 Some(Engine {
                     sig,
@@ -1233,6 +1326,7 @@ mod imp {
                     hc_low,
                     out_hc,
                     ple,
+                    qsa,
                     in_pemb,
                     in_padd,
                     out_hx,
@@ -1320,6 +1414,7 @@ mod imp {
                 hc_low,
                 out_hc,
                 ple,
+                qsa,
                 in_pemb,
                 in_padd,
                 out_hx,
@@ -1327,6 +1422,10 @@ mod imp {
                 out_pv,
                 ..
             } = self;
+            let qspec = cfg.qsa_spec();
+            // Selector keys pushed during the step (above the exact range); the
+            // rest are pushed from their pinned slots after the final sync.
+            let mut pushed = vec![false; layers.len()];
             let (hcn, low) = (*hc, *hc_low);
             let (in_pemb, in_padd, out_hx, out_pk, out_pv) = (*in_pemb, *in_padd, *out_hx, *out_pk, *out_pv);
             let width = hcn.max(1) * (*hidden);
@@ -1459,8 +1558,70 @@ mod imp {
                 };
                 match &ld.attn {
                     AttnDev::Gqa(g) => {
+                        let base = cache.layers[i].len;
+                        // The selector: its raw key always; above the exact range,
+                        // the query, the block scores and the positions to read.
+                        let mut sel: Option<Vec<usize>> = None;
+                        if let (Some(ix), Some(sp)) = (g.ix.as_ref(), qspec.as_ref()) {
+                            let q_buf = qsa.as_ref()?;
+                            let kslot = g.kv_at + 2 * kd;
+                            ok = ok
+                                && dev::gemv(ix.kp, sp.dim, hidden, b.normed, q_buf.q, scratch)
+                                && dev::d2h(pin_out, kslot, q_buf.q, sp.dim);
+                            if ok && base + 1 > sp.bound() {
+                                let qn = sp.heads * sp.dim;
+                                if !(dev::gemv(ix.qp, qn, hidden, b.normed, q_buf.q, scratch)
+                                    && dev::d2h(pin_out, q_buf.out_q, q_buf.q, qn)
+                                    && dev::sync())
+                                {
+                                    return None;
+                                }
+                                let c = &mut cache.layers[i];
+                                let raw = pin_out.as_slice()[kslot..kslot + sp.dim].to_vec();
+                                crate::blocks::qsa::push_key(sp, &ix.k_norm, &mut c.qsa, &raw, base);
+                                pushed[i] = true;
+                                // The device copy of the pooled blocks, brought level.
+                                let nb = c.qsa.n_blocks(sp.dim);
+                                if ix.dev_epoch.get() != c.epoch || ix.dev_n.get() > nb {
+                                    ix.dev_n.set(0);
+                                    ix.dev_epoch.set(c.epoch);
+                                }
+                                let dev_n = ix.dev_n.get();
+                                if nb > ix.cap_blocks || nb > q_buf.cap_blocks {
+                                    return None;
+                                }
+                                if nb > dev_n {
+                                    let src = &c.qsa.blocks[dev_n * sp.dim..nb * sp.dim];
+                                    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4) };
+                                    if !crate::gpu::copy_in(ix.blocks + (dev_n * sp.dim * 4) as u64, bytes) {
+                                        return None;
+                                    }
+                                    ix.dev_n.set(nb);
+                                }
+                                let mut q = pin_out.as_slice()[q_buf.out_q..q_buf.out_q + qn].to_vec();
+                                crate::blocks::qsa::prep_query(sp, &ix.q_norm, &mut q, base);
+                                pin_in.as_mut_slice()[q_buf.in_q..q_buf.in_q + qn].copy_from_slice(&q);
+                                if !(dev::h2d(q_buf.q, pin_in, q_buf.in_q, qn)
+                                    && dev::qsa_scores(q_buf.q, ix.blocks, nb, sp.heads, sp.dim, q_buf.scores)
+                                    && dev::d2h(pin_out, q_buf.out_s, q_buf.scores, nb)
+                                    && dev::sync())
+                                {
+                                    return None;
+                                }
+                                let s = crate::blocks::qsa::pick(sp, &pin_out.as_slice()[q_buf.out_s..q_buf.out_s + nb], base);
+                                if s.len() > q_buf.cap_rows {
+                                    return None;
+                                }
+                                for (j, &t) in s.iter().enumerate() {
+                                    pin_in.as_mut_slice()[q_buf.in_idx + j] = f32::from_bits(t as u32);
+                                }
+                                if !dev::h2d(q_buf.idx, pin_in, q_buf.in_idx, s.len()) {
+                                    return None;
+                                }
+                                sel = Some(s);
+                            }
+                        }
                         let c = &cache.layers[i];
-                        let base = c.len;
                         ok = ok
                             && dev::gemv(g.q, qw, hidden, b.normed, b.q, scratch)
                             && g.q_b.map_or(true, |bb| dev::bias(b.q, bb, qw))
@@ -1496,7 +1657,31 @@ mod imp {
                         if kv.width == crate::attn::KvWidth::I8 && !dev::rotq(b.q, nh, stride, hd) {
                             return None;
                         }
-                        ok = dev::attn(b.q, &kv, nkv, group, hd, stride, inv, cfg.attn_output_gate, b.att)
+                        // Past the selector's exact range: the selected rows,
+                        // gathered from the mirror at its own width, are the view.
+                        let view = match (&sel, qsa.as_ref()) {
+                            (Some(s), Some(qb)) => {
+                                use crate::attn::KvWidth;
+                                if !matches!(kv.width, KvWidth::F32 | KvWidth::F16 | KvWidth::BF16 | KvWidth::I8) {
+                                    return None;
+                                }
+                                let row = kd * kv.width.bytes();
+                                let srow = kd / 32 * 2;
+                                let mut g_ok = dev::gather_rows(kv.k, qb.k, qb.idx, s.len(), row)
+                                    && dev::gather_rows(kv.v, qb.v, qb.idx, s.len(), row);
+                                if kv.width == KvWidth::I8 {
+                                    g_ok = g_ok
+                                        && dev::gather_rows(kv.ks, qb.ks, qb.idx, s.len(), srow)
+                                        && dev::gather_rows(kv.vs, qb.vs, qb.idx, s.len(), srow);
+                                }
+                                if !g_ok {
+                                    return None;
+                                }
+                                crate::gpu::DevKvView { k: qb.k, v: qb.v, ks: qb.ks, vs: qb.vs, width: kv.width, len: s.len() }
+                            }
+                            _ => kv,
+                        };
+                        ok = dev::attn(b.q, &view, nkv, group, hd, stride, inv, cfg.attn_output_gate, b.att)
                             && dev::d2h(pin_out, g.kv_at, b.k, kd)
                             && dev::d2h(pin_out, g.kv_at + kd, b.v, kd)
                             && dev::gemv(g.o, hidden, qd, b.att, b.y, scratch)
@@ -1900,6 +2085,10 @@ mod imp {
                         c.k.extend_f32(krow);
                     }
                     c.v.extend_f32(&out[g.kv_at + kd..g.kv_at + 2 * kd]);
+                    if let (Some(ix), Some(sp), false) = (g.ix.as_ref(), qspec.as_ref(), pushed[i]) {
+                        let raw = &out[g.kv_at + 2 * kd..g.kv_at + 2 * kd + sp.dim];
+                        crate::blocks::qsa::push_key(sp, &ix.k_norm, &mut c.qsa, raw, c.len);
+                    }
                     c.len += 1;
                     // The mirror holds exactly these positions now.
                     c.stable = c.len;

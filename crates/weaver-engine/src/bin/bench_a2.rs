@@ -677,7 +677,7 @@ fn main() {
 
     // Park this conversation's KV: `toks` plus everything the loop read is
     // exactly what the cache now holds.
-    if let Some(t) = kv_tier.as_mut() {
+    if let Some(t) = kv_tier.as_mut().filter(|_| model.can_park()) {
         let mut ctx = toks.clone();
         ctx.extend_from_slice(&fed);
         let rss_before = rss_mib();

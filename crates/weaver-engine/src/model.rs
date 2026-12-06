@@ -824,6 +824,10 @@ impl Model {
                     proj(&g.k);
                     proj(&g.v);
                     proj(&g.o);
+                    if let Some(ix) = &g.indexer {
+                        proj(&ix.q_proj);
+                        proj(&ix.k_proj);
+                    }
                     for opt in [&g.q_b, &g.k_b, &g.v_b, &g.q_norm, &g.k_norm] {
                         if let Some(w) = opt {
                             upv(w);
@@ -1054,6 +1058,15 @@ impl Model {
             }
         };
         for l in &self.layers {
+            // The selector's projections stay at full width: a rounding that
+            // reorders block scores changes which tokens attention reads.
+            if let Attn::Gqa(g) = &l.attn {
+                if let Some(ix) = &g.indexer {
+                    if wide(&ix.q_proj) && wide(&ix.k_proj) {
+                        n.set(n.get() + 2);
+                    }
+                }
+            }
             if let Some(hy) = &l.hyper {
                 conn(&hy.attn);
                 conn(&hy.mlp);
@@ -1464,6 +1477,14 @@ impl Model {
             n += solve("lm_head", &mut self.lm_head, rows, hidden, group, hh.as_ref());
         }
         n
+    }
+
+    /// Whether this model's whole conversation state is its KV cache, so it
+    /// can be parked (`kvtier`) and restored. A stream model also carries its
+    /// n-gram history and the selector's pooled keys, which the record format
+    /// does not hold.
+    pub fn can_park(&self) -> bool {
+        self.streams.is_none()
     }
 
     pub fn reset(&mut self) {
@@ -2220,6 +2241,11 @@ impl Model {
     /// recurrent layers to `snap`, which must have been taken at exactly `len`.
     /// Returns `false`, changing nothing, if `snap` does not fit this model.
     pub fn rewind_to(&mut self, len: usize, snap: &[(Vec<f32>, Vec<f32>)]) -> bool {
+        // A stream model's n-gram history and selector keys are state the
+        // snapshot does not carry: re-read the prompt instead.
+        if self.streams.is_some() {
+            return false;
+        }
         self.dev.sync_host(&mut self.cache);
         self.dev.invalidate();
         if snap.len() != self.layers.len() || self.cache.layers.len() != self.layers.len() {

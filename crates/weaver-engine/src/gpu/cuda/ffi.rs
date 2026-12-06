@@ -377,6 +377,8 @@ extern "C" {
         tiled: i32,
     ) -> i32;
     pub(crate) fn wg_d_hc_mid(m: *mut f32, low: i32, hc: i32) -> i32;
+    pub(crate) fn wg_d_qsa_scores(q: *const f32, blocks: *const f32, n: i32, heads: i32, dim: i32, out: *mut f32) -> i32;
+    pub(crate) fn wg_d_gather_rows(src: *const u8, dst: *mut u8, idx: *const i32, n: i32, row_bytes: i32) -> i32;
     pub(crate) fn wg_d_hc_mix(hn: *const f32, mix: *const f32, branch: *mut f32, zero: *mut f32, hc: i32, h: i32) -> i32;
     pub(crate) fn wg_d_hc_inject(hx: *mut f32, y: *const f32, coef: *const f32, hc: i32, h: i32) -> i32;
     pub(crate) fn wg_prof_mark(i: i32) -> i32;

@@ -533,6 +533,16 @@ pub fn gdn_step_ex(
     }
 }
 
+/// The selector's block scores: `out[b] = sum_h relu(q_h . blocks[b]) / sqrt(dim)`.
+pub fn qsa_scores(q: u64, blocks: u64, n: usize, heads: usize, dim: usize, out: u64) -> bool {
+    unsafe { wg_d_qsa_scores(f(q), f(blocks), n as i32, heads as i32, dim as i32, f(out) as *mut f32) == 0 }
+}
+
+/// Copy rows `idx[0..n]` of `src` (rows of `row_bytes`) to `dst`, in order.
+pub fn gather_rows(src: u64, dst: u64, idx: u64, n: usize, row_bytes: usize) -> bool {
+    unsafe { wg_d_gather_rows(src as *const u8, dst as *mut u8, idx as *const i32, n as i32, row_bytes as i32) == 0 }
+}
+
 /// Hyper-connection mid activation: `m[:low] = silu(m[:low] / hc)`.
 pub fn hc_mid(m: u64, low: usize, hc: usize) -> bool {
     unsafe { wg_d_hc_mid(f(m) as *mut f32, low as i32, hc as i32) == 0 }

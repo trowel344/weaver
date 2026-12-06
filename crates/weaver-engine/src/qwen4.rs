@@ -36,6 +36,7 @@ use weaver_model::gguf::{block_size, Gguf, GgufValue};
 
 use crate::blocks::hyper::Hyper;
 use crate::blocks::ple::{NgramSpec, Ple, PleState};
+use crate::blocks::qsa::{QsaSpec, QsaState, QsaWeights};
 use crate::math::{self, W};
 
 /// The architecture's GGUF name.
@@ -294,6 +295,19 @@ impl Config {
 
     pub fn n_params(&self) -> u64 {
         self.params
+    }
+
+    pub fn qsa_spec(&self) -> QsaSpec {
+        QsaSpec {
+            hidden: self.hidden,
+            eps: self.eps,
+            rope_dim: self.rope_dim,
+            theta: self.theta,
+            heads: self.indexer_heads,
+            dim: self.indexer_dim,
+            ratio: self.indexer_ratio,
+            budget: self.indexer_budget,
+        }
     }
 
     pub fn ngram_spec(&self) -> NgramSpec {
@@ -760,16 +774,9 @@ struct FullAttn {
 /// `budget + ratio - 1` visible tokens every block fits, so that range stays on
 /// the dense path and is bit-identical to the reference.
 struct Qsa {
-    q_proj: Vec<f32>,
-    k_proj: Vec<f32>,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    blocks: Vec<f32>,
-    tail: Vec<f32>,
-    heads: usize,
-    dim: usize,
-    ratio: usize,
-    block_topk: usize,
+    w: QsaWeights,
+    state: QsaState,
+    spec: QsaSpec,
 }
 
 impl Qsa {
@@ -789,159 +796,24 @@ impl Qsa {
             cfg.indexer_dim * cfg.hidden,
         )?;
         Ok(Qsa {
-            q_proj,
-            k_proj,
-            q_norm: read_vec(g, &format!("{p}.q_norm.weight"), cfg.indexer_dim)?,
-            k_norm: read_vec(g, &format!("{p}.k_norm.weight"), cfg.indexer_dim)?,
-            blocks: Vec::new(),
-            tail: Vec::new(),
-            heads: cfg.indexer_heads,
-            dim: cfg.indexer_dim,
-            ratio: cfg.indexer_ratio,
-            block_topk: (cfg.indexer_budget / cfg.indexer_ratio).max(1),
+            w: QsaWeights {
+                q_proj: W::F32(q_proj),
+                k_proj: W::F32(k_proj),
+                q_norm: read_vec(g, &format!("{p}.q_norm.weight"), cfg.indexer_dim)?,
+                k_norm: read_vec(g, &format!("{p}.k_norm.weight"), cfg.indexer_dim)?,
+            },
+            state: QsaState::default(),
+            spec: cfg.qsa_spec(),
         })
     }
 
     fn reset(&mut self) {
-        self.blocks.clear();
-        self.tail.clear();
+        self.state = QsaState::default();
     }
 
-    /// Store this token's raw indexer key and, when it completes a block,
-    /// produce the selected token indices for it. `None` means the visible
-    /// history is inside the QSA-exact range and attention should read it all.
-    fn update(&mut self, cfg: &Config, x: &[f32], pos: usize) -> Option<Vec<usize>> {
-        let (dim, hidden) = (self.dim, cfg.hidden);
-        let visible = pos + 1;
-        let bound = cfg.indexer_budget + self.ratio - 1;
-
-        // The block this token completes must exist before this token can
-        // select it. Pool before norm and RoPE, as the reference does; the mean
-        // is f32 and is rounded to the checkpoint's bf16 before the norm.
-        let mut raw_k = vec![0.0f32; dim];
-        math::matvec(&self.k_proj, dim, hidden, x, None, &mut raw_k);
-        self.tail.extend_from_slice(&raw_k);
-        if visible % self.ratio == 0 {
-            let start = pos + 1 - self.ratio;
-            let mut pooled = vec![0.0f32; dim];
-            for t in 0..self.ratio {
-                for i in 0..dim {
-                    pooled[i] += self.tail[t * dim + i];
-                }
-            }
-            for v in &mut pooled {
-                *v /= self.ratio as f32;
-                *v = math::bf16_to_f32(math::f32_to_bf16(*v));
-            }
-            math::rmsnorm(&mut pooled, &self.k_norm, cfg.eps);
-            math::rope_inplace(&mut pooled, 1, dim, cfg.rope_dim, start, cfg.theta);
-            self.blocks.extend_from_slice(&pooled);
-            self.tail.clear();
-        }
-
-        // Below the bound every block is kept, so the query half cannot change
-        // the selection and is not computed.
-        if visible <= bound {
-            return None;
-        }
-        let mut qk = vec![0.0f32; self.heads * dim];
-        math::matvec(&self.q_proj, self.heads * dim, hidden, x, None, &mut qk);
-        for h in 0..self.heads {
-            let qh = &mut qk[h * dim..(h + 1) * dim];
-            math::rmsnorm(qh, &self.q_norm, cfg.eps);
-            math::rope_inplace(qh, 1, dim, cfg.rope_dim, pos, cfg.theta);
-        }
-        Some(self.select(&qk, pos))
-    }
-
-    fn select(&self, q: &[f32], pos: usize) -> Vec<usize> {
-        let n_blocks = self.blocks.len() / self.dim;
-        let keep = self.block_topk.min(n_blocks);
-        let threads = if n_blocks >= 4096 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(16)
-        } else {
-            1
-        };
-        let score = |lo: usize, hi: usize| -> Vec<(f32, usize)> {
-            (lo..hi)
-                .map(|b| {
-                    let kb = &self.blocks[b * self.dim..(b + 1) * self.dim];
-                    let mut s = 0.0f32;
-                    for h in 0..self.heads {
-                        let qh = &q[h * self.dim..(h + 1) * self.dim];
-                        let mut d = 0.0f32;
-                        for i in 0..self.dim {
-                            d += qh[i] * kb[i];
-                        }
-                        s += d.max(0.0);
-                    }
-                    (s / (self.dim as f32).sqrt(), b)
-                })
-                .collect()
-        };
-        let mut scored: Vec<(f32, usize)> = if threads <= 1 {
-            score(0, n_blocks)
-        } else {
-            let per = n_blocks.div_ceil(threads);
-            let parts: Vec<Vec<(f32, usize)>> = std::thread::scope(|sc| {
-                let mut handles = Vec::with_capacity(threads);
-                for ci in 0..threads {
-                    let lo = ci * per;
-                    let hi = (lo + per).min(n_blocks);
-                    if lo >= hi {
-                        break;
-                    }
-                    let blocks = &self.blocks;
-                    let q = &q;
-                    let (dim, heads) = (self.dim, self.heads);
-                    handles.push(sc.spawn(move || {
-                        let mut out = Vec::with_capacity(hi - lo);
-                        for b in lo..hi {
-                            let kb = &blocks[b * dim..(b + 1) * dim];
-                            let mut s = 0.0f32;
-                            for h in 0..heads {
-                                let qh = &q[h * dim..(h + 1) * dim];
-                                let mut d = 0.0f32;
-                                for i in 0..dim {
-                                    d += qh[i] * kb[i];
-                                }
-                                s += d.max(0.0);
-                            }
-                            out.push((s / (dim as f32).sqrt(), b));
-                        }
-                        out
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().expect("qsa score")).collect()
-            });
-            parts.into_iter().flatten().collect()
-        };
-        if keep < n_blocks {
-            scored.select_nth_unstable_by(keep, |a, b| b.0.total_cmp(&a.0));
-            scored.truncate(keep);
-        }
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let complete = n_blocks * self.ratio;
-        if std::env::var_os("WEAVER_QWEN4_QSA_LOG").is_some()
-            && (n_blocks == self.block_topk + 1 || pos % 256 == 0)
-        {
-            eprintln!(
-                "qwen4 qsa: pos {pos} blocks {n_blocks} keep {keep} tail {}",
-                pos + 1 - complete
-            );
-        }
-        let mut sel = Vec::with_capacity(keep * self.ratio + pos + 1 - complete);
-        for (_, b) in scored {
-            for t in 0..self.ratio {
-                sel.push(b * self.ratio + t);
-            }
-        }
-        sel.extend(complete..=pos);
-        sel.sort_unstable();
-        sel
+    /// See `blocks::qsa::update`.
+    fn update(&mut self, _cfg: &Config, x: &[f32], pos: usize) -> Option<Vec<usize>> {
+        crate::blocks::qsa::update(&self.spec, &self.w, &mut self.state, x, pos)
     }
 }
 
@@ -3117,27 +2989,6 @@ mod tests {
             ngram_vocab: vec![4, 4],
             params: 0,
         }
-    }
-
-    #[test]
-    fn qsa_keeps_the_best_blocks_and_the_incomplete_tail() {
-        // Four complete 2-token blocks. The query likes block 0 most and block
-        // 3 second; block 2's dot is negative and is rectified away.
-        let qsa = Qsa {
-            q_proj: Vec::new(),
-            k_proj: Vec::new(),
-            q_norm: Vec::new(),
-            k_norm: Vec::new(),
-            blocks: vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.5, 0.0],
-            tail: Vec::new(),
-            heads: 1,
-            dim: 2,
-            ratio: 2,
-            block_topk: 2,
-        };
-        // pos 8: nine visible tokens, so token 8 is the incomplete tail.
-        let sel = qsa.select(&[1.0, 0.0], 8);
-        assert_eq!(sel, vec![0, 1, 6, 7, 8]);
     }
 
     #[test]

@@ -466,6 +466,20 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
                 v_b: sh.opt(&names(sh, i, &["self_attn.v_proj.bias"])),
                 q_norm: sh.opt(&names(sh, i, &["self_attn.q_norm.weight"])),
                 k_norm: sh.opt(&names(sh, i, &["self_attn.k_norm.weight"])),
+                indexer: match cfg.indexer {
+                    Some(x) => {
+                        let w = crate::blocks::qsa::QsaWeights {
+                            q_proj: sh.require_proj(&names(sh, i, &["self_attn.indexer.q_proj.weight"]), "indexer q_proj")?,
+                            k_proj: sh.require_proj(&names(sh, i, &["self_attn.indexer.k_proj.weight"]), "indexer k_proj")?,
+                            q_norm: sh.require(&names(sh, i, &["self_attn.indexer.q_layernorm.weight"]), "indexer q norm")?,
+                            k_norm: sh.require(&names(sh, i, &["self_attn.indexer.k_layernorm.weight"]), "indexer k norm")?,
+                        };
+                        expect("indexer q_proj", w.q_proj.len(), x.heads * x.dim * cfg.hidden)?;
+                        expect("indexer k_proj", w.k_proj.len(), x.dim * cfg.hidden)?;
+                        Some(Box::new(w))
+                    }
+                    None => None,
+                },
                 q,
                 k,
                 v,
