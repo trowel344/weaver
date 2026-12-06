@@ -593,7 +593,7 @@ impl LoopModel {
         {
             let g = self.gpu_experts.as_ref().ok_or_else(|| bad("device prefill needs the expert cache"))?;
             let mut g = g.lock().expect("expert cache");
-            if !g.run_rows_dev(&self.st, c, i, &l.experts, &picked, &weights, mi.ptr, mo.ptr, n, self.prefetch.as_ref())? {
+            if !g.run_rows_dev(&self.st, &c.expert_geom(), i, &l.experts, &picked, &weights, mi.ptr, mo.ptr, n, self.prefetch.as_ref())? {
                 return Err(bad(format!("device prefill: the grouped experts were refused ({})", crate::gpu::last_error())));
             }
         }

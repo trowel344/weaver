@@ -58,6 +58,40 @@ impl Pool {
 /// Experts resident on the card in their stored encoding, LRU over
 /// `(layer, expert)`. A miss reads the expert's four tensors from the
 /// checkpoint and copies them into a slot; nothing is re-encoded.
+/// What the expert pager needs to know about a model, from any engine: the
+/// expert matrix sizes, how many are routed, the activation caps (Inkling's
+/// soft caps; `1e6` is plain SwiGLU), sizes for its scratch reserve, and the
+/// looped layer range (for the optional loop-aware eviction).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertGeom {
+    pub hidden: usize,
+    pub inter: usize,
+    pub top_k: usize,
+    pub n_experts: usize,
+    pub gate_cap: f32,
+    pub up_cap: f32,
+    pub vocab: usize,
+    /// `heads * head_dim` of the widest attention, for the scratch reserve.
+    pub attn_width: usize,
+    pub core: (usize, usize),
+}
+
+impl LoopConfig {
+    pub fn expert_geom(&self) -> ExpertGeom {
+        ExpertGeom {
+            hidden: self.hidden,
+            inter: self.inter,
+            top_k: self.top_k,
+            n_experts: self.n_experts,
+            gate_cap: self.gate_cap,
+            up_cap: self.up_cap,
+            vocab: self.vocab,
+            attn_width: self.heads * self.head_dim,
+            core: self.looped.as_ref().map_or((0, 0), |l| (l.start, l.end)),
+        }
+    }
+}
+
 pub struct GpuExperts {
     pub(crate) pools: Vec<Pool>,
     pub(crate) map: std::collections::HashMap<(usize, usize), (usize, usize)>,
@@ -94,10 +128,10 @@ struct Evict {
 }
 
 impl Evict {
-    fn from_env(cfg: &LoopConfig) -> Evict {
+    fn from_env(cfg: &ExpertGeom) -> Evict {
         let looped = std::env::var("WEAVER_LOOP_EVICT").map_or(false, |v| v == "loop");
         let w = std::env::var("WEAVER_LOOP_EVICT_W").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0);
-        let core = cfg.looped.as_ref().map_or((0, 0), |l| (l.start, l.end));
+        let core = cfg.core;
         Evict { core, w: if looped { w.max(1.0) } else { 1.0 } }
     }
 }
@@ -734,14 +768,14 @@ impl GpuExperts {
     /// Size the pools from free VRAM (less a reserve for staging and the
     /// driver), split by each encoding's share of the expert bytes.
     /// `WEAVER_LOOP_EXPERT_MIB` sets the budget explicitly.
-    pub(crate) fn new(cfg: &LoopConfig, layers: &[LoopLayer], kv_reserve: usize) -> Option<GpuExperts> {
-        let npools = layers.iter().map(|l| fmt_index(&l.experts) + 1).max().unwrap_or(3).max(3);
+    pub(crate) fn new(cfg: &ExpertGeom, layers: &[&Experts], kv_reserve: usize) -> Option<GpuExperts> {
+        let npools = layers.iter().map(|l| fmt_index(l) + 1).max().unwrap_or(3).max(3);
         let mut bytes_by = vec![0usize; npools];
         let mut slot_by = vec![0usize; npools];
         let mut count_by = vec![0usize; npools];
         for l in layers {
-            let k = fmt_index(&l.experts);
-            let sz = slot_layout(&l.experts).3;
+            let k = fmt_index(l);
+            let sz = slot_layout(l).3;
             slot_by[k] = slot_by[k].max(sz);
             bytes_by[k] += sz * cfg.n_experts;
             count_by[k] += cfg.n_experts;
@@ -752,7 +786,7 @@ impl GpuExperts {
                 let (free, _) = crate::gpu::mem_info()?;
                 // Beyond the KV: prefill scratch — the unembedding GEMM's
                 // output alone is `chunk x vocab` floats — plus staging.
-                let scratch = 8 * cfg.vocab * 4 + MOE_ROWS * cfg.top_k * (4 * cfg.inter + cfg.hidden) * 4 + ATTN_ROWS * cfg.heads * cfg.head_dim * 4 * 3;
+                let scratch = 8 * cfg.vocab * 4 + MOE_ROWS * cfg.top_k * (4 * cfg.inter + cfg.hidden) * 4 + ATTN_ROWS * cfg.attn_width * 4 * 3;
                 // 1.2 GiB of headroom, not 640 MiB: with the smaller reserve the
                 // attention scratch could not allocate at prefill (rc -3) and the
                 // run fell back to host attention or refused outright — 512
@@ -1140,19 +1174,19 @@ impl GpuExperts {
     /// cannot hold every expert the chunk needs at once, a batch is flushed
     /// (the launch synchronises) and the call's slots become evictable again.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_rows(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
+    pub(crate) fn run_rows(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
         self.run_rows_io(st, c, layer, ex, picked, weights, x, n, None, None)
     }
 
     /// [`run_rows`](Self::run_rows) with the rows and the result on the card
     /// (`dev` = input and output buffers, `n x d` floats each): `Some(empty)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_rows_dev(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x_dev: u64, out_dev: u64, n: usize, pf: Option<&Prefetch>) -> io::Result<bool> {
+    pub(crate) fn run_rows_dev(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x_dev: u64, out_dev: u64, n: usize, pf: Option<&Prefetch>) -> io::Result<bool> {
         Ok(self.run_rows_io(st, c, layer, ex, picked, weights, &[], n, Some((x_dev, out_dev)), pf)?.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_rows_io(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize, dev: Option<(u64, u64)>, pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
+    fn run_rows_io(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize, dev: Option<(u64, u64)>, pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
         let (d, k) = (c.hidden, c.top_k);
         // A layer's experts are loaded once for all the rows, then the rows go
         // through in tiles that bound the card's assignment scratch.
@@ -1183,7 +1217,7 @@ impl GpuExperts {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_rows_tile(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize, dev: Option<(u64, u64)>) -> io::Result<Option<Vec<f32>>> {
+    fn run_rows_tile(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize, dev: Option<(u64, u64)>) -> io::Result<Option<Vec<f32>>> {
         let (d, k) = (c.hidden, c.top_k);
         let total = n * k;
         // Assignment order: by expert, then by row.
@@ -1268,7 +1302,7 @@ impl GpuExperts {
 
     /// One MoE application on the card; `Ok(None)` sends it to the host path.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
+    pub(crate) fn run(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
         self.clock += 1;
         if !self.grown {
             self.grow_free();
@@ -1335,7 +1369,7 @@ impl GpuExperts {
     /// application to the host path.
     #[cfg(cuda)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_dev(&mut self, st: &SafeTensors, c: &LoopConfig, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x_dev: u64, out_dev: u64, pf: Option<&Prefetch>) -> io::Result<bool> {
+    pub(crate) fn run_dev(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x_dev: u64, out_dev: u64, pf: Option<&Prefetch>) -> io::Result<bool> {
         self.clock += 1;
         if !self.grown {
             self.grow_free();

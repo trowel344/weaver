@@ -767,7 +767,7 @@ impl DevDecode {
         // 8. The experts (queued, not waited for), then the MoE convolution into the partial.
         let ran = {
             let mut g = m.gpu_experts.as_ref().expect("expert cache").lock().expect("expert cache");
-            g.run_dev(&m.st, c, i, &l.experts, &picked, &weights, b.mi, b.mo, m.prefetch.as_ref())?
+            g.run_dev(&m.st, &c.expert_geom(), i, &l.experts, &picked, &weights, b.mi, b.mo, m.prefetch.as_ref())?
         };
         if ran {
             // Copy the next layers' predicted experts up from the RAM tier while this one computes.

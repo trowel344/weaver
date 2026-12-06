@@ -259,7 +259,7 @@ impl LoopModel {
                 // The device-resident step's scratch and histories come out of the pool.
                 #[cfg(cuda)]
                 let kv = kv + if devstep::enabled() { devstep::reserve_bytes(&m.cfg) } else { 0 };
-                m.gpu_experts = GpuExperts::new(&m.cfg, &m.layers, kv).map(|g| Arc::new(std::sync::Mutex::new(g)));
+                m.gpu_experts = GpuExperts::new(&m.cfg.expert_geom(), &m.layers.iter().map(|l| &l.experts).collect::<Vec<_>>(), kv).map(|g| Arc::new(std::sync::Mutex::new(g)));
                 if m.gpu_experts.is_some() && std::env::var("WEAVER_LOOP_PREFETCH").map_or(true, |v| v != "0") {
                     m.prefetch = Some(Prefetch::new(m.st.clone(), m.layers.iter().map(|l| l.experts.spec()).collect()));
                 }
@@ -1035,9 +1035,9 @@ impl LoopModel {
         if let Some(g) = &self.gpu_experts {
             let mut g = g.lock().expect("expert cache");
             let got = if n == 1 {
-                g.run(&self.st, c, i, &l.experts, &picked, &weights, x, self.prefetch.as_ref())?
+                g.run(&self.st, &c.expert_geom(), i, &l.experts, &picked, &weights, x, self.prefetch.as_ref())?
             } else {
-                g.run_rows(&self.st, c, i, &l.experts, &picked, &weights, x, n)?
+                g.run_rows(&self.st, &c.expert_geom(), i, &l.experts, &picked, &weights, x, n)?
             };
             if let Some(y) = got {
                 fine_add(11, &mut ft);
