@@ -372,9 +372,11 @@ fn a_listed_checkpoint_must_be_loadable() {
     let e = runnable(&fixture, false).unwrap_err();
     assert!(e.contains("no tokenizer.json"), "{e}");
     // A GGUF download: config and tokenizer, but GGUF weights.
+    // (The file is empty, so it fails as a GGUF that cannot be read; a real
+    // non-qwen4exp GGUF fails with the "GGUF weights" message.)
     let gguf = mk("gguf", &["config.json", "tokenizer.json", "m-Q4_K_M.gguf"]);
     let e = runnable(&gguf, false).unwrap_err();
-    assert!(e.contains("GGUF"), "{e}");
+    assert!(e.to_ascii_lowercase().contains("gguf"), "{e}");
     // A dense HF checkpoint.
     let hf = mk("hf", &["config.json", "tokenizer.json", "model.safetensors"]);
     assert!(runnable(&hf, false).is_ok());
