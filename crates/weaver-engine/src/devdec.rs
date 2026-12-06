@@ -1270,7 +1270,7 @@ mod imp {
                 // The selector's scratch: rows gathered at f32 (the widest
                 // cache), the 8-bit scales, indices, query and scores.
                 let qsa = match sp {
-                    Some(s) => {
+                    Some(_) => {
                         let row = kd * 4;
                         let srow = (kd / 32).max(1) * 2;
                         let mut take = |bytes: usize| -> Option<u64> {

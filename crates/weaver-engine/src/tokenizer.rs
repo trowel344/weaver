@@ -320,6 +320,9 @@ pub struct Tokenizer {
     /// `ignore_merges`: a piece that is itself in the vocabulary is one token.
     ignore_merges: bool,
     byte_char: [char; 256],
+    /// `tokenizer_config.json`'s `chat_template` (empty without one): what a
+    /// server consults for a family's own prompt format.
+    pub chat_template: String,
 }
 
 impl Tokenizer {
@@ -340,6 +343,9 @@ impl Tokenizer {
                 if let Some(j) = std::fs::read_to_string(cfg).ok().and_then(|t| Json::parse(&t).ok()) {
                     if let Some(eos) = j.get("eos_token").and_then(|e| e.as_str().or_else(|| e.get("content").and_then(|c| c.as_str()))) {
                         tk.add_eos(eos);
+                    }
+                    if let Some(t) = j.get("chat_template").and_then(|t| t.as_str()) {
+                        tk.chat_template = t.to_string();
                     }
                 }
                 return Ok(tk);
@@ -389,6 +395,7 @@ impl Tokenizer {
             split: SplitKind::from_json(&j),
             ignore_merges: matches!(model.get("ignore_merges"), Some(Json::Bool(true))),
             byte_char: enc,
+            chat_template: String::new(),
         };
 
         for b in 0..256usize {

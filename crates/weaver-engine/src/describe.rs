@@ -129,7 +129,6 @@ pub struct Loop {
 pub enum Engine {
     General,
     Looped,
-    Qwen4Host,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,11 +148,8 @@ pub struct ModelDesc {
 
 impl ModelDesc {
     /// Describe the checkpoint at `dir`, the way the engine that would load it
-    /// sees it. Tries Qwen4's GGUF, then the looped family, then the general one.
+    /// sees it: the looped family, else the general one.
     pub fn of_dir(dir: &Path) -> Result<ModelDesc, String> {
-        if let Some(c) = crate::qwen4::Config::from_dir(dir)? {
-            return Ok(Self::from_qwen4(&c));
-        }
         if let Some(c) = LoopConfig::from_dir(dir).map_err(|e| e.to_string())? {
             return Ok(Self::from_loop(&c));
         }
@@ -314,75 +310,6 @@ impl ModelDesc {
             by_name: Vec::new(),
         }
     }
-
-    /// Qwen4 (`qwen4exp` GGUF), read by the host-first decoder in `qwen4.rs`.
-    pub fn from_qwen4(c: &crate::qwen4::Config) -> ModelDesc {
-        let layers = (0..c.n_layers)
-            .map(|i| {
-                let mixer = if c.linear.get(i).copied().unwrap_or(false) {
-                    Mixer::Gdn { k_heads: c.lin_k_heads, v_heads: c.lin_v_heads, k_dim: c.lin_k_dim, v_dim: c.lin_v_dim, conv: c.lin_conv }
-                } else {
-                    Mixer::Attention(Attention {
-                        heads: c.n_heads,
-                        kv_heads: c.n_kv,
-                        head_dim: c.head_dim,
-                        rotary_dim: c.rope_dim,
-                        qk_norm: true,
-                        qkv_bias: false,
-                        output_gate: true,
-                        yarn: false,
-                        window: None,
-                        rel_bias: None,
-                        sinks: false,
-                        log_scale: false,
-                        clip: false,
-                        value_norm: false,
-                        kv_conv: None,
-                        select: (c.indexer_budget > 0).then_some(Selector {
-                            heads: c.indexer_heads,
-                            dim: c.indexer_dim,
-                            compress: c.indexer_ratio,
-                            budget: c.indexer_budget,
-                        }),
-                    })
-                };
-                let ffn = Ffn::Moe(Moe {
-                    experts: c.n_experts,
-                    top_k: c.top_k,
-                    inter: c.moe_inter,
-                    scoring: "softmax",
-                    renormalize: true,
-                    scale: 1.0,
-                    groups: None,
-                    router_bias: false,
-                    shared: (c.shared_inter > 0).then_some((1, c.shared_inter, true)),
-                    caps: None,
-                });
-                let mut extras = Vec::new();
-                if i == c.ple_layer {
-                    extras.push(Extra::NgramEmbedding {
-                        order: c.ngram,
-                        heads: c.heads_per_ngram,
-                        dim: c.ple_dim,
-                        conv: c.ple_conv,
-                    });
-                }
-                Layer { mixer, ffn, extras }
-            })
-            .collect();
-        ModelDesc {
-            engine: Engine::Qwen4Host,
-            hidden: c.hidden,
-            vocab: c.vocab,
-            residual: Residual::Hyper { streams: c.hc, lowrank: c.hc_low },
-            zero_centered_norm: false,
-            layers,
-            looped: None,
-            tied_head: false,
-            softcap: None,
-            by_name: Vec::new(),
-        }
-    }
 }
 
 impl fmt::Display for Mixer {
@@ -502,7 +429,6 @@ impl fmt::Display for ModelDesc {
         let engine = match self.engine {
             Engine::General => "general",
             Engine::Looped => "looped",
-            Engine::Qwen4Host => "qwen4 (host-first)",
         };
         writeln!(f, "engine:   {engine}")?;
         let residual = match &self.residual {

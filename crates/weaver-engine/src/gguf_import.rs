@@ -586,15 +586,10 @@ pub fn install_as(gguf: &Path, library: &Path, name: &str, quiet: bool) -> Resul
     let experts = g.meta(&format!("{arch}.expert_count")).and_then(|v| v.as_u64()).unwrap_or(0);
     drop(g);
 
-    if arch == "qwen4exp" {
-        // Its 256 experts are read from the GGUF at decode time, so packing a
-        // second copy would double a 36 GB file's footprint for no speedup.
-        let rep = import(gguf, &dest)?;
-        for w in &rep.warnings {
-            eprintln!("weaver: {w}");
-        }
-        return Ok(dest);
-    }
+    // qwen4exp packs like any other mixture of experts: the shared engine's
+    // pager reads `experts.q4` (17 GB for the 35B), and the GGUF stays where it
+    // is as `.source/model.gguf`, which also holds the n-gram table the n-gram
+    // block reads in place.
     if arch == "inkling2_loop" || arch == "inkling2" {
         let packer = sibling_tool("loopedtrans_pack")?;
         eprintln!("weaver: packing {stem} (Inkling, the GGUF's own expert blocks, or 3 bits if a type has no kernel; this takes a few minutes)");
@@ -634,6 +629,20 @@ pub fn install_as(gguf: &Path, library: &Path, name: &str, quiet: bool) -> Resul
         }
     }
     Ok(dest)
+}
+
+/// Pack a directory whose GGUF is still in place (an import from before
+/// qwen4exp was packed): `dense/` and `experts.q4` are written beside it, and
+/// the GGUF stays where it is (the n-gram block reads its table from it).
+pub fn pack_in_place(dir: &Path) -> Result<(), String> {
+    let packer = sibling_tool("pack_q4")?;
+    run(Command::new(&packer)
+        .arg("--src")
+        .arg(dir)
+        .arg("--dense")
+        .arg(dir.join("dense"))
+        .arg("--container")
+        .arg(dir.join("experts.q4")))
 }
 
 /// A helper binary shipped beside `weaver` (or on PATH).

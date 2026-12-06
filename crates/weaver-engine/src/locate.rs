@@ -78,6 +78,9 @@ fn resolve_in(roots: &[(PathBuf, usize)], spec: &str) -> Result<Checkpoint, Stri
         return import_gguf(path);
     }
     if path.is_dir() {
+        if let Some(cp) = pack_stream_gguf(path)? {
+            return Ok(cp);
+        }
         return checkpoint_at(path).ok_or_else(|| {
             format!("{} is not a checkpoint: no config.json in it", path.display())
         });
@@ -240,6 +243,20 @@ pub fn path_hash(p: &Path) -> u64 {
 
 /// A checkpoint at `dir`: a plain one, or a packed layout whose dense half is
 /// in `dir/dense` beside `experts.q4`.
+/// A qwen4exp GGUF left in place by an older import: packed here, on first
+/// use, into the layout the shared engine reads.
+fn pack_stream_gguf(dir: &Path) -> Result<Option<Checkpoint>, String> {
+    if dir.join("dense").join("config.json").is_file() || !matches!(crate::qwen4::Config::from_dir(dir), Ok(Some(_))) {
+        return Ok(None);
+    }
+    eprintln!(
+        "weaver: packing {} for the shared engine (one pass over the experts, ~17 GB on disk; a few minutes)",
+        dir.display()
+    );
+    crate::gguf_import::pack_in_place(dir)?;
+    Ok(checkpoint_at(dir))
+}
+
 pub fn checkpoint_at(dir: &Path) -> Option<Checkpoint> {
     let dense = dir.join("dense");
     let container = dir.join("experts.q4");

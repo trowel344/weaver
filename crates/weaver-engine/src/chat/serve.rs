@@ -2193,108 +2193,6 @@ fn generate_ink(
     })
 }
 
-/// Decode a qwen4exp checkpoint through `Qwen4::forward`, which owns its KV
-/// cache instead of borrowing the paged model's.
-fn generate_qwen4(
-    sess: &mut Session,
-    ids: &[u32],
-    params: &Params,
-    emit: &mut dyn FnMut(&str) -> bool,
-    think: &mut dyn FnMut(&str) -> bool,
-) -> Result<Outcome, String> {
-    let (q4, tk) = {
-        let Session { q4, tk, .. } = sess;
-        (q4.as_mut().expect("qwen4 session"), &*tk)
-    };
-    if !ids.starts_with(&q4.fed) {
-        q4.model.reset();
-        q4.fed.clear();
-    }
-    let resumed = q4.fed.len();
-    let t0 = Instant::now();
-    let mut scores = Vec::new();
-    if resumed < ids.len() {
-        for &id in &ids[resumed..] {
-            scores = q4.model.forward(id).map_err(|e| format!("forward: {e}"))?;
-        }
-        q4.fed.extend_from_slice(&ids[resumed..]);
-    }
-    if scores.is_empty() {
-        return Err("nothing to continue from".into());
-    }
-    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let cfg = GenConfig {
-        max_new: params.max_new,
-        temperature: params.temperature,
-        top_p: params.top_p,
-        seed: params.seed,
-    };
-    let mut rng = Rng::new(params.seed);
-    let mut scanner = Scanner::new(params.stop.clone());
-    scanner.types = params.types.clone();
-    scanner.reason = Some(think);
-    let think_open = tk.special_id(THINK_OPEN);
-    let think_close = tk.special_id(THINK_CLOSE);
-    let mut gen_ids: Vec<u32> = Vec::with_capacity(params.max_new);
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut shown = 0usize;
-    let mut finish = "length";
-    let mut alive = true;
-
-    for step in 0..params.max_new {
-        let tok = sample(&scores, &cfg, &mut rng);
-        gen_ids.push(tok);
-        if tk.eos.contains(&tok) {
-            finish = "stop";
-            break;
-        }
-        if Some(tok) == think_open {
-            scanner.feed(THINK_OPEN, emit);
-        } else if Some(tok) == think_close {
-            if scanner.in_think {
-                scanner.feed(THINK_CLOSE, emit);
-            }
-        } else if !tk.is_special(tok) {
-            bytes.extend_from_slice(&tk.decode_bytes(&[tok]));
-            if let Some(text) = whole_chars(&bytes, &mut shown) {
-                if !scanner.feed(&text, emit) {
-                    alive = false;
-                }
-            }
-        }
-        if scanner.stopped || !alive {
-            finish = "stop";
-            break;
-        }
-        if step + 1 == params.max_new {
-            finish = "length";
-            break;
-        }
-        scores = q4.model.forward(tok).map_err(|e| format!("forward: {e}"))?;
-        q4.fed.push(tok);
-    }
-    if alive {
-        scanner.finish(emit);
-    }
-    let calls = scanner.calls;
-    let finish = if !calls.is_empty() {
-        "tool_calls"
-    } else {
-        finish
-    };
-    Ok(Outcome {
-        calls,
-        prompt_tokens: ids.len(),
-        completion_tokens: gen_ids.len(),
-        finish,
-        resumed,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        prefill_ms,
-        prefill_cache: PagingStats::default(),
-        decode_cache: PagingStats::default(),
-    })
-}
-
 fn generate(
     sess: &mut Session,
     ids: &[u32],
@@ -2304,9 +2202,6 @@ fn generate(
 ) -> Result<Outcome, String> {
     if sess.ink.is_some() {
         return generate_ink(sess, ids, params, emit, think);
-    }
-    if sess.q4.is_some() {
-        return generate_qwen4(sess, ids, params, emit, think);
     }
     let t0 = Instant::now();
     let cache0 = sess.experts.stats();
@@ -2586,7 +2481,9 @@ fn completions(
         let (head, body) = render_ink_parts(&req);
         sys_ids = Some(sess.tk.encode(&head));
         head + &body
-    } else if sess.q4.is_some() {
+    } else if sess.tk.chat_template.contains("Reasoning effort is set to") {
+        // Qwen4's own format: the reasoning-effort system turn, its tool
+        // syntax, and an empty reasoning block on past replies.
         render_qwen4(&req)
     } else {
         render_prompt(&req, sess.tk.supports_thinking(), style)
