@@ -115,6 +115,8 @@ extern "C" {
     fn wg_rs_begin(x: *const f32, n: i32, hidden: i32) -> i32;
     fn wg_rs_norm(w: *const f32, eps: f32) -> i32;
     fn wg_rs_upload(x: *const f32) -> i32;
+    fn wg_rs_upload_normed(x: *const f32) -> i32;
+    fn wg_set_gdn_sig(sig: i32);
     fn wg_moe_abandon();
     fn wg_rs_normed_host(out: *mut f32) -> i32;
     fn wg_rs_download(out: *mut f32) -> i32;
@@ -1239,6 +1241,22 @@ pub fn rs_ptrs() -> (u64, u64) {
 
 pub fn rs_end() {
     unsafe { wg_rs_end() }
+}
+
+/// Overwrite the residual stream `R` (`[n][hidden]`).
+pub fn rs_upload(x: &[f32]) -> bool {
+    unsafe { wg_rs_upload(x.as_ptr()) == 0 }
+}
+
+/// Overwrite the normed rows `N` the layers read: a stream model writes each
+/// block's input here (the connections' mix, not a norm of `R`).
+pub fn rs_upload_normed(x: &[f32]) -> bool {
+    unsafe { wg_rs_upload_normed(x.as_ptr()) == 0 }
+}
+
+/// The GatedDeltaNet prefill output gate: sigmoid(z) when `sig`, else silu(z).
+pub fn set_gdn_sig(sig: bool) {
+    unsafe { wg_set_gdn_sig(sig as i32) }
 }
 
 /// `out[t*rows + r] = w[r] . x[t]` with `x` the residual stream's normed rows on

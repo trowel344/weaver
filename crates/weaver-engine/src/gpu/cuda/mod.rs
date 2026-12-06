@@ -39,7 +39,7 @@ pub use prefill::{
     kv_append_rows, q4_device_of, Q4Dev,
     gdn_prefill, gdn_prefill_with, grouped_launches, moe_begin, moe_end, prefill_min_rows,
     prefill_release, router_gemm, HostPin,
-    moe_abandon, moe_begin_dev, moe_end_dev, rs_add_host, test_refusal_pending, test_refuse_grouped, rs_begin, rs_download, rs_end, rs_norm,
+    moe_abandon, moe_begin_dev, moe_end_dev, rs_add_host, test_refusal_pending, test_refuse_grouped, rs_begin, rs_download, rs_end, rs_norm, rs_upload, rs_upload_normed, set_gdn_sig,
     rs_normed_host, rs_ptrs, sgemm_xdev, RsIo,
 };
 pub use mirror::{alias, forget, q4_resident, resident, resident_bytes, to_bf16, upload, upload_bf16, upload_bf16_raw};

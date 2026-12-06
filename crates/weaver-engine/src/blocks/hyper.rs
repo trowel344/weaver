@@ -72,6 +72,47 @@ impl Hyper {
         }
     }
 
+    /// [`Self::prepare`] for `n` rows at once (`x` is `[n][hc * hidden]`): the
+    /// two projections as batched products, so they run on the card when
+    /// their weights are there. Returns `([n][hidden], [n][inject])`.
+    pub fn prepare_rows(&self, x: &[f32], n: usize, eps: f32) -> (Vec<f32>, Vec<f32>) {
+        let (h, hc) = (self.hidden, self.hc);
+        let width = hc * h;
+        let rows = self.low + self.inject;
+        let mut normed = x[..n * width].to_vec();
+        for r in 0..n {
+            for s in 0..hc {
+                let at = r * width + s * h;
+                math::rmsnorm(&mut normed[at..at + h], &self.norm[s * h..(s + 1) * h], eps);
+            }
+        }
+        let mut both = vec![0.0f32; n * rows];
+        math::matmul_w(&self.down, rows, width, &normed, n, None, &mut both);
+        let mut mid = vec![0.0f32; n * self.low];
+        let mut coef = vec![0.0f32; n * self.inject];
+        for r in 0..n {
+            for i in 0..self.low {
+                mid[r * self.low + i] = math::silu(both[r * rows + i] / hc as f32);
+            }
+            coef[r * self.inject..(r + 1) * self.inject].copy_from_slice(&both[r * rows + self.low..(r + 1) * rows]);
+        }
+        let mut mix = vec![0.0f32; n * width];
+        math::matmul_w(&self.up, width, self.low, &mid, n, None, &mut mix);
+        let mut branch = vec![0.0f32; n * h];
+        for r in 0..n {
+            for s in 0..hc {
+                let at = r * width + s * h;
+                for i in 0..h {
+                    branch[r * h + i] += normed[at + i] * math::sigmoid(mix[at + i]);
+                }
+            }
+            for v in &mut branch[r * h..(r + 1) * h] {
+                *v /= hc as f32;
+            }
+        }
+        (branch, coef)
+    }
+
     pub fn reduce(&self, x: &[f32], eps: f32) -> Vec<f32> {
         self.prepare(x, eps).0
     }

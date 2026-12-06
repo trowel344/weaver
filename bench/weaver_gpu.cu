@@ -4843,9 +4843,14 @@ static void wg_gdn_chunk_run(const float *cbuf, const float *beta, const float *
     }
 }
 
-// zo = rmsnorm(o) * norm * silu(z), one warp per (t, value head).
+// The prefill output gate: silu(z) (0) or sigmoid(z) (1), set per call by the
+// GatedDeltaNet layer from its config (`output_gate_type`).
+static int g_gdn_sig = 0;
+extern "C" void wg_set_gdn_sig(int sig) { g_gdn_sig = sig; }
+
+// zo = rmsnorm(o) * norm * act(z), one warp per (t, value head).
 __global__ void wg_gdn_out_k(const float *__restrict__ obuf, float *__restrict__ zo,
-                             const float *__restrict__ norm, int n, int nvh, int dv, float eps) {
+                             const float *__restrict__ norm, int n, int nvh, int dv, float eps, int sig) {
     const long w = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (w >= (long)n * nvh) return;
@@ -4855,7 +4860,8 @@ __global__ void wg_gdn_out_k(const float *__restrict__ obuf, float *__restrict__
     for (int i = lane; i < dv; i += 32) ss += o[i] * o[i];
     ss = wg_warp_sum(ss);
     const float inv = 1.0f / sqrtf(ss / (float)dv + eps);
-    for (int i = lane; i < dv; i += 32) z[i] = o[i] * inv * norm[i] * wg_silu(z[i]);
+    for (int i = lane; i < dv; i += 32)
+        z[i] = o[i] * inv * norm[i] * (sig ? 1.0f / (1.0f + expf(-z[i])) : wg_silu(z[i]));
 }
 
 // --- flash attention for prefill -------------------------------------------------
@@ -5447,7 +5453,7 @@ int wg_gdn_prefill(const float *mixed, const float *histb, const float *conv, fl
     if (timing) cudaEventRecord(ev[3], g_stream);
     const long no = (long)n * nvh;
     wg_gdn_out_k<<<(unsigned)((no * 32 + 255) / 256), 256, 0, g_stream>>>(g_pf_d, g_pf_b, d_norm,
-                                                                         n, nvh, dv, eps);
+                                                                         n, nvh, dv, eps, g_gdn_sig);
     if (cudaMemcpyAsync(zo, g_pf_b, sz_o * sizeof(float), cudaMemcpyDeviceToHost, g_stream) !=
             cudaSuccess ||
         cudaMemcpyAsync(state, d_state, sz_state * sizeof(float), cudaMemcpyDeviceToHost,
@@ -6631,7 +6637,7 @@ int wg_gdn_layer_prefill(const float *x_host, int n, int hidden, const void *wq,
     if (timing) cudaEventRecord(ev[3], g_stream);
     const long no = (long)n * nvh;
     wg_gdn_out_k<<<(unsigned)((no * 32 + 255) / 256), 256, 0, g_stream>>>(g_pf_d, g_pf_b, d_norm,
-                                                                         n, nvh, dv, eps);
+                                                                         n, nvh, dv, eps, g_gdn_sig);
     // Out-projection.
     wg_x_prep(n, g_pf_b, g_gl_xh, g_gl_xs, vd);
     dim3 go((unsigned)((hidden + GM_BM - 1) / GM_BM), (unsigned)((n + GM_BN - 1) / GM_BN));
@@ -6942,6 +6948,14 @@ int wg_rs_norm(const float *w_host, float eps) {
 // Replace R with host rows (the caller added a host-computed result into a
 // downloaded copy). Allocates nothing on the card, so a fallback that runs
 // because the card refused memory cannot itself be refused.
+// Overwrite the normed rows: a stream model writes each block's input here.
+int wg_rs_upload_normed(const float *x_host) {
+    if (g_rs_n <= 0) return -2;
+    const size_t xn = (size_t)g_rs_n * g_rs_h;
+    if (wg_h2d_pin(g_rn, x_host, xn * sizeof(float)) != 0) return -1;
+    return (int)cudaStreamSynchronize(g_stream);
+}
+
 int wg_rs_upload(const float *x_host) {
     if (g_rs_n <= 0) return -2;
     const size_t xn = (size_t)g_rs_n * g_rs_h;

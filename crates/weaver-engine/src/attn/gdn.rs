@@ -94,10 +94,10 @@ impl Gdn {
     /// touched, when it does not apply or the card declines; the caller then
     /// runs [`Gdn::forward`] on the host.
     pub(super) fn forward_rs(&self, cfg: &ArchConfig, cache: &mut LayerCache, n: usize, x_dev: u64, r_dev: u64) -> bool {
-        // The device kernels gate with silu.
-        if n < crate::gpu::prefill_min_rows() || crate::calib::capture(|_| true).is_some() || checkpointing() || cfg.lin_gate_sigmoid {
+        if n < crate::gpu::prefill_min_rows() || crate::calib::capture(|_| true).is_some() || checkpointing() {
             return false;
         }
+        crate::gpu::set_gdn_sig(cfg.lin_gate_sigmoid);
         let hidden = cfg.hidden;
         let (nkh, dk, nvh, dv) = (cfg.lin_k_heads, cfg.lin_k_dim, cfg.lin_v_heads, cfg.lin_v_dim);
         let (kd, vd) = (nkh * dk, nvh * dv);
@@ -199,7 +199,8 @@ impl Gdn {
         // A long batch, outside calibration (which needs the intermediates on
         // the host), with the three big projections at 4 bits on the card: the
         // whole layer runs there and only the result comes home.
-        if n >= crate::gpu::prefill_min_rows() && crate::calib::capture(|_| true).is_none() && !checkpointing() && !cfg.lin_gate_sigmoid {
+        crate::gpu::set_gdn_sig(cfg.lin_gate_sigmoid);
+        if n >= crate::gpu::prefill_min_rows() && crate::calib::capture(|_| true).is_none() && !checkpointing() {
             let dev = (
                 crate::gpu::q4_device_of(&self.in_qkv, conv_dim, hidden),
                 crate::gpu::q4_device_of(&self.in_z, vd, hidden),
@@ -234,7 +235,6 @@ impl Gdn {
         // gated output, the state is advanced in place, and the conv history is
         // rolled forward here exactly as the host loop would.
         if n >= crate::gpu::prefill_min_rows()
-            && !cfg.lin_gate_sigmoid
             && crate::gpu::gdn_prefill(
                 &mixed_all, &cache.conv, &self.conv, &mut z_all, &b_all, &a_all, &self.a_log,
                 &self.dt_bias, &self.norm, &mut cache.state, n, conv_dim, taps, nkh, nvh, dk, dv,

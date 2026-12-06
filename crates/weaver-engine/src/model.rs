@@ -2026,8 +2026,14 @@ impl Model {
         }
         let streams = self.streams.as_mut().expect("forward_streams without streams");
         let prev0 = streams.prev;
-        let mut branch = vec![0.0f32; n * h];
-        let mut coefs = vec![0.0f32; n * hc];
+        // A prefill chunk runs each block on the card (the `rows_on_card`
+        // machinery): the block's input goes up as the normed rows, the
+        // residual is a cleared accumulator, and its sum comes home to inject.
+        let on_card = n >= crate::gpu::prefill_min_rows()
+            && experts.device_tier()
+            && crate::calib::capture(|_| ()).is_none()
+            && crate::gpu::rs_begin(&vec![0.0f32; n * h], n, h);
+        let zeros = vec![0.0f32; if on_card { n * h } else { 0 }];
         for i in 0..self.layers.len() {
             let layer = &self.layers[i];
             let hy = layer.hyper.as_ref().expect("a hyper-connection model's layer without connections");
@@ -2045,12 +2051,28 @@ impl Model {
                 }
             }
             for (conn, is_attn) in [(&hy.attn, true), (&hy.mlp, false)] {
-                for r in 0..n {
-                    let (b, c) = conn.prepare(&x[r * width..(r + 1) * width], eps);
-                    branch[r * h..(r + 1) * h].copy_from_slice(&b);
-                    coefs[r * hc..(r + 1) * hc].copy_from_slice(&c);
+                let (branch, coefs) = conn.prepare_rows(&x, n, eps);
+                let mut out_dev = None;
+                if on_card && crate::gpu::rs_upload_normed(&branch) && crate::gpu::rs_upload(&zeros) {
+                    let (r_dev, n_dev) = crate::gpu::rs_ptrs();
+                    let done = if is_attn {
+                        layer.attn.forward_rs(&self.cfg, &mut self.cache.layers[i], n, n_dev, r_dev)
+                    } else {
+                        match &layer.mlp {
+                            Mlp::Moe(p) => moe::moe_block_rs(p, n, h, i, experts, n_dev, r_dev),
+                            Mlp::Dense(d) => moe::dense_mlp_rs(d, n, h, n_dev, r_dev),
+                        }
+                    };
+                    if done {
+                        let mut o = vec![0.0f32; n * h];
+                        if crate::gpu::rs_download(&mut o) {
+                            out_dev = Some(o);
+                        }
+                    }
                 }
-                let out = if is_attn {
+                let out = if let Some(o) = out_dev {
+                    o
+                } else if is_attn {
                     layer.attn.forward(&self.cfg, &mut self.cache.layers[i], &branch, n)
                 } else {
                     match &layer.mlp {
@@ -2065,6 +2087,9 @@ impl Model {
                     conn.inject(&coefs[r * hc..(r + 1) * hc], &out[r * h..(r + 1) * h], &mut x[r * width..(r + 1) * width]);
                 }
             }
+        }
+        if on_card {
+            crate::gpu::rs_end();
         }
         // The n-gram window advances by the rows this forward consumed.
         let mut prev = prev0;

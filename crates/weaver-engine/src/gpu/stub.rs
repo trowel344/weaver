@@ -595,6 +595,13 @@ pub fn rs_ptrs() -> (u64, u64) {
     (0, 0)
 }
 pub fn rs_end() {}
+pub fn rs_upload(_x: &[f32]) -> bool {
+    false
+}
+pub fn rs_upload_normed(_x: &[f32]) -> bool {
+    false
+}
+pub fn set_gdn_sig(_sig: bool) {}
 pub fn sgemm_xdev(_w: &[f32], _rows: usize, _cols: usize, _x_dev: u64, _n: usize, _out: &mut [f32]) -> bool {
     false
 }
