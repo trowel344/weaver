@@ -548,6 +548,18 @@ impl Q4Paged {
                     // the pages are unlocked before the buffer is freed, on
                     // every way out of this thread.
                     let _pin = unsafe { gpu::HostPin::new(buf.as_mut_ptr(), blob) };
+                    let buf_pinned = _pin.pinned();
+                    // Each reader on its own copy stream: on the shared one,
+                    // every reader's sync also waited for the other readers'
+                    // copies. `WEAVER_READER_COPY=old` keeps the shared stream.
+                    let own = std::env::var("WEAVER_READER_COPY").map(|v| v != "old").unwrap_or(true);
+                    let put = |dst: u64, src: &[u8], pinned: bool| {
+                        if own {
+                            gpu::copy_in_reader(dst, src, pinned)
+                        } else {
+                            gpu::copy_in(dst, src)
+                        }
+                    };
                     while let Ok(job) = rx.recv() {
                         let (idx, ok) = match job {
                             Job::Disk { idx, ram, dst, demote } => {
@@ -576,7 +588,7 @@ impl Q4Paged {
                                     };
                                     ok = gpu::copy_out(out, dst);
                                 }
-                                let ok = ok && gpu::copy_in(dst, buf.as_slice());
+                                let ok = ok && put(dst, buf.as_slice(), buf_pinned);
                                 COPY_NS.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                                 (idx, ok)
                             }
@@ -590,13 +602,13 @@ impl Q4Paged {
                                     // Victim out first, promoted blob in, then
                                     // the victim takes the RAM slot.
                                     let ok = gpu::copy_out(buf.as_mut_slice(), dst)
-                                        && gpu::copy_in(dst, from);
+                                        && put(dst, from, false);
                                     if ok {
                                         from.copy_from_slice(buf.as_slice());
                                     }
                                     (idx, ok)
                                 } else {
-                                    (idx, gpu::copy_in(dst, from))
+                                    (idx, put(dst, from, false))
                                 }
                             }
                         };

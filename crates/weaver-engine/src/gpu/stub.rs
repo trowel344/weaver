@@ -104,6 +104,9 @@ pub fn free_ptr(_p: u64) {}
 pub fn copy_in(_dst: u64, _src: &[u8]) -> bool {
     false
 }
+pub fn copy_in_reader(_dst: u64, _src: &[u8], _pinned: bool) -> bool {
+    false
+}
 pub fn copy_in_async(_dst: u64, _src: &[u8]) -> bool {
     false
 }
@@ -427,6 +430,9 @@ impl HostPin {
     /// No-op without CUDA.
     pub unsafe fn new(_p: *mut u8, _bytes: usize) -> HostPin {
         HostPin
+    }
+    pub fn pinned(&self) -> bool {
+        false
     }
 }
 pub fn moe_begin(_x: &[f32], _n: usize, _hidden: usize) -> bool {

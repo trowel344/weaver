@@ -744,6 +744,38 @@ int wg_copy_in(void *dst, const void *host, size_t bytes) {
     return rc;
 }
 
+// Expert pager readers: each thread copies on its own stream and waits only
+// for its own copy. On the shared `g_copy` stream every reader's sync also
+// waited for the other seven readers' copies, so the parallel readers
+// serialized on the PCIe leg. `pinned` sources (the reader's registered read
+// buffer, a pinned RAM-tier slot) go straight to DMA; others are staged
+// through this thread's pinned buffer first.
+static thread_local cudaStream_t t_copy = NULL;
+int wg_copy_in_reader(void *dst, const void *host, size_t bytes, int pinned) {
+    if (wg_streams() != 0) return -1;
+    if (!t_copy && cudaStreamCreateWithFlags(&t_copy, cudaStreamNonBlocking) != cudaSuccess) {
+        t_copy = NULL;
+        return -1;
+    }
+    const void *src = host;
+    if (!pinned) {
+        if (g_synccap < bytes) {
+            if (g_sync) cudaFreeHost(g_sync);
+            g_sync = NULL;
+            g_synccap = 0;
+            if (cudaHostAlloc(&g_sync, bytes, cudaHostAllocDefault) != cudaSuccess) {
+                g_sync = NULL;
+                return (int)cudaMemcpy(dst, host, bytes, cudaMemcpyHostToDevice);
+            }
+            g_synccap = bytes;
+        }
+        memcpy(g_sync, host, bytes);
+        src = g_sync;
+    }
+    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, t_copy) != cudaSuccess) return -1;
+    return (int)cudaStreamSynchronize(t_copy);
+}
+
 // Device-to-device fill for the qwen4 expert cache: the miss staging arena is
 // uploaded once, then copied into its cache slot on the compute stream.
 int wg_copy_d2d(void *dst, const void *src, size_t bytes) {

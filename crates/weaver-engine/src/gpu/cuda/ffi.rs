@@ -106,6 +106,7 @@ extern "C" {
     pub(crate) fn wg_ink_softcap(x: *mut f32, n: i32, unpadded: i32, cap: f32) -> i32;
     pub(crate) fn wg_ink_moe(fmt: i32, tab: *const LoopExpertDev, n: i32, d: i32, inter: i32, gc: f32, uc: f32, x: *const f32, out: *mut f32) -> i32;
     pub(crate) fn wg_copy_in(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_copy_in_reader(dst: *mut u8, host: *const u8, bytes: usize, pinned: i32) -> i32;
     pub(crate) fn wg_copy_d2d(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_copy_in_async(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_copy_wait() -> i32;

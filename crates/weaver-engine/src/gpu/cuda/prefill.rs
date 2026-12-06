@@ -239,6 +239,11 @@ impl HostPin {
         }
         HostPin(p)
     }
+
+    /// Whether the pages are actually locked (registration can be refused).
+    pub fn pinned(&self) -> bool {
+        !self.0.is_null()
+    }
 }
 
 impl Drop for HostPin {

@@ -124,6 +124,19 @@ pub fn copy_in(dst: u64, src: &[u8]) -> bool {
     rc == 0
 }
 
+/// A pager reader's blocking copy: on this thread's own stream, so readers do
+/// not wait for each other. `pinned`: `src` is page-locked and goes straight to
+/// DMA (no staging `memcpy`).
+pub fn copy_in_reader(dst: u64, src: &[u8], pinned: bool) -> bool {
+    if dst == 0 || src.is_empty() {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    let rc = unsafe { ffi::wg_copy_in_reader(dst as *mut u8, src.as_ptr(), src.len(), pinned as i32) };
+    prof::prof_add(prof::PROF_COPY, t0.elapsed().as_nanos() as u64, src.len());
+    rc == 0
+}
+
 /// Queue a batch of host → device copies, then [`copy_wait`] once. Each copy
 /// stages through a pinned ring buffer, so a batch is one DMA queue and one
 /// sync instead of a pageable copy and a sync per blob.
