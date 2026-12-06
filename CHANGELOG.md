@@ -9,6 +9,20 @@ what actually passes.
 
 ### Added
 
+- **One engine built from blocks; Qwen4 runs on it.** `weaver inspect` prints any model
+  as blocks (residual topology, mixer, feed-forward, loop, head) read from its own
+  metadata, and lists any behaviour still decided from a model's name. Qwen4-35B-A3B
+  needs three blocks the engine did not have (hyper-connections, hashed n-gram
+  embeddings, the QSA sparse-attention selector), now in `crate::blocks`, plus one
+  config property it had been assuming (`output_gate_type`: Qwen4's GatedDeltaNet gates
+  with sigmoid, Qwen3.5's with silu). Everything else is the engine Ornith runs on. On an
+  RTX 4060 8 GB, teacher-forced, 400 decode tokens: **28-30 tok/s** (the retired
+  host-first Qwen4 decoder: 10.6), NLL 1.608 (that decoder: 1.629; the checkpoint at full
+  precision: 1.463). Past 2,051 tokens the selector reads 2,048 tokens per layer: 28.9
+  tok/s with a 2,300-token context, device and host within 0.03% NLL. A 2,000-token prompt
+  reads in 16 s. Measured on the way: the hyper-connections' `up` matrix cannot be stored
+  at 4 bits (NLL 2.29), so it stays at full width.
+
 - **`weaver serve` streams the model's reasoning.** A ` thinking` block (Qwen3-family
   templates) or Inkling's thinking part used to be discarded by the scanner; it now
   arrives as `reasoning_content` SSE deltas, and a non-streaming reply carries
@@ -26,45 +40,6 @@ what actually passes.
   `results.json` plus one markdown file per task under `bench/engbench-runs/`. First
   run on Inkling 2 Mini UD-IQ2_XXS: 2/2 sampled numeric tasks pass, reasoning streamed
   on both.
-
-- **qwen4exp hybrid-SSM GGUFs run in place.** The Qwen4 35B-A3B checkpoint (40
-  hyper-connection layers, three GatedDeltaNet layers per full-attention layer, 256
-  experts, and a hashed n-gram PLE table) now loads directly from its GGUF. Chat uses
-  the checkpoint's exact template, including its reasoning-effort system turn and the
-  ` thinking`/`</think>` generation prompt. On the Q4_K_M file with an RTX 4060 8 GB:
-  0.4 -> 12.8 tok/s and 70 -> 3.9 s TTFT on a 512-token real-text run. The routed
-  experts keep their checkpoint Q4_K/Q6_K blocks and decode in a batch-1 CUDA kernel
-  from a 6 GB VRAM LRU (3,158 slots, 91.9% hit at 512 tokens); they are not
-  re-quantized by default.
-  An optional packed sidecar (`WEAVER_QWEN4_PACK=1`, ~20 GB, built once) interleaves
-  gate/up/down so a miss is one contiguous 2 MB read instead of three tensor reads. It
-  is read with one pread split into eight 256 KiB chunks, which raises the queue depth a
-  mostly-one-miss-per-layer decode otherwise does not have; `WEAVER_QWEN4_PREAD=0` keeps
-  the older read-only mmap. Dense projections use the engine's 4-bit GEMV to leave VRAM
-  for the cache. The 20 B hashed n-gram PLE table is read from the SSD 16 rows at a time
-  and is never resident.
-  The QSA indexer is read and implemented: below 2,051 visible tokens every block fits
-  and attention stays dense and exact; above it, four indexer heads score pooled 4-token
-  blocks and the full-attention layers read the best 512 blocks plus the incomplete tail,
-  so the attention row is 2,051 keys at any context instead of the whole history. MTP
-  self-speculation remains dense-only; `WEAVER_MTP=1` refuses MoE checkpoints, including
-  this one, and the MTP head is still not read.
-
-- **qwen4 experts can be requantized to Q3_K without leaving the quality band.**
-  `qwen4_quant <dir> <out.qpack> q3_k` builds a 12.9 GiB pack (against the
-  checkpoint's 19.9 GiB Q4_K/Q6_K sidecar) through a Rust port of ggml's Q3_K
-  quantizer; the pack names its types, and the native expert kernel decodes Q3_K
-  on the card (3.6e-7 relative against the host dequantizer on random blocks).
-  On 512 held-out tokens the same decoder scores **7.3927 PPL against 7.2592**
-  for the checkpoint (+1.84%) with 85.2% top-1 agreement. It decodes 12.7 tok/s
-  at 512 tokens in the same cache state where the 20 GB pack measured 10.1
-  (both move with page cache; a warm Q4_K/Q6_K run has measured 12.8). The
-  smaller pack fits the card plus the page cache, which is worth more than the
-  Q3_K kernel's extra instructions. It is the default when present;
-  `WEAVER_QWEN4_QPACK=<file>` overrides it, and `WEAVER_QWEN4_PACK=1` rebuilds
-  the checkpoint's own pack after the Q3 pack is removed (the two do not fit on
-  this disk together). A Q2_0 experiment was measured and rejected: 457.9 PPL
-  and 38% top-1, far outside the band.
 
 - **Ollama models are discovered and run as raw GGUF.** Ollama stores each pulled
   model as a manifest that names a hash-named, extension-less GGUF blob, so scanning
@@ -145,15 +120,6 @@ what actually passes.
   follow the token rate.
 
 ### Fixed
-
-- **Qwen4 experts stay on the card when a layer's quant is larger.** The GPU
-  expert cache fixed its slot stride from the first layer, so every layer with a
-  larger expert slot failed `ensure` and silently dequantized its eight routed
-  experts on the CPU: 3.0 s of a 3.6 s token on the IQ3_XXS split. The stride is
-  now the largest layer slot, and IQ1_M (type 29) has a native decode kernel. MoE
-  time fell from 3.0 s to 0.15 s/token and eight-token throughput from 0.3 to 2.0
-  tok/s on a 92-slot cache; with the card to itself the same run is 7.8 tok/s and
-  4.3 s TTFT (was ~95 s). Argmax matches the old host path exactly.
 
 - **A split Qwen4 GGUF is treated as one model.** Qwen4's 20.5B-parameter n-gram
   table is published as part 2 of 2, and GSQ-RCO repositories keep it under

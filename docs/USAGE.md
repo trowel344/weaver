@@ -39,9 +39,12 @@ for the expert pager, one pass over the weights (a 35B model takes about three m
 The result appears in the model list. Every llama.cpp quantization type decodes,
 including the IQ1/IQ2/IQ3 codebook types. Supported architectures: `llama`, `qwen2`,
 `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp` and `inkling2_loop`;
-other GGUFs are refused with a message naming their architecture. `qwen4exp` is read
-in place rather than packed, because its experts stay paged from the GGUF. Split GGUFs (`-00001-of-0000N`)
-and tokenizers other than byte-level BPE are not supported yet.
+other GGUFs are refused with a message naming their architecture. `qwen4exp` packs like
+any other mixture of experts; its GGUF stays where it is (as `.source/model.gguf`) because
+the n-gram block reads its table from it, and Qwen4's split table file
+(`-00002-of-00002`) is found and linked automatically. An import made before this
+release is packed on first use. Other split GGUFs and tokenizers other than byte-level
+BPE are not supported yet.
 
 Models already pulled by Ollama are found too. Weaver reads Ollama's manifest store
 (`$OLLAMA_MODELS`, `~/.ollama/models`, or the service's
