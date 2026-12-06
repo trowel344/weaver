@@ -106,6 +106,7 @@ extern "C" {
     pub(crate) fn wg_ink_softcap(x: *mut f32, n: i32, unpadded: i32, cap: f32) -> i32;
     pub(crate) fn wg_ink_moe(fmt: i32, tab: *const LoopExpertDev, n: i32, d: i32, inter: i32, gc: f32, uc: f32, x: *const f32, out: *mut f32) -> i32;
     pub(crate) fn wg_copy_in(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_copy_d2d(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_copy_in_async(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
     pub(crate) fn wg_copy_wait() -> i32;
     pub(crate) fn wg_copy_in_direct(dst: *mut u8, host: *const u8, bytes: usize) -> i32;
@@ -255,6 +256,22 @@ extern "C" {
     pub(crate) fn wg_d_silu_mul(g: *const f32, u: *const f32, h: *mut f32, n: i32) -> i32;
     pub(crate) fn wg_d_gather(x: *const f32, perm: *const u16, out: *mut f32, n: i32) -> i32;
     pub(crate) fn wg_d_gdn_conv(mixed: *mut f32, hist: *mut f32, w: *const f32, conv_dim: i32, taps: i32) -> i32;
+    pub(crate) fn wg_d_gdn_step_sig(
+        mixed: *const f32,
+        z: *const f32,
+        b: *const f32,
+        a: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        normw: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        nkh: i32,
+        dk: i32,
+        nvh: i32,
+        dv: i32,
+        eps: f32,
+    ) -> i32;
     pub(crate) fn wg_d_gdn_step(
         mixed: *const f32,
         z: *const f32,

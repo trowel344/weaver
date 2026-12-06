@@ -35,9 +35,10 @@ use crate::cfg::AttnKind;
 use crate::expert::{ExpertSource, NoExperts, PagingStats, Q4Paged};
 use crate::gen::{resume_prefix, sample, GenConfig, Rng};
 use crate::gpu;
-use crate::loopedtrans::{LoopConfig, LoopModel, LoopState};
+use crate::loopedtrans::{LoopConfig, LoopMark, LoopModel, LoopSnapshot, LoopState};
 use crate::model::Model;
 use crate::mtpdec::{MtpDecoder, SpecFeed};
+use crate::qwen4::{Config as Qwen4Config, Qwen4};
 use crate::tokenizer::Tokenizer;
 use weaver_pager::q4;
 use weaver_pager::store::Container;
@@ -366,6 +367,8 @@ struct Session {
     model: Option<Model>,
     /// A depth-mixed (Inkling 2) checkpoint, which has its own decoder.
     ink: Option<InkChat>,
+    /// A qwen4exp GGUF, which has its own hybrid-SSM decoder.
+    q4: Option<Qwen4Chat>,
     experts: Box<dyn ExpertSource>,
     /// `WEAVER_MTP=k`: the model's own MTP head drafts and the model verifies
     /// (greedy only; a dense model on the card).
@@ -404,6 +407,32 @@ struct Session {
 struct InkChat {
     model: LoopModel,
     state: LoopState,
+    fed: Vec<u32>,
+    /// Length of the last request's prompt (the state does not cover the
+    /// reply). A harness re-sends the reply as text, which does not tokenize
+    /// to the exact tokens the model generated, so the next prompt diverges
+    /// here; rewinding to this point re-reads only the reply and what follows.
+    prompt_len: usize,
+    /// The state at `prompt_len`, for that rewind.
+    mark: Option<LoopMark>,
+    /// The decoded state at the end of the leading system turn, keyed by its
+    /// ids. A harness starts every conversation with the same multi-thousand-
+    /// token system prompt; restoring this skips that prefill.
+    sys_snap: Option<InkSysSnap>,
+    /// Where that state is kept between runs, and the key tying it to this
+    /// checkpoint (a cached state is only valid for the weights that made it).
+    sys_cache: PathBuf,
+    sys_key: u64,
+}
+
+struct InkSysSnap {
+    ids: Vec<u32>,
+    snap: LoopSnapshot,
+}
+
+/// A qwen4exp checkpoint's decoder plus the exact ids its cache covers.
+struct Qwen4Chat {
+    model: Qwen4,
     fed: Vec<u32>,
 }
 
@@ -603,6 +632,9 @@ impl Session {
 
         if opts.dense.is_none() {
             if let Some(dir) = opts.model.clone().or_else(detect_model) {
+                if let Ok(Some(_)) = Qwen4Config::from_dir(&dir) {
+                    return Self::load_qwen4(opts, &dir, use_gpu);
+                }
                 if let Ok(Some(_)) = LoopConfig::from_dir(&dir) {
                     return Self::load_ink(opts, &dir, use_gpu);
                 }
@@ -983,6 +1015,7 @@ impl Session {
         Ok(Session {
             model: Some(model),
             ink: None,
+            q4: None,
             experts,
             mtp,
             tk,
@@ -1039,10 +1072,36 @@ impl Session {
                 eprintln!("  /help for commands; /quit or Ctrl-D to exit");
             }
         }
-        let state = model.new_state(opts.ctx);
+        let mut state = model.new_state(opts.ctx);
+        // A server warm-up pays for the device KV rings once; do it now rather
+        // than inside the first request. The rings are also what a restored
+        // system prefix is copied into.
+        if use_gpu && opts.serving {
+            if let Err(e) = model.prepare_device_state(&mut state) {
+                eprintln!("  ink: device KV not preallocated: {e}");
+            }
+        }
+        // One snapshot per checkpoint, named by its canonical path: a harness
+        // sends the same multi-thousand-token system turn every run, so a
+        // restart should not read it again.
+        let abs = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let sys_key = crate::locate::path_hash(&abs);
+        let sys_cache = crate::locate::cache_root()
+            .join("ink-sys")
+            .join(format!("{sys_key:016x}.snap"));
         Ok(Session {
             model: None,
-            ink: Some(InkChat { model, state, fed: Vec::new() }),
+            ink: Some(InkChat {
+                model,
+                state,
+                fed: Vec::new(),
+                prompt_len: 0,
+                mark: None,
+                sys_snap: None,
+                sys_cache,
+                sys_key,
+            }),
+            q4: None,
             mtp: None,
             experts: Box::new(NoExperts),
             tk,
@@ -1063,6 +1122,67 @@ impl Session {
         })
     }
 
+    /// A qwen4exp GGUF: hybrid SSM, 256 experts, read from the file.
+    fn load_qwen4(opts: &Opts, dir: &Path, use_gpu: bool) -> Result<Session, String> {
+        if !use_gpu {
+            std::env::set_var("WEAVER_GPU", "0");
+        }
+        if !opts.quiet {
+            eprintln!("loading {}…", dir.display());
+        }
+        let phase = Instant::now();
+        let model = Qwen4::load(dir, opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
+        if !opts.quiet {
+            eprintln!("  weights {:.1}s", phase.elapsed().as_secs_f64());
+        }
+        let tk = Tokenizer::open(opts.tokenizer.as_deref().unwrap_or(dir))
+            .map_err(|e| format!("tokenizer: {e}"))?;
+        for want in ["<|im_start|>", "<|im_end|>"] {
+            if tk.special_id(want).is_none() {
+                return Err(format!("tokenizer: no {want} token; not a qwen4 chat tokenizer"));
+            }
+        }
+        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+        let max_ctx = opts.ctx.min(model.cfg.max_ctx);
+        if !opts.quiet {
+            eprintln!(
+                "weaver {} · {} · {} parameters",
+                env!("CARGO_PKG_VERSION"),
+                name,
+                human_params(model.cfg.n_params())
+            );
+            eprintln!(
+                "  hybrid SSM · {} layers · {} experts · ctx {} · CPU",
+                model.cfg.n_layers, model.cfg.n_experts, max_ctx
+            );
+            if opts.prompt.is_none() && !opts.serving {
+                eprintln!("  /help for commands; /quit or Ctrl-D to exit");
+            }
+        }
+        Ok(Session {
+            model: None,
+            ink: None,
+            q4: Some(Qwen4Chat { model, fed: Vec::new() }),
+            mtp: None,
+            experts: Box::new(NoExperts),
+            tk,
+            name,
+            system: opts.system.clone(),
+            thinking: !opts.no_think,
+            eos: None,
+            history: Vec::new(),
+            cache: None,
+            parked: Vec::new(),
+            last_stats: PagingStats::default(),
+            max_ctx,
+            temperature: opts.temperature,
+            top_p: opts.top_p,
+            max_new: opts.max_new,
+            seed: opts.seed,
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
     fn clear(&mut self) {
         self.history.clear();
         self.cache = None;
@@ -1075,6 +1195,10 @@ impl Session {
         if let Some(ink) = self.ink.as_mut() {
             ink.state = ink.model.new_state(self.max_ctx);
             ink.fed.clear();
+        }
+        if let Some(q4) = self.q4.as_mut() {
+            q4.model.reset();
+            q4.fed.clear();
         }
     }
 
@@ -1144,6 +1268,9 @@ impl Session {
         }
         if self.ink.is_some() {
             return self.turn_ink(input, on_text);
+        }
+        if self.q4.is_some() {
+            return self.turn_qwen4(input, on_text);
         }
 
         let mut ids = self.history.clone();
@@ -1451,6 +1578,138 @@ impl Session {
                 && gen_ids.last() != end_sampling.as_ref()
                 && !gen_ids.last().is_some_and(|t| self.tk.eos.contains(t)))
                 .then_some(max_new),
+            stopped,
+        }))
+    }
+
+    fn turn_qwen4<F>(&mut self, input: &str, on_text: &mut F) -> Result<Option<TurnReport>, String>
+    where
+        F: FnMut(StreamKind, &str),
+    {
+        let mut ids = self.history.clone();
+        if ids.is_empty() {
+            // The qwen4 template always opens with its own system turn, then
+            // renders any user system prompt as a second one.
+            let effort = if self.thinking { "high" } else { "off" };
+            self.append_turn(
+                &mut ids,
+                "system",
+                &format!("Reasoning effort is set to {effort}."),
+            );
+            if !self.system.is_empty() {
+                self.append_turn(&mut ids, "system", &self.system);
+            }
+        }
+        self.append_turn(&mut ids, "user", input);
+        ids.extend(self.tk.encode("<|im_start|>assistant\n"));
+        // The generation prompt ends at the opening tag; the template adds no
+        // newline, and the no-think form closes the block immediately.
+        ids.extend(self.tk.encode(THINK_OPEN));
+        if !self.thinking {
+            ids.extend(self.tk.encode(THINK_CLOSE));
+        }
+        // The output limit is a cap, not a reservation: a reply may use what is
+        // left of the context.
+        let room = self.max_ctx.saturating_sub(ids.len());
+        if room < MIN_REPLY_ROOM {
+            return Err(format!(
+                "conversation is {} tokens and the context is {}; use /clear or raise --ctx",
+                ids.len(),
+                self.max_ctx
+            ));
+        }
+        let max_new = self.max_new.min(room);
+        self.cancel.store(false, Ordering::Relaxed);
+        let q4 = self.q4.as_mut().expect("qwen4 session");
+        if !ids.starts_with(&q4.fed) {
+            q4.model.reset();
+            q4.fed.clear();
+        }
+        let resumed = q4.fed.len();
+        let t0 = Instant::now();
+        let mut scores = Vec::new();
+        if resumed < ids.len() {
+            for &id in &ids[resumed..] {
+                scores = q4.model.forward(id).map_err(|e| format!("forward: {e}"))?;
+            }
+            q4.fed.extend_from_slice(&ids[resumed..]);
+        }
+        if scores.is_empty() {
+            return Err("nothing to continue from".into());
+        }
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_first = Instant::now();
+        let cfg = GenConfig { max_new, temperature: self.temperature, top_p: self.top_p, seed: self.seed };
+        let mut rng = Rng::new(self.seed);
+        let mut split = ThinkSplitter::new(self.thinking);
+        // Qwen4's tokenizer adds `</think>` as one special token. The loop
+        // below drops special ids, so without this the block never closes and
+        // the answer is streamed as more reasoning.
+        let think_open = self.tk.special_id(THINK_OPEN);
+        let think_close = self.tk.special_id(THINK_CLOSE);
+        let mut gen_ids: Vec<u32> = Vec::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut shown = 0usize;
+        let mut stopped = false;
+        for step in 0..max_new {
+            if self.cancel.swap(false, Ordering::Relaxed) {
+                stopped = true;
+                break;
+            }
+            let tok = sample(&scores, &cfg, &mut rng);
+            gen_ids.push(tok);
+            if self.tk.eos.contains(&tok) {
+                break;
+            }
+            if Some(tok) == think_close {
+                // The text before the tag may still be held in the splitter;
+                // feeding the tag flushes it as reasoning, then switches.
+                if self.thinking {
+                    split.feed(THINK_CLOSE, on_text);
+                }
+            } else if Some(tok) == think_open {
+                if self.thinking {
+                    split.feed(THINK_OPEN, on_text);
+                }
+            } else if !self.tk.is_special(tok) {
+                bytes.extend_from_slice(&self.tk.decode_bytes(&[tok]));
+                if let Some(text) = whole_chars(&bytes, &mut shown) {
+                    split.feed(&text, on_text);
+                }
+            }
+            if step + 1 == max_new {
+                break;
+            }
+            scores = q4.model.forward(tok).map_err(|e| format!("forward: {e}"))?;
+            q4.fed.push(tok);
+        }
+        split.finish(on_text);
+        let decode_s = t_first.elapsed().as_secs_f64();
+        let total_s = t0.elapsed().as_secs_f64();
+        let ended = gen_ids.last().is_some_and(|t| self.tk.eos.contains(t));
+        let mut next = ids.clone();
+        next.extend_from_slice(&gen_ids);
+        if !ended {
+            next.extend(self.tk.encode("<|im_end|>\n"));
+        }
+        let context = q4.fed.len();
+        self.history = next;
+        let n = gen_ids.iter().filter(|t| !self.tk.is_special(**t)).count();
+        let tok_per_s = if decode_s > 0.0 && gen_ids.len() > 1 {
+            (gen_ids.len() - 1) as f64 / decode_s
+        } else {
+            0.0
+        };
+        Ok(Some(TurnReport {
+            n,
+            tok_per_s,
+            ttft_ms,
+            context,
+            resumed,
+            prompt_tokens: ids.len(),
+            stats: PagingStats::default(),
+            total_s,
+            limit: (!stopped && gen_ids.len() == max_new && !ended).then_some(max_new),
             stopped,
         }))
     }

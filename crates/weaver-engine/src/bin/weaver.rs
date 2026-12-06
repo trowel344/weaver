@@ -5,7 +5,7 @@
 //! weaver --prompt TEXT [--max 128]
 //! weaver serve [--model DIR] [--port 8080]   # OpenAI-compatible endpoint
 //! weaver pull <org/name>                # download from Hugging Face, pack if MoE
-//! weaver import FILE.gguf [DIR]        # GGUF -> checkpoint directory (weights not copied)
+//! weaver import FILE.gguf|OLLAMA_MODEL  # GGUF (or an Ollama model) -> checkpoint directory
 //! weaver inspect <checkpoint-dir>
 //! weaver generate <checkpoint-dir> [--ids 1,2,3] [--max 16] [--temp 0.8] [--paged SLOTS]
 //!   `WEAVER_GPU=1` and `WEAVER_DENSE_Q4=1` give it the same 4-bit dense path as
@@ -69,7 +69,7 @@ fn print_usage() {
          weaver --prompt TEXT [OPTIONS]      one answer, then exit\n  \
          weaver serve [OPTIONS]              OpenAI-compatible HTTP endpoint\n  \
          weaver pull <org/name>              download a model from Hugging Face (packs MoE models)\n  \
-         weaver import FILE.gguf [DIR]       make a checkpoint directory from a GGUF (weights stay in the file)\n  \
+         weaver import FILE.gguf|OLLAMA_MODEL  make a checkpoint from a GGUF, or from Ollama's store\n  \
          weaver inspect <dir|name>\n  \
          weaver generate <dir|name> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n                    [--dense-payload FILE]   (WEAVER_GPU=1 WEAVER_DENSE_Q4=1 for 4-bit dense)\n\n\
          chat options: weaver chat --help\n  \
@@ -91,10 +91,20 @@ fn usage() -> Result<(), String> {
 /// tokenizer, a symlink to the GGUF) that every other command accepts.
 fn import_cmd(args: &[String]) -> Result<(), String> {
     let Some(file) = args.first().filter(|a| !a.starts_with('-')) else {
-        return Err("usage: weaver import FILE.gguf [--dir LIBRARY]\n  makes a GGUF runnable and adds it to the model list".into());
+        return Err("usage: weaver import FILE.gguf|OLLAMA_MODEL [--dir LIBRARY]\n  makes a GGUF runnable and adds it to the model list".into());
     };
     let library = flag(args, "--dir").map(PathBuf::from).unwrap_or_else(weaver_engine::gguf_import::library_dir);
-    let dest = weaver_engine::gguf_import::install(Path::new(file), &library)?;
+    // A path names a GGUF on disk; anything else is tried as an Ollama model
+    // (`qwen4:35b-a3b-q4_K_M`), whose weights are a hash-named blob.
+    let dest = if Path::new(file).is_file() {
+        weaver_engine::gguf_import::install(Path::new(file), &library)?
+    } else if let Some(model) = weaver_engine::ollama::find(file) {
+        weaver_engine::gguf_import::install_as(&model.blob, &library, &model.name, false)?
+    } else {
+        return Err(format!(
+            "{file}: no such file, and no Ollama model by that name (list them with `ollama list`)"
+        ));
+    };
     println!("ready: {}\n  weaver --model {}", dest.display(), dest.display());
     Ok(())
 }

@@ -282,6 +282,33 @@ pub fn gdn_step(
     }
 }
 
+/// [`gdn_step`] with sigmoid gating, for the Qwen4 checkpoints whose
+/// `ssm_out` gate is `sigmoid(z)` rather than `silu(z)`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_sig(
+    mixed: u64,
+    z: u64,
+    b: u64,
+    a: u64,
+    a_log: u64,
+    dt_bias: u64,
+    normw: u64,
+    state: u64,
+    out: u64,
+    nkh: usize,
+    dk: usize,
+    nvh: usize,
+    dv: usize,
+    eps: f32,
+) -> bool {
+    unsafe {
+        wg_d_gdn_step_sig(
+            f(mixed), f(z), f(b), f(a), f(a_log), f(dt_bias), f(normw), f(state), f(out),
+            nkh as i32, dk as i32, nvh as i32, dv as i32, eps,
+        ) == 0
+    }
+}
+
 /// Decode attention over a layer's device mirror, at its own width.
 #[allow(clippy::too_many_arguments)]
 pub fn attn(

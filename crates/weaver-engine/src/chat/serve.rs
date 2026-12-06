@@ -18,6 +18,11 @@
 //!
 //! The KV cache is parked between requests, so an agent that resends the whole
 //! conversation every turn only prefills what it appended.
+//!
+//! Reasoning is streamed, not dropped: a ` thinking` block (or Inkling's thinking
+//! part) arrives as `reasoning_content` deltas, and a non-streaming reply carries
+//! `reasoning_content` next to `content`. `WEAVER_INK_EFFORT` (default 0) sets
+//! the effort level the Inkling template asks for.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -26,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use weaver_model::json::Json;
 
-use super::Session;
+use super::{whole_chars, Session};
 use crate::attn::KvWidth;
 use crate::budget::KvGeometry;
 use crate::expert::PagingStats;
@@ -78,6 +83,8 @@ fn system_end(sess: &Session, ids: &[u32]) -> usize {
 }
 const CALL_OPEN: &str = "\u{3c}tool_call\u{3e}";
 const CALL_CLOSE: &str = "\u{3c}/tool_call\u{3e}";
+const FUNC_OPEN: &str = "\u{3c}function=";
+const FUNC_CLOSE: &str = "\u{3c}/function\u{3e}";
 const THINK_OPEN: &str = "\u{3c}think\u{3e}";
 const THINK_CLOSE: &str = "\u{3c}/think\u{3e}";
 
@@ -98,7 +105,16 @@ pub(crate) fn run(opts: super::Opts) -> Result<(), String> {
     eprintln!("  openai-compatible · one model resident at a time, swapped on request");
 
     // Load the default up front so the first request does not pay for it.
-    let default = server.pick(None);
+    // Prefer the model the last run served: an agent comes back to the same
+    // one, and reloading it before the first request is what keeps that
+    // request's time-to-first-token low after a restart.
+    let saved = std::fs::read_to_string(crate::locate::cache_root().join("serve-last-model")).ok();
+    let default = saved
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| server.pick(Some(id)))
+        .unwrap_or_else(|| server.pick(None));
     eprintln!("warming {}…", server.slots[default].id);
     if let Err(e) = server.load(default) {
         eprintln!("  {}", e.lines().next().unwrap_or(&e));
@@ -279,6 +295,15 @@ fn sse(stream: &mut TcpStream, data: &str) -> bool {
     write!(stream, "data: {data}\n\n").is_ok() && stream.flush().is_ok()
 }
 
+/// One SSE delta. `field` is `content` or `reasoning_content`.
+fn sse_delta(stream: &mut TcpStream, meta: &str, field: &str, text: &str) -> bool {
+    let chunk = format!(
+        "{{{meta},\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"{field}\":{}}},\"finish_reason\":null}}]}}",
+        quote(text)
+    );
+    sse(stream, &chunk)
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -345,6 +370,12 @@ impl Server {
         let mut slots: Vec<Slot> = Vec::new();
         for e in super::tui::discover(&opts) {
             if e.custom || e.path.as_os_str().is_empty() {
+                continue;
+            }
+            // A GGUF or Ollama entry is listed before its import: its path is
+            // a file, not a checkpoint, so a slot could only fail when the
+            // first request loads it. It becomes servable after `weaver import`.
+            if e.gguf {
                 continue;
             }
             let (model, dense, experts) = match &e.packed {
@@ -511,6 +542,11 @@ impl Server {
         let idx = self.effective(want);
         self.load(idx)?;
         self.chosen = true;
+        // Remember it for the next start's warm-up (see `run`).
+        let _ = std::fs::write(
+            crate::locate::cache_root().join("serve-last-model"),
+            &self.slots[idx].id,
+        );
         Ok(self.slots[idx].session.as_mut().unwrap())
     }
 }
@@ -658,6 +694,7 @@ struct Msg {
     role: String,
     content: String,
     calls: Vec<Call>,
+    call_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -724,6 +761,10 @@ fn parse_request(body: &[u8]) -> Result<ChatRequest, String> {
             role: role.to_string(),
             content,
             calls: m.get("tool_calls").map(parse_calls).unwrap_or_default(),
+            call_id: m
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
         });
     }
     if req.messages.is_empty() {
@@ -873,8 +914,8 @@ fn tools_section(tools: &Json) -> String {
 /// Render the request as a ChatML prompt.
 ///
 /// `thinking` says whether the checkpoint has a reasoning template. A server
-/// turn always closes the block empty: an agent wants the answer, and a
-/// reasoning trace would only burn the token budget and confuse the harness.
+/// turn always closes the block empty; if the model opens one anyway, the
+/// scanner streams it to the client as `reasoning_content`.
 /// The tool-call format a checkpoint was trained on, read from its chat
 /// template. Qwen2.5 and Qwen3 write `<tool_call>{"name":..,"arguments":..}`;
 /// Qwen3.5-family templates (Ornith, Qwen3-Coder) write
@@ -906,6 +947,226 @@ fn render_prompt(req: &ChatRequest, thinking: bool, style: ToolStyle) -> String 
         ToolStyle::Json => render_chatml(req, thinking),
         ToolStyle::Xml => render_xml(req, thinking),
     }
+}
+
+/// Tool specs in the flat shape Inkling 2's template declares: the function's
+/// name, description and parameters, plus the wrapper `type`.
+fn ink_tools(tools: &Json) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for t in sorted_tools(tools) {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let f = t.get("function").unwrap_or(t);
+        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let description = f
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let parameters = f
+            .get("parameters")
+            .map(dump_sorted)
+            .unwrap_or_else(|| "{}".to_string());
+        let kind = t.get("type").and_then(|v| v.as_str()).unwrap_or("function");
+        out.push_str(&format!(
+            "{{\"description\":{},\"name\":{},\"parameters\":{},\"type\":{}}}",
+            quote(description),
+            quote(name),
+            parameters,
+            quote(kind)
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// Inkling 2's own message format. The template puts tool declarations first,
+/// emits a "Thinking effort level" system turn before the first non-system
+/// message, and leaves the assistant turn open: the model starts its reply
+/// with `<|message_model|>` itself.
+fn render_ink(req: &ChatRequest) -> String {
+    let (head, body) = render_ink_parts(req);
+    head + &body
+}
+
+/// [`render_ink`], split at the system-prefix boundary: the tools declaration,
+/// the leading system turns and the effort turn end at `<|end_message|>`, so
+/// tokenizing that prefix on its own gives the ids a later conversation can
+/// reuse (see `InkChat::sys_snap`).
+fn render_ink_parts(req: &ChatRequest) -> (String, String) {
+    let mut head = String::new();
+    if let Some(tools) = &req.tools {
+        if !tools.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            head.push_str("<|message_system|>tool_declare<|content_xml|>");
+            head.push_str(&ink_tools(tools));
+            head.push_str("<|end_message|>");
+            // The native declaration only lists schemas. Spell out the wire
+            // format the scanner understands so a tool turn comes back as a
+            // structured call rather than prose.
+            head.push_str("<|message_system|><|content_text|>When you call a tool, reply with exactly one <tool_call>{\"name\":\"<tool>\",\"arguments\":{...}}</tool_call> block, then stop.<|end_message|>");
+        }
+    }
+    let mut names = HashMap::new();
+    for m in &req.messages {
+        if m.role == "assistant" {
+            for c in &m.calls {
+                names.insert(c.id.as_str(), c.name.as_str());
+            }
+        }
+    }
+    let mut body = String::new();
+    let mut in_head = true;
+    for m in &req.messages {
+        if m.role == "system" || m.role == "developer" {
+            let out = if in_head { &mut head } else { &mut body };
+            out.push_str("<|message_system|><|content_text|>");
+            out.push_str(&m.content);
+            out.push_str("<|end_message|>");
+            continue;
+        }
+        if in_head {
+            // WEAVER_INK_EFFORT lets a caller ask for a deeper reasoning budget;
+            // the default keeps agent turns fast. Whatever reasoning the model
+            // does produce is streamed as `reasoning_content`.
+            let effort = std::env::var("WEAVER_INK_EFFORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            head.push_str(&format!(
+                "<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>"
+            ));
+            in_head = false;
+        }
+        match m.role.as_str() {
+            "assistant" => {
+                if !m.content.is_empty() {
+                    body.push_str("<|message_model|><|content_text|>");
+                    body.push_str(&m.content);
+                    body.push_str("<|end_message|>");
+                }
+                for c in &m.calls {
+                    body.push_str("<|message_model|>");
+                    body.push_str(&c.name);
+                    body.push_str("<|content_invoke_tool_json|>{\"name\":");
+                    body.push_str(&quote(&c.name));
+                    body.push_str(",\"args\":");
+                    body.push_str(&canonical_args(&c.arguments));
+                    body.push_str("}<|end_message|>");
+                }
+                body.push_str("<|content_model_end_sampling|>");
+            }
+            "tool" => {
+                body.push_str("<|message_tool|>");
+                if let Some(name) = m
+                    .call_id
+                    .as_deref()
+                    .and_then(|id| names.get(id))
+                    .copied()
+                {
+                    body.push_str(name);
+                }
+                body.push_str("<|content_text|>");
+                body.push_str(&m.content);
+                body.push_str("<|end_message|>");
+            }
+            _ => {
+                body.push_str("<|message_user|><|content_text|>");
+                body.push_str(&m.content);
+                body.push_str("<|end_message|>");
+            }
+        }
+    }
+    (head, body)
+}
+
+/// Qwen4's tools preamble, verbatim from its chat template.
+fn qwen4_tools(tools: &Json) -> String {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in sorted_tools(tools) {
+        out.push_str(&dump_sorted(t));
+        out.push('\n');
+    }
+    out.push_str(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+         <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
+         {parameter-value}\n</parameter>\n</function>\n</tool_call>",
+    );
+    out
+}
+
+fn qwen4_tool_call(c: &Call) -> String {
+    let mut out = String::from("<tool_call>\n<function=");
+    out.push_str(&c.name);
+    out.push_str(">\n");
+    if let Ok(Json::Obj(o)) = Json::parse(&canonical_args(&c.arguments)) {
+        let mut fields: Vec<(&String, &Json)> = o.iter().map(|(k, v)| (k, v)).collect();
+        fields.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in fields {
+            out.push_str("<parameter=");
+            out.push_str(k);
+            out.push_str(">\n");
+            match v {
+                Json::Str(s) => out.push_str(s),
+                other => out.push_str(&dump(other)),
+            }
+            out.push_str("\n</parameter>\n");
+        }
+    }
+    out.push_str("</function>\n</tool_call>");
+    out
+}
+
+/// Qwen4's ChatML template, rendered without a Jinja engine. Its first system
+/// turn always carries the reasoning-effort setting and the tool list; later
+/// system turns are ordinary messages. The generation prompt closes the
+/// reasoning block immediately, because a server turn wants the answer.
+fn render_qwen4(req: &ChatRequest) -> String {
+    let mut out = String::from("<|im_start|>system\nReasoning effort is set to off.");
+    if let Some(tools) = &req.tools {
+        if !tools.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            out.push_str("\n\n");
+            out.push_str(&qwen4_tools(tools));
+        }
+    }
+    out.push_str("<|im_end|>\n");
+    for m in &req.messages {
+        match m.role.as_str() {
+            "system" | "developer" => {
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&m.content);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                out.push_str("<|im_start|>assistant\n");
+                out.push_str(THINK_OPEN);
+                out.push_str(THINK_CLOSE);
+                out.push_str(m.content.trim());
+                for c in &m.calls {
+                    out.push_str(&qwen4_tool_call(c));
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                out.push_str("<|im_start|>tool\n");
+                out.push_str(&m.content);
+                out.push_str("\n<|im_end|>\n");
+            }
+            _ => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(&m.content);
+                out.push_str("<|im_end|>\n");
+            }
+        }
+    }
+    out.push_str("<|im_start|>assistant\n");
+    out.push_str(THINK_OPEN);
+    out.push_str(THINK_CLOSE);
+    out
 }
 
 /// The Qwen3.5 template's instructions, verbatim.
@@ -1198,6 +1459,9 @@ struct Params {
     stop: Vec<String>,
     /// Parameter types per tool, for parsing XML-style calls.
     types: HashMap<String, HashMap<String, String>>,
+    /// The leading system turn's token ids, when the checkpoint reuses a
+    /// system-prefix state (`generate_ink`).
+    sys_ids: Option<Vec<u32>>,
 }
 
 struct Outcome {
@@ -1219,6 +1483,7 @@ struct Outcome {
 #[derive(Clone, Copy)]
 enum Hit {
     Call,
+    Func,
     Think,
     Stop,
 }
@@ -1229,27 +1494,41 @@ enum Hit {
 /// harness must receive as structured `tool_calls` rather than prose, and a
 /// short suffix that might still grow into the start of such a block, a
 /// reasoning tag, or a stop sequence. Both are held in `buf` until they resolve.
-struct Scanner {
+struct Scanner<'a> {
     buf: String,
     calls: Vec<Call>,
     in_call: bool,
+    in_func: bool,
     in_think: bool,
     stops: Vec<String>,
+    /// Where a ` thinking` block goes as it is read. `None` drops it, which is
+    /// what a harness that only wants the answer gets by default.
+    reason: Option<&'a mut dyn FnMut(&str) -> bool>,
     stopped: bool,
     /// Parameter types per tool, for XML-style calls.
     types: HashMap<String, HashMap<String, String>>,
 }
 
-impl Scanner {
-    fn new(stops: Vec<String>) -> Scanner {
+impl<'a> Scanner<'a> {
+    fn new(stops: Vec<String>) -> Scanner<'a> {
         Scanner {
             buf: String::new(),
             calls: Vec::new(),
             in_call: false,
+            in_func: false,
             in_think: false,
             stops,
             stopped: false,
             types: HashMap::new(),
+            reason: None,
+        }
+    }
+
+    /// Forward reasoning text when a sink is attached; otherwise drop it.
+    fn think(&mut self, text: &str) -> bool {
+        match self.reason.as_mut() {
+            Some(sink) => sink(text),
+            None => true,
         }
     }
 
@@ -1267,37 +1546,54 @@ impl Scanner {
             if self.in_think {
                 match self.buf.find(THINK_CLOSE) {
                     Some(p) => {
+                        let text: String = self.buf[..p].to_string();
                         self.buf.drain(..p + THINK_CLOSE.len());
                         self.in_think = false;
+                        if !text.is_empty() && !self.think(&text) {
+                            return false;
+                        }
                         continue;
                     }
                     None => {
-                        // Reasoning never reaches the wire, so the buffer only
-                        // has to keep enough to recognise a split closing tag.
+                        // Keep only enough to recognise a split closing tag;
+                        // everything before it is reasoning the client sees.
                         let keep = THINK_CLOSE.len() - 1;
                         if last {
-                            self.buf.clear();
+                            let text = std::mem::take(&mut self.buf);
+                            if !text.is_empty() && !self.think(&text) {
+                                return false;
+                            }
                         } else if self.buf.len() > keep {
                             let cut = floor_boundary(&self.buf, self.buf.len() - keep);
-                            self.buf.drain(..cut);
+                            if cut > 0 {
+                                let text: String = self.buf[..cut].to_string();
+                                self.buf.drain(..cut);
+                                if !self.think(&text) {
+                                    return false;
+                                }
+                            }
                         }
                         return true;
                     }
                 }
             }
             if self.in_call {
-                match self.buf.find(CALL_CLOSE) {
+                let close = if self.in_func { FUNC_CLOSE } else { CALL_CLOSE };
+                match self.buf.find(close) {
                     Some(p) => {
                         let block = self.buf[..p].to_string();
-                        self.buf.drain(..p + CALL_CLOSE.len());
+                        self.buf.drain(..p + close.len());
                         self.push_call(&block);
                         self.in_call = false;
+                        self.in_func = false;
                         continue;
                     }
                     None => {
                         if last {
                             let block = std::mem::take(&mut self.buf);
                             self.push_call(&block);
+                            self.in_call = false;
+                            self.in_func = false;
                         }
                         return true;
                     }
@@ -1314,6 +1610,9 @@ impl Scanner {
             if let Some(p) = self.buf.find(CALL_OPEN) {
                 consider(p, Hit::Call);
             }
+            if let Some(p) = self.buf.find(FUNC_OPEN) {
+                consider(p, Hit::Func);
+            }
             if let Some(p) = self.buf.find(THINK_OPEN) {
                 consider(p, Hit::Think);
             }
@@ -1328,6 +1627,7 @@ impl Scanner {
                     let head = self.buf[..pos].to_string();
                     let cut = match hit {
                         Hit::Call => pos + CALL_OPEN.len(),
+                        Hit::Func => pos,
                         Hit::Think => pos + THINK_OPEN.len(),
                         Hit::Stop => pos,
                     };
@@ -1344,7 +1644,14 @@ impl Scanner {
                         return false;
                     }
                     match hit {
-                        Hit::Call => self.in_call = true,
+                        Hit::Call => {
+                            self.in_call = true;
+                            self.in_func = false;
+                        }
+                        Hit::Func => {
+                            self.in_call = true;
+                            self.in_func = true;
+                        }
                         Hit::Think => self.in_think = true,
                         Hit::Stop => return true,
                     }
@@ -1369,7 +1676,7 @@ impl Scanner {
 
     /// Length of the longest suffix that could still become a marker or a stop.
     fn hold(&self) -> usize {
-        let patterns = [CALL_OPEN, THINK_OPEN, THINK_CLOSE];
+        let patterns = [CALL_OPEN, FUNC_OPEN, THINK_OPEN, THINK_CLOSE];
         let longest = patterns
             .iter()
             .map(|p| p.len())
@@ -1377,7 +1684,7 @@ impl Scanner {
             .max()
             .unwrap_or(0);
         let max = longest.min(self.buf.len());
-        for n in (1..max).rev() {
+        for n in (1..=max).rev() {
             let start = self.buf.len() - n;
             if !self.buf.is_char_boundary(start) {
                 continue;
@@ -1411,7 +1718,7 @@ impl Scanner {
         if name.is_empty() {
             return;
         }
-        let arguments = match j.get("arguments") {
+        let arguments = match j.get("arguments").or_else(|| j.get("args")) {
             Some(Json::Str(s)) => canonical_args(s),
             Some(other) => dump_sorted(other),
             None => "{}".to_string(),
@@ -1435,12 +1742,572 @@ fn floor_boundary(s: &str, i: usize) -> usize {
 
 /// Run one completion. `emit` receives answer text; returning `false` aborts
 /// (the client hung up).
+/// The part of an Inkling turn currently being read. Its template has no
+/// content-type wrapper around a tool name, so text after
+/// `<|message_model|>` is held until the next token says whether it is prose
+/// or a tool name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InkPart {
+    None,
+    Header,
+    Text,
+    Thinking,
+    Invoke,
+}
+
+fn finish_ink_part(
+    part: &mut InkPart,
+    header: &mut String,
+    invoke: &mut String,
+    scanner: &mut Scanner,
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> bool {
+    match *part {
+        InkPart::Invoke => {
+            let raw_name = header.trim();
+            if let Ok(j) = Json::parse(invoke.trim()) {
+                let name = if raw_name.is_empty() {
+                    j.get("name").and_then(|v| v.as_str()).unwrap_or("")
+                } else {
+                    raw_name
+                };
+                let arguments = match j.get("args").or_else(|| j.get("arguments")) {
+                    Some(Json::Str(s)) => canonical_args(s),
+                    Some(other) => dump_sorted(other),
+                    None => "{}".to_string(),
+                };
+                if !name.is_empty() {
+                    scanner.calls.push(Call {
+                        id: format!("call_{}", scanner.calls.len()),
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+            }
+        }
+        InkPart::Header => {
+            let text = header.trim();
+            if !text.is_empty() && !scanner.feed(text, emit) {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    *part = InkPart::None;
+    header.clear();
+    invoke.clear();
+    true
+}
+
+/// Read `ids` into a depth-mixed state in slices of `chunk` tokens, appending
+/// what was read to `fed`, and return the last row's scores.
+fn ink_prefill(
+    model: &crate::loopedtrans::LoopModel,
+    state: &mut crate::loopedtrans::LoopState,
+    fed: &mut Vec<u32>,
+    ids: &[u32],
+    chunk: usize,
+) -> Result<Vec<f32>, String> {
+    let mut scores = Vec::new();
+    for part in ids.chunks(chunk) {
+        let mut rows = model.forward(state, part, false).map_err(|e| e.to_string())?;
+        if let Some(l) = rows.pop() {
+            scores = l;
+        }
+        fed.extend_from_slice(part);
+    }
+    Ok(scores)
+}
+
+/// Decode a depth-mixed (Inkling 2) checkpoint with its own looped-transformer
+/// state, which lives in `Session.ink` instead of the paged `Model` cache.
+fn generate_ink(
+    sess: &mut Session,
+    ids: &[u32],
+    params: &Params,
+    emit: &mut dyn FnMut(&str) -> bool,
+    think: &mut dyn FnMut(&str) -> bool,
+) -> Result<Outcome, String> {
+    let max_ctx = sess.max_ctx;
+    let (ink, tk) = {
+        let Session { ink, tk, .. } = sess;
+        (ink.as_mut().expect("ink session"), &*tk)
+    };
+    if !ids.starts_with(&ink.fed) || ink.fed.is_empty() {
+        // The harness re-sends the reply as text; that does not tokenize to
+        // the exact tokens the model generated, so the next prompt diverges
+        // inside the assistant turn. When the prompt still shares the last
+        // prompt's prefix, rewind and re-read only what follows instead of
+        // prefilling an agent's multi-thousand-token system turn again.
+        let at = ink.prompt_len;
+        let reuse = at > 0
+            && at < ids.len()
+            && at <= ink.fed.len()
+            && ids[..at] == ink.fed[..at]
+            && ink.mark.is_some();
+        if reuse {
+            if let Some(m) = ink.mark.as_ref() {
+                crate::loopedtrans::rewind(&mut ink.state, m);
+            }
+            ink.fed.truncate(at);
+        } else if let Some(sys) = params.sys_ids.as_deref() {
+            // A new conversation that opens with the same system prompt starts
+            // from the state cached at the end of that turn, on the resident
+            // state (a fresh state would have to allocate its device KV again).
+            if ids.starts_with(sys) && sys.len() >= 128 && sys.len() < ids.len() {
+                let cached = ink.sys_snap.as_ref().is_some_and(|c| c.ids == sys);
+                let mut restored =
+                    cached && ink.state.restore(&ink.sys_snap.as_ref().unwrap().snap);
+                if !restored {
+                    // A fresh process has not seen the prompt yet; the snapshot
+                    // an earlier run wrote is still on disk.
+                    let tr = Instant::now();
+                    match crate::loopedtrans::LoopSnapshot::load(&ink.sys_cache, ink.sys_key, sys) {
+                        Ok(Some(snap)) => {
+                            if ink.state.restore(&snap) {
+                                eprintln!(
+                                    "  ink: system prefix restored from disk ({} tokens, {:.0} ms)",
+                                    sys.len(),
+                                    tr.elapsed().as_secs_f64() * 1000.0
+                                );
+                                ink.sys_snap = Some(super::InkSysSnap { ids: sys.to_vec(), snap });
+                                restored = true;
+                            } else {
+                                eprintln!("  ink: system prefix snapshot does not fit this state");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("  ink: system prefix cache: {e}"),
+                    }
+                }
+                if restored {
+                    ink.fed.clear();
+                    ink.fed.extend_from_slice(sys);
+                } else {
+                    ink.state = ink.model.new_state(max_ctx);
+                    ink.fed.clear();
+                }
+            } else {
+                ink.state = ink.model.new_state(max_ctx);
+                ink.fed.clear();
+            }
+        } else {
+            ink.state = ink.model.new_state(max_ctx);
+            ink.fed.clear();
+        }
+    }
+    let mut resumed = ink.fed.len();
+    let mut hit = resumed;
+    crate::loopedtrans::prof_reset();
+    let t0 = Instant::now();
+    let mut first_ms = 0.0f64;
+    let mut first_seen = false;
+    let mut scores = Vec::new();
+    if resumed < ids.len() {
+        // A 128-token slice keeps the model on its per-chunk path, which reads
+        // every expert of every layer again for each slice: an 8k agent prompt
+        // meant ~50 passes over the 6 GB expert set. A whole group lets the
+        // layer-major path read each layer's experts once for all of it. The
+        // group is capped because its depth state waits in host RAM (~108 KB a
+        // token); if that allocation fails, fall back to the old slices.
+        let mut chunk = std::env::var("WEAVER_INK_PREFILL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 128)
+            .unwrap_or(8192);
+        // Only a substantial system turn is worth caching: the effort turn of
+        // a request without one is ten tokens, and saving it would replace a
+        // real harness prefix with noise.
+        let sys_len = match params.sys_ids.as_deref() {
+            Some(s) if s.len() >= 128 && s.len() > resumed && s.len() < ids.len() && ids.starts_with(s) => s.len(),
+            _ => 0,
+        };
+        // Read the system turn as its own group so its end state can be kept.
+        if resumed < sys_len {
+            match ink_prefill(
+                &ink.model,
+                &mut ink.state,
+                &mut ink.fed,
+                &ids[resumed..sys_len],
+                chunk,
+            ) {
+                Ok(s) => {
+                    scores = s;
+                    resumed = sys_len;
+                    match ink.state.snapshot(ink.model.conv_width()) {
+                        Ok(snap) => {
+                            // Keep it across restarts: a harness sends the same
+                            // system turn every run, so the first request after
+                            // a restart should not read 5k tokens again.
+                            if let Err(e) = snap.save(&ink.sys_cache, ink.sys_key, &ids[..sys_len]) {
+                                eprintln!("  ink: system prefix not written: {e}");
+                            }
+                            ink.sys_snap = Some(super::InkSysSnap {
+                                ids: ids[..sys_len].to_vec(),
+                                snap,
+                            });
+                        }
+                        Err(e) => eprintln!("  ink: system prefix not cached: {e}"),
+                    }
+                }
+                Err(e) if chunk > 128 => {
+                    eprintln!(
+                        "  ink: {chunk}-token prefill group failed ({e}); reading in 128-token slices"
+                    );
+                    ink.state = ink.model.new_state(max_ctx);
+                    ink.fed.clear();
+                    resumed = 0;
+                    hit = 0;
+                    chunk = 128;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if resumed < ids.len() {
+            scores = match ink_prefill(
+                &ink.model,
+                &mut ink.state,
+                &mut ink.fed,
+                &ids[resumed..],
+                chunk,
+            ) {
+                Ok(s) => s,
+                Err(e) if chunk > 128 => {
+                    eprintln!(
+                        "  ink: {chunk}-token prefill group failed ({e}); reading in 128-token slices"
+                    );
+                    ink.state = ink.model.new_state(max_ctx);
+                    ink.fed.clear();
+                    resumed = 0;
+                    hit = 0;
+                    chunk = 128;
+                    ink_prefill(&ink.model, &mut ink.state, &mut ink.fed, ids, chunk)
+                        .map_err(|e| e.to_string())?
+                }
+                Err(e) => return Err(e),
+            };
+        }
+    }
+    if scores.is_empty() {
+        return Err("nothing to continue from".into());
+    }
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Keep the state at the end of this prompt: the next request's rendering
+    // of the reply may not match the generated tokens, and this is where the
+    // next prompt is known to share its prefix.
+    ink.mark = Some(crate::loopedtrans::mark(&mut ink.state));
+    ink.prompt_len = ids.len();
+    let cfg = GenConfig {
+        max_new: params.max_new,
+        temperature: params.temperature,
+        top_p: params.top_p,
+        seed: params.seed,
+    };
+    let mut rng = Rng::new(params.seed);
+    let mut scanner = Scanner::new(params.stop.clone());
+    scanner.types = params.types.clone();
+    let message_id = tk.special_id("<|message_model|>");
+    let thinking_id = tk.special_id("<|content_thinking|>");
+    let text_id = tk.special_id("<|content_text|>");
+    let invoke_id = tk.special_id("<|content_invoke_tool_json|>");
+    let end_message_id = tk.special_id("<|end_message|>");
+    let end_sampling = tk.special_id("<|content_model_end_sampling|>");
+    let mut part = InkPart::None;
+    let mut header = String::new();
+    let mut invoke = String::new();
+    let mut gen_ids: Vec<u32> = Vec::with_capacity(params.max_new);
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut shown = 0usize;
+    let mut raw = String::new();
+    let mut finish = "length";
+    let mut alive = true;
+
+    // Time the first visible text, which is what a harness calls TTFT: the
+    // prefill plus however many tokens the template emits before content.
+    let base: &mut dyn FnMut(&str) -> bool = emit;
+    let mut emit_t = |s: &str| {
+        if !first_seen && !s.is_empty() {
+            first_seen = true;
+            first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        base(s)
+    };
+    let emit = &mut emit_t;
+
+    for step in 0..params.max_new {
+        // The model picks its own content type. A thinking block is streamed
+        // as reasoning, not dropped, so a client can watch the model work
+        // instead of waiting for the first answer token.
+        let tok = sample(&scores, &cfg, &mut rng);
+        gen_ids.push(tok);
+        if Some(tok) == end_sampling {
+            raw.push_str("<|content_model_end_sampling|>");
+            alive = finish_ink_part(&mut part, &mut header, &mut invoke, &mut scanner, emit);
+            finish = "stop";
+            break;
+        }
+        if tk.eos.contains(&tok) {
+            raw.push_str("<eos>");
+            alive = finish_ink_part(&mut part, &mut header, &mut invoke, &mut scanner, emit);
+            finish = "stop";
+            break;
+        }
+        if Some(tok) == message_id {
+            raw.push_str("<|message_model|>");
+            alive = finish_ink_part(&mut part, &mut header, &mut invoke, &mut scanner, emit);
+            part = InkPart::Header;
+            bytes.clear();
+            shown = 0;
+        } else if Some(tok) == thinking_id {
+            raw.push_str("<|content_thinking|>");
+            header.clear();
+            invoke.clear();
+            bytes.clear();
+            shown = 0;
+            part = InkPart::Thinking;
+        } else if Some(tok) == text_id {
+            raw.push_str("<|content_text|>");
+            alive = finish_ink_part(&mut part, &mut header, &mut invoke, &mut scanner, emit);
+            part = InkPart::Text;
+            bytes.clear();
+            shown = 0;
+        } else if Some(tok) == invoke_id {
+            raw.push_str("<|content_invoke_tool_json|>");
+            part = InkPart::Invoke;
+            invoke.clear();
+            bytes.clear();
+            shown = 0;
+        } else if Some(tok) == end_message_id {
+            raw.push_str("<|end_message|>");
+            alive = finish_ink_part(&mut part, &mut header, &mut invoke, &mut scanner, emit);
+            bytes.clear();
+            shown = 0;
+        } else if !tk.is_special(tok) {
+            let piece = tk.decode_bytes(&[tok]);
+            raw.push_str(&String::from_utf8_lossy(&piece));
+            match part {
+                InkPart::Text => {
+                    bytes.extend_from_slice(&piece);
+                    if let Some(text) = whole_chars(&bytes, &mut shown) {
+                        if !scanner.feed(&text, emit) {
+                            alive = false;
+                        }
+                    }
+                }
+                InkPart::Thinking => {
+                    bytes.extend_from_slice(&piece);
+                    if let Some(text) = whole_chars(&bytes, &mut shown) {
+                        if !text.is_empty() && !think(&text) {
+                            alive = false;
+                        }
+                    }
+                }
+                InkPart::Header => header.push_str(&String::from_utf8_lossy(&piece)),
+                InkPart::Invoke => invoke.push_str(&String::from_utf8_lossy(&piece)),
+                InkPart::None => {}
+            }
+        } else {
+            raw.push_str(&format!("<special {tok}>"));
+        }
+        if scanner.stopped || !alive {
+            finish = "stop";
+            break;
+        }
+        if step + 1 == params.max_new {
+            finish = "length";
+            break;
+        }
+        scores = ink
+            .model
+            .step(&mut ink.state, tok, true)
+            .map_err(|e| e.to_string())?
+            .expect("scores");
+        ink.fed.push(tok);
+    }
+    if alive {
+        alive = finish_ink_part(&mut part, &mut header, &mut invoke, &mut scanner, emit);
+    }
+    if alive {
+        scanner.finish(emit);
+    }
+    if std::env::var_os("WEAVER_SERVE_STATS").is_some() {
+        eprintln!(
+            "  ink ttft: prefill {:.0} ms, first text {:.0} ms",
+            prefill_ms, first_ms
+        );
+        if let Some((slots, hits, misses, bytes)) = ink.model.expert_cache_stats() {
+            eprintln!(
+                "  ink experts: {slots} slots, {hits} hits, {misses} misses, {:.0} MiB copied",
+                bytes as f64 / 1048576.0
+            );
+        }
+        if let Some((held, cap, hits, saves, min_avail)) = ink.model.ram_tier_stats() {
+            eprintln!(
+                "  ink ram tier: {:.0}/{:.0} MiB held, {hits} hits, {saves} saved, min avail {:.0} MiB",
+                held as f64 / 1048576.0,
+                cap as f64 / 1048576.0,
+                min_avail as f64 / 1048576.0
+            );
+        }
+        if let Some((issued, used, dropped)) = ink.model.prefetch_stats() {
+            eprintln!("  ink prefetch: {issued} issued, {used} used, {dropped} dropped");
+        }
+        let (a, m, l) = crate::loopedtrans::prof();
+        let (ld, rd, cp) = crate::loopedtrans::prof_load();
+        eprintln!(
+            "  ink profile: attention {a:.2}s, moe {m:.2}s, layers {l:.2}s; expert load {ld:.2}s (read {rd:.2}s, copy {cp:.2}s)"
+        );
+        if crate::loopedtrans::fine_on() {
+            for (n, v) in crate::loopedtrans::fine() {
+                if v > 0.0 {
+                    eprintln!("  fine {n}: {v:.2}s");
+                }
+            }
+        }
+    }
+    if let Some(dir) = std::env::var_os("WEAVER_SERVE_TRACE") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let _ = std::fs::write(dir.join(format!("ink-{stamp}.txt")), &raw);
+    }
+    let calls = scanner.calls;
+    let finish = if !calls.is_empty() {
+        "tool_calls"
+    } else {
+        finish
+    };
+    Ok(Outcome {
+        calls,
+        prompt_tokens: ids.len(),
+        completion_tokens: gen_ids.len(),
+        finish,
+        resumed: hit,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        prefill_ms,
+        prefill_cache: PagingStats::default(),
+        decode_cache: PagingStats::default(),
+    })
+}
+
+/// Decode a qwen4exp checkpoint through `Qwen4::forward`, which owns its KV
+/// cache instead of borrowing the paged model's.
+fn generate_qwen4(
+    sess: &mut Session,
+    ids: &[u32],
+    params: &Params,
+    emit: &mut dyn FnMut(&str) -> bool,
+    think: &mut dyn FnMut(&str) -> bool,
+) -> Result<Outcome, String> {
+    let (q4, tk) = {
+        let Session { q4, tk, .. } = sess;
+        (q4.as_mut().expect("qwen4 session"), &*tk)
+    };
+    if !ids.starts_with(&q4.fed) {
+        q4.model.reset();
+        q4.fed.clear();
+    }
+    let resumed = q4.fed.len();
+    let t0 = Instant::now();
+    let mut scores = Vec::new();
+    if resumed < ids.len() {
+        for &id in &ids[resumed..] {
+            scores = q4.model.forward(id).map_err(|e| format!("forward: {e}"))?;
+        }
+        q4.fed.extend_from_slice(&ids[resumed..]);
+    }
+    if scores.is_empty() {
+        return Err("nothing to continue from".into());
+    }
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let cfg = GenConfig {
+        max_new: params.max_new,
+        temperature: params.temperature,
+        top_p: params.top_p,
+        seed: params.seed,
+    };
+    let mut rng = Rng::new(params.seed);
+    let mut scanner = Scanner::new(params.stop.clone());
+    scanner.types = params.types.clone();
+    scanner.reason = Some(think);
+    let think_open = tk.special_id(THINK_OPEN);
+    let think_close = tk.special_id(THINK_CLOSE);
+    let mut gen_ids: Vec<u32> = Vec::with_capacity(params.max_new);
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut shown = 0usize;
+    let mut finish = "length";
+    let mut alive = true;
+
+    for step in 0..params.max_new {
+        let tok = sample(&scores, &cfg, &mut rng);
+        gen_ids.push(tok);
+        if tk.eos.contains(&tok) {
+            finish = "stop";
+            break;
+        }
+        if Some(tok) == think_open {
+            scanner.feed(THINK_OPEN, emit);
+        } else if Some(tok) == think_close {
+            if scanner.in_think {
+                scanner.feed(THINK_CLOSE, emit);
+            }
+        } else if !tk.is_special(tok) {
+            bytes.extend_from_slice(&tk.decode_bytes(&[tok]));
+            if let Some(text) = whole_chars(&bytes, &mut shown) {
+                if !scanner.feed(&text, emit) {
+                    alive = false;
+                }
+            }
+        }
+        if scanner.stopped || !alive {
+            finish = "stop";
+            break;
+        }
+        if step + 1 == params.max_new {
+            finish = "length";
+            break;
+        }
+        scores = q4.model.forward(tok).map_err(|e| format!("forward: {e}"))?;
+        q4.fed.push(tok);
+    }
+    if alive {
+        scanner.finish(emit);
+    }
+    let calls = scanner.calls;
+    let finish = if !calls.is_empty() {
+        "tool_calls"
+    } else {
+        finish
+    };
+    Ok(Outcome {
+        calls,
+        prompt_tokens: ids.len(),
+        completion_tokens: gen_ids.len(),
+        finish,
+        resumed,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        prefill_ms,
+        prefill_cache: PagingStats::default(),
+        decode_cache: PagingStats::default(),
+    })
+}
+
 fn generate(
     sess: &mut Session,
     ids: &[u32],
     params: &Params,
     emit: &mut dyn FnMut(&str) -> bool,
+    think: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Outcome, String> {
+    if sess.ink.is_some() {
+        return generate_ink(sess, ids, params, emit, think);
+    }
+    if sess.q4.is_some() {
+        return generate_qwen4(sess, ids, params, emit, think);
+    }
     let t0 = Instant::now();
     let cache0 = sess.experts.stats();
     // Resume from the parked conversation that re-reads the least: its whole
@@ -1539,6 +2406,7 @@ fn generate(
     let mut rng = Rng::new(params.seed);
     let mut scanner = Scanner::new(params.stop.clone());
     scanner.types = params.types.clone();
+    scanner.reason = Some(think);
     let mut gen_ids: Vec<u32> = Vec::with_capacity(params.max_new);
     let mut bytes: Vec<u8> = Vec::new();
     let mut shown = 0usize;
@@ -1713,8 +2581,30 @@ fn completions(
         Err(e) => return write_error(stream, 500, &e),
     };
 
-    let prompt = render_prompt(&req, sess.tk.supports_thinking(), style);
+    let mut sys_ids: Option<Vec<u32>> = None;
+    let prompt = if sess.ink.is_some() {
+        let (head, body) = render_ink_parts(&req);
+        sys_ids = Some(sess.tk.encode(&head));
+        head + &body
+    } else if sess.q4.is_some() {
+        render_qwen4(&req)
+    } else {
+        render_prompt(&req, sess.tk.supports_thinking(), style)
+    };
     let ids = sess.tk.encode(&prompt);
+    if let Some(s) = &sys_ids {
+        if s.len() < 8 || s.len() >= ids.len() || !ids.starts_with(s) {
+            if sess.ink.is_some() && std::env::var_os("WEAVER_SERVE_STATS").is_some() {
+                eprintln!(
+                    "  ink: system prefix unusable ({} tokens, prompt {}, starts {})",
+                    s.len(),
+                    ids.len(),
+                    ids.starts_with(s)
+                );
+            }
+            sys_ids = None;
+        }
+    }
     eprintln!(
         "→ request #{seq} · model {:?} · {} messages · {} tools · {} prompt tokens",
         req.model.as_deref().unwrap_or("-"),
@@ -1753,17 +2643,23 @@ fn completions(
             .unwrap_or_else(|| now_secs().wrapping_mul(6364136223846793005).wrapping_add(seq)),
         stop: req.stop.clone(),
         types: param_types(req.tools.as_ref()),
+        sys_ids,
     };
     let model_id = sess.name.clone();
 
     if !req.stream {
         let mut content = String::new();
+        let mut reasoning = String::new();
         let outcome = {
             let mut emit = |t: &str| {
                 content.push_str(t);
                 true
             };
-            match generate(sess, &ids, &params, &mut emit) {
+            let mut think = |t: &str| {
+                reasoning.push_str(t);
+                true
+            };
+            match generate(sess, &ids, &params, &mut emit, &mut think) {
                 Ok(o) => o,
                 Err(e) => return write_error(stream, 500, &e),
             }
@@ -1773,7 +2669,7 @@ fn completions(
             "{{\"id\":\"chatcmpl-{seq}\",\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{},\"finish_reason\":{}}}],\"usage\":{}}}",
             now_secs(),
             quote(&model_id),
-            message_json(&content, &outcome.calls),
+            message_json(&content, &reasoning, &outcome.calls),
             quote(outcome.finish),
             usage_json(&outcome)
         );
@@ -1793,23 +2689,37 @@ fn completions(
         return Ok(());
     }
 
-    let mut write_failed = false;
+    // Both sinks write to the same socket, and the borrow checker cannot see
+    // that the generators call them one at a time, so the socket sits behind a
+    // RefCell and the failure flag behind a Cell.
+    let out = std::cell::RefCell::new(stream);
+    let write_failed = std::cell::Cell::new(false);
+    let mut reasoning = String::new();
     let generated = {
         let mut emit = |t: &str| {
             content.push_str(t);
-            let chunk = format!(
-                "{{{meta},\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
-                quote(t)
-            );
-            if sse(stream, &chunk) {
+            let mut s = out.borrow_mut();
+            if sse_delta(&mut **s, &meta, "content", t) {
                 true
             } else {
-                write_failed = true;
+                write_failed.set(true);
                 false
             }
         };
-        generate(sess, &ids, &params, &mut emit)
+        let mut think = |t: &str| {
+            reasoning.push_str(t);
+            let mut s = out.borrow_mut();
+            if sse_delta(&mut **s, &meta, "reasoning_content", t) {
+                true
+            } else {
+                write_failed.set(true);
+                false
+            }
+        };
+        generate(sess, &ids, &params, &mut emit, &mut think)
     };
+    let stream = out.into_inner();
+    let write_failed = write_failed.get();
     let outcome = match generated {
         Ok(o) => o,
         Err(e) => {
@@ -1919,9 +2829,17 @@ fn log_turn(o: &Outcome) {
     }
 }
 
-fn message_json(content: &str, calls: &[Call]) -> String {
+fn message_json(content: &str, reasoning: &str, calls: &[Call]) -> String {
+    let thinking = if reasoning.is_empty() {
+        String::new()
+    } else {
+        format!(",\"reasoning_content\":{}", quote(reasoning))
+    };
     if calls.is_empty() {
-        return format!("{{\"role\":\"assistant\",\"content\":{}}}", quote(content));
+        return format!(
+            "{{\"role\":\"assistant\",\"content\":{}{thinking}}}",
+            quote(content)
+        );
     }
     let calls: Vec<String> = calls
         .iter()
@@ -2215,6 +3133,65 @@ mod tests {
         s.feed(" stuff\u{3c}/think\u{3e}answer", &mut emit);
         s.finish(&mut emit);
         assert_eq!(out, "pre answer");
+    }
+
+    #[test]
+    fn scanner_streams_reasoning_to_the_think_sink() {
+        let mut think = String::new();
+        let mut sink = |t: &str| {
+            think.push_str(t);
+            true
+        };
+        let mut s = Scanner::new(Vec::new());
+        s.reason = Some(&mut sink);
+        let mut out = String::new();
+        let mut emit = |t: &str| {
+            out.push_str(t);
+            true
+        };
+        s.feed("pre \u{3c}think\u{3e}sec", &mut emit);
+        s.feed("ret\u{3c}/think\u{3e}answer", &mut emit);
+        s.finish(&mut emit);
+        drop(s);
+        drop(emit);
+        assert_eq!(out, "pre answer");
+        drop(sink);
+        assert_eq!(think, "secret");
+    }
+
+    #[test]
+    fn scanner_survives_a_marker_split_after_the_first_character() {
+        let mut s = Scanner::new(Vec::new());
+        let mut out = String::new();
+        let mut emit = |t: &str| {
+            out.push_str(t);
+            true
+        };
+        s.feed("\u{3c}", &mut emit);
+        s.feed(
+            "tool_call>{\"name\":\"x\",\"arguments\":{}}\u{3c}/tool_call\u{3e}",
+            &mut emit,
+        );
+        s.finish(&mut emit);
+        assert_eq!(out, "");
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].name, "x");
+    }
+
+    #[test]
+    fn scanner_parses_a_bare_function_block() {
+        let mut s = Scanner::new(Vec::new());
+        let mut out = String::new();
+        let mut emit = |t: &str| {
+            out.push_str(t);
+            true
+        };
+        s.feed("\n\u{3c}function=get_time\u{3e}\n", &mut emit);
+        s.feed("\u{3c}/function\u{3e}\n", &mut emit);
+        s.finish(&mut emit);
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].name, "get_time");
+        assert_eq!(s.calls[0].arguments, "{}");
     }
 
     #[test]

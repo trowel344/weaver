@@ -793,6 +793,37 @@ impl From<Vec<f32>> for W {
     }
 }
 
+/// Host bf16 `out = W x`, with the rows split across threads. The bf16 path
+/// used to widen every row on one thread while the f32 path was parallel; that
+/// made the default storage width the slowest one.
+fn matvec_bf16(v: &[u16], rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+    let run = |start: usize, chunk: &mut [f32], row: &mut [f32]| {
+        for (r, slot) in chunk.iter_mut().enumerate() {
+            let row_bf = &v[(start + r) * cols..(start + r + 1) * cols];
+            for (o, h) in row.iter_mut().zip(row_bf) {
+                *o = bf16_to_f32(*h);
+            }
+            *slot = dot(row, x) + bias.map_or(0.0, |b| b[start + r]);
+        }
+    };
+    let t = threads().min(rows);
+    if t <= 1 || rows * cols < PAR_MIN {
+        let mut row = vec![0.0f32; cols];
+        run(0, &mut out[..rows], &mut row);
+        return;
+    }
+    let per = rows.div_ceil(t);
+    std::thread::scope(|s| {
+        for (i, chunk) in out[..rows].chunks_mut(per).enumerate() {
+            let start = i * per;
+            s.spawn(move || {
+                let mut row = vec![0.0f32; cols];
+                run(start, chunk, &mut row);
+            });
+        }
+    });
+}
+
 /// `matvec` for a possibly-narrowed weight.
 pub fn matvec_w(w: &W, rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
     assert_eq!(w.len(), rows * cols, "matvec weight shape");
@@ -810,13 +841,7 @@ pub fn matvec_w(w: &W, rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>
             }
             assert_eq!(x.len(), cols, "matvec input shape");
             assert!(out.len() >= rows, "matvec output too small");
-            let mut row = vec![0.0f32; cols];
-            for r in 0..rows {
-                for (i, h) in v[r * cols..(r + 1) * cols].iter().enumerate() {
-                    row[i] = bf16_to_f32(*h);
-                }
-                out[r] = dot(&row, x) + bias.map_or(0.0, |b| b[r]);
-            }
+            matvec_bf16(v, rows, cols, x, bias, out);
         }
         // A projection that arrived already quantized. The payload goes to the
         // card as it is — no re-rounding, no second scale — and the kernel

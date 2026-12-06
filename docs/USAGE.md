@@ -38,9 +38,17 @@ own metadata and its weights straight from the GGUF. A mixture of experts is the
 for the expert pager, one pass over the weights (a 35B model takes about three minutes).
 The result appears in the model list. Every llama.cpp quantization type decodes,
 including the IQ1/IQ2/IQ3 codebook types. Supported architectures: `llama`, `qwen2`,
-`qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe` and `inkling2_loop`; other GGUFs
-are refused with a message naming their architecture. Split GGUFs (`-00001-of-0000N`)
+`qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp` and `inkling2_loop`;
+other GGUFs are refused with a message naming their architecture. `qwen4exp` is read
+in place rather than packed, because its experts stay paged from the GGUF. Split GGUFs (`-00001-of-0000N`)
 and tokenizers other than byte-level BPE are not supported yet.
+
+Models already pulled by Ollama are found too. Weaver reads Ollama's manifest store
+(`$OLLAMA_MODELS`, `~/.ollama/models`, or the service's
+`/usr/share/ollama/.ollama/models`), lists each local model as `Ollama`, and imports
+its raw GGUF blob in place when selected, with `weaver import llama3.2:3b`, or with
+`weaver --model llama3.2:3b`. Cloud-only manifests, split GGUFs and pre-GGUF Ollama
+blobs are skipped.
 
 ## Requirements
 
@@ -106,7 +114,7 @@ UI. The setup screen has three tabs:
 
 | tab | what it does |
 |---|---|
-| **Models** | local checkpoints found in `target/hf`, `models`, `target/*/dense`, `$WEAVER_MODEL`, `$WEAVER_MODELS`, `~/models`, `~/.local/share/weaver/models` (where `weaver pull` puts them), the HuggingFace cache (`$HF_HUB_CACHE`/`$HF_HOME`/`~/.cache/huggingface/hub`, current revision of each repo), LM Studio/Ollama model dirs, `$WEAVER_PULL_DIR`, or passed with `--model`/`--dense`; `--model` also takes a directory name or repo id that is already installed (`Qwen/Qwen2.5-0.5B`), and nothing is downloaded except by `weaver pull`; shows architecture, context, size, and whether it is a base or instruct checkpoint |
+| **Models** | local checkpoints found in `target/hf`, `models`, `target/*/dense`, `$WEAVER_MODEL`, `$WEAVER_MODELS`, `~/models`, `~/.local/share/weaver/models` (where `weaver pull` puts them), the HuggingFace cache (`$HF_HUB_CACHE`/`$HF_HOME`/`~/.cache/huggingface/hub`, current revision of each repo), LM Studio model dirs, `$WEAVER_PULL_DIR`, or passed with `--model`/`--dense`; `--model` also takes a directory name, a repo id that is already installed (`Qwen/Qwen2.5-0.5B`), or an Ollama model name (`llama3.2:3b`); Ollama models are read from its manifest store (`$OLLAMA_MODELS`, `~/.ollama/models`, `/usr/share/ollama/.ollama/models`) and listed as `Ollama` until imported, and nothing is downloaded except by `weaver pull`; shows architecture, context, size, and whether it is a base or instruct checkpoint |
 | **Settings** | temperature, top-p, max new tokens, context, and the system prompt |
 | **Advanced** | GPU auto/GPU/CPU, sampling seed, expert cache size, and thinking |
 
@@ -209,6 +217,7 @@ Most of these exist because a measurement forced one.
 | `WEAVER_PREFETCH=m` | Speculative expert prefetch. Off by default — it measured *slower* (see `GOALS.md` V2-B). |
 | `WEAVER_ODIRECT=0` | Bypass `O_DIRECT`. Measured slower; the page cache is a tax here. |
 | `WEAVER_THREADS=N` | Host threads for the attention scan and matvecs. |
+| `WEAVER_INK_EFFORT=n` | Reasoning-effort level the Inkling serve template asks for (default 0). Whatever reasoning the model produces is streamed as `reasoning_content`. |
 | `WEAVER_NO_TUI=1` | Skip the setup and chat screens and use the plain line-oriented loop. |
 
 ## Testing

@@ -23,7 +23,7 @@ use std::process::Command;
 use weaver_model::gguf::{Gguf, GgufValue};
 
 /// Bumped when the files written here change, so a cached import is redone.
-const STAMP_VERSION: u32 = 1;
+const STAMP_VERSION: u32 = 2;
 
 #[derive(Debug, Default)]
 pub struct ImportReport {
@@ -50,21 +50,69 @@ pub fn import(gguf: &Path, out_dir: &Path) -> Result<ImportReport, String> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
-    let stamp = format!("v{STAMP_VERSION}\n{}\n{}\n{mtime}\n", src.display(), md.len());
-    let stamp_path = out_dir.join(".gguf-import");
-    let mut rep = ImportReport { out_dir: out_dir.to_path_buf(), ..Default::default() };
-
-    if fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) && out_dir.join("config.json").is_file() {
-        rep.up_to_date = true;
-        return Ok(rep);
-    }
-
     let g = Gguf::open(&src).map_err(|e| format!("{}: {e}", src.display()))?;
     let arch = g
         .meta("general.architecture")
         .and_then(|v| v.as_str())
         .ok_or("gguf: no general.architecture")?
         .to_string();
+
+    // A split GGUF is one model. Part 1 carries the metadata and most tensors;
+    // Qwen4's part 2 is the 20.5B n-gram table. Importing a lone shard writes a
+    // checkpoint that can never load, so refuse it and name the missing file.
+    let (split_no, split_count) = crate::qwen4::split_counts(&src).unwrap_or((0, 1));
+    if split_count > 1 && split_no > 0 {
+        return Err(format!(
+            "{} is split part {} of {}; import part 1 instead",
+            src.display(),
+            split_no + 1,
+            split_count
+        ));
+    }
+    if split_count > 1 && arch != "qwen4exp" {
+        return Err(format!(
+            "{} is a {}-part split GGUF; only qwen4exp split files are supported",
+            src.display(),
+            split_count
+        ));
+    }
+    let needs_ngram = arch == "qwen4exp" && g.tensor("per_layer_token_embd.weight").is_none();
+    let companion = if needs_ngram {
+        let dir = src.parent().unwrap_or_else(|| Path::new("."));
+        match crate::qwen4::ngram_file(dir, &src, &g)? {
+            Some(p) => Some(fs::canonicalize(&p).unwrap_or(p)),
+            None => return Err(crate::qwen4::ngram_missing(dir, &src, &g)),
+        }
+    } else {
+        None
+    };
+    let comp_md = companion.as_ref().and_then(|p| fs::metadata(p).ok());
+    let comp_mtime = comp_md
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let stamp = format!(
+        "v{STAMP_VERSION}\n{}\n{}\n{mtime}\n{}\n{}\n{comp_mtime}\n",
+        src.display(),
+        md.len(),
+        companion.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        comp_md.as_ref().map(|m| m.len()).unwrap_or(0),
+    );
+    let stamp_path = out_dir.join(".gguf-import");
+    let mut rep = ImportReport { out_dir: out_dir.to_path_buf(), ..Default::default() };
+    let comp_link = companion.as_ref().map(|_| {
+        out_dir.join(format!("model-00002-of-{:05}.gguf", split_count.max(2)))
+    });
+
+    if fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+        && out_dir.join("config.json").is_file()
+        && out_dir.join("model.gguf").is_file()
+        && comp_link.as_ref().is_none_or(|p| p.is_file())
+    {
+        rep.up_to_date = true;
+        return Ok(rep);
+    }
     rep.arch = arch.clone();
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let w = |name: &str, text: &str, rep: &mut ImportReport| -> Result<(), String> {
@@ -84,14 +132,46 @@ pub fn import(gguf: &Path, out_dir: &Path) -> Result<ImportReport, String> {
     }
     w("generation_config.json", &generation_config_json(&g), &mut rep)?;
 
-    let link = out_dir.join("model.gguf");
-    if fs::read_link(&link).ok().as_deref() != Some(src.as_path()) {
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(&src, &link).map_err(|e| format!("{}: {e}", link.display()))?;
-        rep.written.push("model.gguf".into());
+    link_gguf(&out_dir.join("model.gguf"), &src, &mut rep)?;
+    if let (Some(companion), Some(link)) = (&companion, &comp_link) {
+        link_gguf(link, companion, &mut rep)?;
     }
     fs::write(&stamp_path, stamp).map_err(|e| format!(".gguf-import: {e}"))?;
     Ok(rep)
+}
+
+fn link_gguf(link: &Path, src: &Path, rep: &mut ImportReport) -> Result<(), String> {
+    if fs::read_link(link).ok().as_deref() == Some(src) {
+        return Ok(());
+    }
+    let _ = fs::remove_file(link);
+    std::os::unix::fs::symlink(src, link).map_err(|e| format!("{}: {e}", link.display()))?;
+    rep.written.push(
+        link.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model.gguf".into()),
+    );
+    Ok(())
+}
+
+/// One safe directory name for a model (`llama3.2:3b` -> `llama3.2-3b`,
+/// `hf.co/org/repo:Q4_K_M` -> `hf.co-org-repo-Q4_K_M`). The model keeps its
+/// real name in the list; only the directory is flattened.
+pub fn dir_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+        } else {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-');
+    if out.is_empty() || out == "." || out == ".." {
+        "ollama-model".into()
+    } else {
+        out.to_string()
+    }
 }
 
 // ---- JSON helpers -----------------------------------------------------------
@@ -197,6 +277,7 @@ fn config_json(g: &Gguf, arch: &str) -> Result<String, String> {
         "qwen3moe" => ("qwen3_moe", "Qwen3MoeForCausalLM", false),
         "qwen35" => ("qwen3_5", "Qwen3_5ForConditionalGeneration", true),
         "qwen35moe" => ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration", true),
+        "qwen4exp" => ("qwen4_exp", "Qwen4ExpForConditionalGeneration", false),
         a => return Err(format!("gguf architecture `{a}` is not supported")),
     };
 
@@ -348,7 +429,7 @@ fn tokenizer_json(g: &Gguf, warnings: &mut Vec<String>) -> Result<Option<String>
     let pre = ms(g, "tokenizer.ggml.pre").unwrap_or("default");
     let regex = match pre {
         "gpt-4o" => RE_O200K,
-        "default" | "gpt-2" | "qwen2" | "qwen35" | "smollm" | "olmo" | "starcoder" | "refact" | "falcon" | "mpt" | "bloom" => RE_QWEN,
+        "default" | "gpt-2" | "qwen2" | "qwen35" | "qwen4" | "smollm" | "olmo" | "starcoder" | "refact" | "falcon" | "mpt" | "bloom" => RE_QWEN,
         other => {
             warnings.push(format!(
                 "pre-tokenizer `{other}` is approximated by the Qwen split: text with digits or contractions may tokenize differently from llama.cpp"
@@ -482,15 +563,32 @@ pub fn install(gguf: &Path, library: &Path) -> Result<PathBuf, String> {
 /// [`install`], with the packers' stdout sent to stderr when `quiet`: the TUI
 /// owns stdout, and its stderr is a log file it shows progress from.
 pub fn install_with(gguf: &Path, library: &Path, quiet: bool) -> Result<PathBuf, String> {
+    let name = gguf.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    install_as(gguf, library, name, quiet)
+}
+
+/// [`install`] under a chosen model name rather than the file's stem. An
+/// Ollama blob is named `sha256-<hash>` on disk, while the model is
+/// `llama3.2:3b`; [`dir_name`] turns the latter into the directory to write.
+pub fn install_as(gguf: &Path, library: &Path, name: &str, quiet: bool) -> Result<PathBuf, String> {
     QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
     let g = weaver_model::gguf::Gguf::open(gguf).map_err(|e| format!("{}: {e}", gguf.display()))?;
     let arch = g.meta("general.architecture").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let stem = gguf.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+    let stem = dir_name(name);
     let dest = library.join(&stem);
     fs::create_dir_all(library).map_err(|e| format!("{}: {e}", library.display()))?;
     let experts = g.meta(&format!("{arch}.expert_count")).and_then(|v| v.as_u64()).unwrap_or(0);
     drop(g);
 
+    if arch == "qwen4exp" {
+        // Its 256 experts are read from the GGUF at decode time, so packing a
+        // second copy would double a 36 GB file's footprint for no speedup.
+        let rep = import(gguf, &dest)?;
+        for w in &rep.warnings {
+            eprintln!("weaver: {w}");
+        }
+        return Ok(dest);
+    }
     if arch == "inkling2_loop" || arch == "inkling2" {
         let packer = sibling_tool("loopedtrans_pack")?;
         eprintln!("weaver: packing {stem} (Inkling, the GGUF's own expert blocks, or 3 bits if a type has no kernel; this takes a few minutes)");
@@ -557,6 +655,20 @@ fn run(cmd: &mut Command) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{:?} failed (exit {})", cmd.get_program(), status.code().unwrap_or(-1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dir_name;
+
+    #[test]
+    fn a_model_name_becomes_one_safe_directory_component() {
+        assert_eq!(dir_name("llama3.2:3b"), "llama3.2-3b");
+        assert_eq!(dir_name("hf.co/org/repo:Q4_K_M"), "hf.co-org-repo-Q4_K_M");
+        assert_eq!(dir_name(".."), "ollama-model");
+        let traversal = dir_name("../../etc/passwd");
+        assert!(!traversal.contains('/') && traversal != ".." && !traversal.is_empty());
     }
 }
 

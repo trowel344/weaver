@@ -96,6 +96,7 @@ impl GgufTensor {
 
 pub struct Gguf {
     path: PathBuf,
+    file: File,
     version: u32,
     metadata: Vec<(String, GgufValue)>,
     meta_index: HashMap<String, usize>,
@@ -252,7 +253,7 @@ impl Gguf {
             tensor_index.insert(name.clone(), tensors.len());
             tensors.push(GgufTensor { name, dims, ty, offset: data_start + off });
         }
-        Ok(Gguf { path, version, metadata, meta_index, tensors, tensor_index, data_start })
+        Ok(Gguf { path, file: f, version, metadata, meta_index, tensors, tensor_index, data_start })
     }
 
     pub fn path(&self) -> &Path {
@@ -285,7 +286,25 @@ impl Gguf {
     pub fn read_raw(&self, name: &str) -> io::Result<Vec<u8>> {
         let t = self.need(name)?;
         let mut buf = vec![0u8; t.n_bytes() as usize];
-        File::open(&self.path)?.read_exact_at(&mut buf, t.offset)?;
+        self.file.read_exact_at(&mut buf, t.offset)?;
+        Ok(buf)
+    }
+
+    /// Read raw tensor bytes `[start, start + buf.len())` into `buf`, without
+    /// dequantizing. `start` is relative to the tensor's data.
+    pub fn read_raw_into(&self, name: &str, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        let t = self.need(name)?;
+        let n = t.n_bytes();
+        if start > n || buf.len() as u64 > n - start {
+            return Err(bad(format!("gguf: raw range {start}+{} past end of {name} ({n} bytes)", buf.len())));
+        }
+        self.file.read_exact_at(buf, t.offset + start)
+    }
+
+    /// A copy of raw tensor bytes `[start, start + len)`.
+    pub fn read_raw_range(&self, name: &str, start: u64, len: u64) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; len as usize];
+        self.read_raw_into(name, start, &mut buf)?;
         Ok(buf)
     }
 
@@ -307,7 +326,7 @@ impl Gguf {
             return Err(bad(format!("gguf: range {start}+{count} past end of {name} ({} elements)", t.n_elements())));
         }
         let mut buf = vec![0u8; (count / be * bb) as usize];
-        File::open(&self.path)?.read_exact_at(&mut buf, t.offset + start / be * bb)?;
+        self.file.read_exact_at(&mut buf, t.offset + start / be * bb)?;
         dequantize(t.ty, &buf, count as usize)
     }
 }

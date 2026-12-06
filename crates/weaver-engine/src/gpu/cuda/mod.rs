@@ -105,6 +105,14 @@ pub fn free_ptr(p: u64) {
     }
 }
 
+/// Device → device copy, queued on the compute stream after the current work.
+pub fn copy_d2d(dst: u64, src: u64, bytes: usize) -> bool {
+    if dst == 0 || src == 0 || bytes == 0 || !init() {
+        return false;
+    }
+    unsafe { ffi::wg_copy_d2d(dst as *mut u8, src as *const u8, bytes) == 0 }
+}
+
 /// Host → device copy into an existing slot.
 pub fn copy_in(dst: u64, src: &[u8]) -> bool {
     if dst == 0 || src.is_empty() {

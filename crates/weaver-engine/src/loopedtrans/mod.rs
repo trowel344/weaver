@@ -54,8 +54,22 @@ mod native_tests;
 pub use config::{LoopCfg, LoopConfig};
 pub use experts::e4m3_to_f32;
 pub use kv::{AppState, LoopState};
+pub(crate) use kv::LoopSnapshot;
 pub use layer::{Conv, Controller, ExpertFmt, Experts, Lin, NativeSpec};
 pub use spec::{spec_env, SpecDecoder, SpecStats};
+
+/// A cheap rewind point in a depth-mixed state: the position and the tail each
+/// layer application must undo. KV rows are not copied; rows past the point are
+/// ignored and overwritten as the state grows again.
+pub(crate) struct LoopMark(spec::Snap);
+
+pub(crate) fn mark(st: &mut LoopState) -> LoopMark {
+    LoopMark(spec::snapshot(st))
+}
+
+pub(crate) fn rewind(st: &mut LoopState, mark: &LoopMark) {
+    spec::restore(st, &mark.0)
+}
 pub use model::{prefill_chunk, LoopLayer, LoopModel};
 
 pub(crate) use cache::{nat_store, q3_autoload, q3_store, read_blob, slot_layout, GpuExperts, Prefetch};

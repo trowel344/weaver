@@ -285,6 +285,17 @@ impl LoopModel {
         Ok(())
     }
 
+    /// Allocate the KV rings before the first request. A server warms its
+    /// model once, so paying for 48 applications' ring allocations here keeps
+    /// them out of the first request's time-to-first-token, and a restored
+    /// snapshot finds rings to fill instead of allocating them mid-prefill.
+    pub fn prepare_device_state(&self, st: &mut LoopState) -> io::Result<()> {
+        if self.dev_ok() {
+            self.ensure_dev_kv(st)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn forward_chunk_dev(&self, st: &mut LoopState, ids: &[u32], all: bool, want: bool) -> io::Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         let n = ids.len();
@@ -504,8 +515,10 @@ impl LoopModel {
     #[allow(clippy::too_many_arguments)]
     fn layer_dev(&self, cx: &Cx, i: usize, app: &mut AppState, hist: &mut [B; 4], state: &mut DDepth, bank: Option<&DDepth>, mq: Option<[u64; 4]>, p0: usize, next: [Option<usize>; 2], pf_now: bool) -> io::Result<()> {
         // Read the next application's experts while this one computes: a chunk
-        // this size routes to nearly all of them.
-        if let (true, Some(pf), Some(g)) = (pf_now, &self.prefetch, &self.gpu_experts) {
+        // this size routes to nearly all of them. A short chunk (the tail of a
+        // prompt resumed from a snapshot, say) routes to a handful, and reading
+        // the other ~120 would saturate the disk for nothing.
+        if let (true, Some(pf), Some(g)) = (pf_now && cx.n >= 128, &self.prefetch, &self.gpu_experts) {
             let ahead = std::env::var("WEAVER_LOOP_PF_AHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).min(1); // 2 measured slower: its reads queue behind the first
             super::super::cache::prefetch_cap((self.cfg.n_experts + 32) * ahead.max(1));
             for j in next.into_iter().flatten().take(ahead) {

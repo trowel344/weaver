@@ -1004,7 +1004,7 @@ impl GpuExperts {
                 None => read_blob(st, ex, e),
             }
         };
-        for batch in jobs.chunks(8) {
+        for batch in jobs.chunks(readers()) {
             let tr = std::time::Instant::now();
             if tier {
                 self.ram.watch();
@@ -1245,7 +1245,13 @@ impl GpuExperts {
         }
         let tk = std::time::Instant::now();
         if !crate::gpu::loop_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap) {
-            return Ok(None);
+            // The grouped launch can be refused when the card has no room for
+            // its assignment scratch: give expert slots back and try once.
+            if self.release(256 << 20) == 0
+                || !crate::gpu::loop_rows_groups(fmt, &batch, d, c.inter, c.gate_cap, c.up_cap)
+            {
+                return Ok(None);
+            }
         }
         if fine_on() {
             FINE[16].fetch_add(tk.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1958,6 +1964,19 @@ mod tests {
             crate::gpu::free_ptr(tdev);
         }
     }
+}
+
+/// Parallel expert readers per batch. The reads are independent blobs of one
+/// container, and eight left the drive idle: sixteen keeps it near its rate.
+pub(crate) fn readers() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("WEAVER_LOOP_READERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &usize| *n > 0)
+            .unwrap_or(8)
+    })
 }
 
 /// One expert's four tensors, read from the checkpoint into a slot-shaped blob.

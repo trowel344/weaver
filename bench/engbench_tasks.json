@@ -1,0 +1,316 @@
+{
+  "name": "engineering-bench",
+  "version": 1,
+  "about": "Hard engineering problems with a checkable final answer, plus open design problems graded against a rubric. Numeric tasks end with `ANSWER: <value> <unit>` so the runner can grade them mechanically.",
+  "tasks": [
+    {
+      "id": "ee-buck-ripple",
+      "discipline": "electrical",
+      "difficulty": "mid",
+      "prompt": "A synchronous buck converter runs from 48 V and regulates 12 V at 500 kHz with a 10 uH inductor. Compute the peak-to-peak inductor ripple current in amperes. Give the final value on the last line as `ANSWER: <value> A`.",
+      "checks": [{"expect": 1.8, "tol": 0.03, "unit": "A"}]
+    },
+    {
+      "id": "ee-rc-cutoff",
+      "discipline": "electrical",
+      "difficulty": "mid",
+      "prompt": "A first-order RC low-pass filter uses R = 4.7 kohm and C = 100 nF. Compute its -3 dB cutoff frequency in Hz. Give the final value on the last line as `ANSWER: <value> Hz`.",
+      "checks": [{"expect": 338.6, "tol": 0.01, "unit": "Hz"}]
+    },
+    {
+      "id": "ee-switching-loss",
+      "discipline": "electrical",
+      "difficulty": "hard",
+      "prompt": "A MOSFET hard-switches 48 V at 5 A with a 200 kHz switching frequency. The drain-current/drain-source-voltage crossover takes 25 ns to rise and 15 ns to fall. Using the linear-ramp loss model, compute the total switching loss in watts. Give the final value on the last line as `ANSWER: <value> W`.",
+      "checks": [{"expect": 0.96, "tol": 0.03, "unit": "W"}]
+    },
+    {
+      "id": "ee-opamp-gain",
+      "discipline": "electrical",
+      "difficulty": "mid",
+      "prompt": "A non-inverting op-amp stage has Rf = 47 kohm from output to inverting input and Rg = 3.3 kohm from inverting input to ground. Compute the closed-loop voltage gain. Give the final value on the last line as `ANSWER: <value>`.",
+      "checks": [{"expect": 15.24, "tol": 0.01}]
+    },
+    {
+      "id": "mech-cantilever",
+      "discipline": "mechanical",
+      "difficulty": "mid",
+      "prompt": "A 1.2 m steel cantilever (E = 200 GPa) has a 20 mm by 40 mm rectangular cross-section and carries 500 N at the free end, along the 40 mm dimension. Compute the tip deflection in mm with Euler-Bernoulli theory (ignore shear). Give the final value on the last line as `ANSWER: <value> mm`.",
+      "checks": [{"expect": 13.5, "tol": 0.02, "unit": "mm"}]
+    },
+    {
+      "id": "mech-gear-train",
+      "discipline": "mechanical",
+      "difficulty": "mid",
+      "prompt": "A two-stage compound gear train: a 20-tooth pinion drives a 60-tooth gear, which shares a shaft with an 18-tooth pinion that drives a 72-tooth output gear. The input shaft turns at 1500 rpm. Compute the output speed in rpm. Give the final value on the last line as `ANSWER: <value> rpm`.",
+      "checks": [{"expect": 125, "tol": 0.01, "unit": "rpm"}]
+    },
+    {
+      "id": "mech-bearing-life",
+      "discipline": "mechanical",
+      "difficulty": "hard",
+      "prompt": "A ball bearing with dynamic load rating C = 30 kN carries a radial load P = 5 kN at 1000 rpm. Compute the L10 rating life in hours. Give the final value on the last line as `ANSWER: <value> h`.",
+      "checks": [{"expect": 3600, "tol": 0.01, "unit": "h"}]
+    },
+    {
+      "id": "mech-shaft-shear",
+      "discipline": "mechanical",
+      "difficulty": "mid",
+      "prompt": "A 30 mm diameter solid steel shaft transmits 200 N*m. Compute the maximum torsional shear stress in MPa. Give the final value on the last line as `ANSWER: <value> MPa`.",
+      "checks": [{"expect": 37.7, "tol": 0.02, "unit": "MPa"}]
+    },
+    {
+      "id": "mat-thermal-stress",
+      "discipline": "materials",
+      "difficulty": "mid",
+      "prompt": "A steel bar (E = 200 GPa, alpha = 12e-6 /K) is fully constrained between rigid walls and heated by 80 K. Compute the magnitude of the induced axial stress in MPa. Give the final value on the last line as `ANSWER: <value> MPa`.",
+      "checks": [{"expect": 192, "tol": 0.01, "unit": "MPa"}]
+    },
+    {
+      "id": "mat-fatigue-strength",
+      "discipline": "materials",
+      "difficulty": "hard",
+      "prompt": "Basquin's rule for a steel gives stress amplitude S = A*N^b with A = 1000 MPa and b = -0.1. Compute the stress amplitude in MPa at 10^6 cycles. Give the final value on the last line as `ANSWER: <value> MPa`.",
+      "checks": [{"expect": 251.2, "tol": 0.01, "unit": "MPa"}]
+    },
+    {
+      "id": "mat-rom-modulus",
+      "discipline": "materials",
+      "difficulty": "mid",
+      "prompt": "A unidirectional carbon-fibre/epoxy lamina has fibre modulus 230 GPa, matrix modulus 3.5 GPa, and fibre volume fraction 0.60. Compute the axial rule-of-mixtures modulus in GPa. Give the final value on the last line as `ANSWER: <value> GPa`.",
+      "checks": [{"expect": 139.4, "tol": 0.01, "unit": "GPa"}]
+    },
+    {
+      "id": "mat-paris-law",
+      "discipline": "materials",
+      "difficulty": "hard",
+      "prompt": "A fatigue crack grows by Paris' law da/dN = C*(dK)^m with C = 1e-11 (m/cycle, dK in MPa*sqrt(m)) and m = 3. At dK = 20 MPa*sqrt(m), compute the crack growth rate in micrometres per cycle. Give the final value on the last line as `ANSWER: <value> um/cycle`.",
+      "checks": [{"expect": 0.08, "tol": 0.03, "unit": "um/cycle"}]
+    },
+    {
+      "id": "civ-udl-deflection",
+      "discipline": "civil",
+      "difficulty": "mid",
+      "prompt": "A simply supported steel beam (E = 200 GPa, I = 80e6 mm^4) spans 6 m and carries a uniform load of 20 kN/m. Compute the midspan deflection in mm. Give the final value on the last line as `ANSWER: <value> mm`.",
+      "checks": [{"expect": 21.1, "tol": 0.02, "unit": "mm"}]
+    },
+    {
+      "id": "civ-euler-buckling",
+      "discipline": "civil",
+      "difficulty": "mid",
+      "prompt": "A pin-ended steel column (E = 200 GPa, I = 50e6 mm^4) is 4 m long. Compute the Euler critical buckling load in kN (effective length factor K = 1). Give the final value on the last line as `ANSWER: <value> kN`.",
+      "checks": [{"expect": 6169, "tol": 0.01, "unit": "kN"}]
+    },
+    {
+      "id": "civ-rebar-area",
+      "discipline": "civil",
+      "difficulty": "hard",
+      "prompt": "A reinforced-concrete section has effective depth d = 500 mm, fy = 420 MPa, and design moment M = 200 kN*m. Using As = M / (0.9 * fy * d), compute the required tension steel area in mm^2. Give the final value on the last line as `ANSWER: <value> mm^2`.",
+      "checks": [{"expect": 1058, "tol": 0.02, "unit": "mm^2"}]
+    },
+    {
+      "id": "chem-cstr-conversion",
+      "discipline": "chemical",
+      "difficulty": "mid",
+      "prompt": "A first-order reaction with k = 0.1 1/s runs in a CSTR with a 10 s space time. Compute the fractional conversion in percent. Give the final value on the last line as `ANSWER: <value> %`.",
+      "checks": [{"expect": 50, "tol": 0.02, "unit": "%"}]
+    },
+    {
+      "id": "chem-lmtd",
+      "discipline": "chemical",
+      "difficulty": "mid",
+      "prompt": "A counterflow heat exchanger has terminal temperature differences of 100 C and 40 C. Compute the log-mean temperature difference in C. Give the final value on the last line as `ANSWER: <value> C`.",
+      "checks": [{"expect": 65.5, "tol": 0.01, "unit": "C"}]
+    },
+    {
+      "id": "chem-arrhenius",
+      "discipline": "chemical",
+      "difficulty": "hard",
+      "prompt": "A reaction has activation energy 80 kJ/mol. Compute the ratio k(320 K)/k(300 K) using R = 8.314 J/(mol*K). Give the final value on the last line as `ANSWER: <value>`.",
+      "checks": [{"expect": 7.42, "tol": 0.02}]
+    },
+    {
+      "id": "aero-rocket-dv",
+      "discipline": "aerospace",
+      "difficulty": "mid",
+      "prompt": "A single-stage rocket has Isp = 300 s and a mass ratio m0/mf = 3. Compute the ideal delta-v in m/s (g0 = 9.807 m/s^2). Give the final value on the last line as `ANSWER: <value> m/s`.",
+      "checks": [{"expect": 3232, "tol": 0.01, "unit": "m/s"}]
+    },
+    {
+      "id": "aero-lift",
+      "discipline": "aerospace",
+      "difficulty": "mid",
+      "prompt": "An aircraft at sea level (rho = 1.225 kg/m^3) flies at 200 m/s with wing area 30 m^2 and CL = 0.5. Compute the lift in kN. Give the final value on the last line as `ANSWER: <value> kN`.",
+      "checks": [{"expect": 367.5, "tol": 0.01, "unit": "kN"}]
+    },
+    {
+      "id": "aero-orbit-period",
+      "discipline": "aerospace",
+      "difficulty": "hard",
+      "prompt": "A circular orbit has semi-major axis 7000 km around Earth (mu = 3.986e14 m^3/s^2). Compute the orbital period in minutes. Give the final value on the last line as `ANSWER: <value> min`.",
+      "checks": [{"expect": 97.1, "tol": 0.01, "unit": "min"}]
+    },
+    {
+      "id": "ctrl-overshoot",
+      "discipline": "control",
+      "difficulty": "mid",
+      "prompt": "A standard second-order system has damping ratio zeta = 0.5. Compute the percent overshoot to a unit step input. Give the final value on the last line as `ANSWER: <value> %`.",
+      "checks": [{"expect": 16.3, "tol": 0.02, "unit": "%"}]
+    },
+    {
+      "id": "ctrl-ramp-error",
+      "discipline": "control",
+      "difficulty": "hard",
+      "prompt": "A unity-feedback plant G(s) = 10 / (s*(s+2)) tracks a unit ramp input. Compute the steady-state error. Give the final value on the last line as `ANSWER: <value>`.",
+      "checks": [{"expect": 0.2, "tol": 0.02}]
+    },
+    {
+      "id": "ctrl-settling-time",
+      "discipline": "control",
+      "difficulty": "mid",
+      "prompt": "A standard second-order system has zeta = 0.5 and omega_n = 4 rad/s. Using the 2% criterion ts = 4 / (zeta*omega_n), compute the settling time in s. Give the final value on the last line as `ANSWER: <value> s`.",
+      "checks": [{"expect": 2.0, "tol": 0.05, "unit": "s"}]
+    },
+    {
+      "id": "mfg-tolerance-rss",
+      "discipline": "manufacturing",
+      "difficulty": "mid",
+      "prompt": "A four-part stack has symmetric tolerances of +/-0.10, +/-0.05, +/-0.20, and +/-0.10 mm. Compute the statistical root-sum-square stack tolerance in mm. Give the final value on the last line as `ANSWER: <value> mm`.",
+      "checks": [{"expect": 0.25, "tol": 0.02, "unit": "mm"}]
+    },
+    {
+      "id": "mfg-clamp-force",
+      "discipline": "manufacturing",
+      "difficulty": "mid",
+      "prompt": "An injection mould has 0.02 m^2 of projected area and a cavity pressure of 80 MPa. Compute the required clamp force in kN. Give the final value on the last line as `ANSWER: <value> kN`.",
+      "checks": [{"expect": 1600, "tol": 0.01, "unit": "kN"}]
+    },
+    {
+      "id": "mfg-cutting-rpm",
+      "discipline": "manufacturing",
+      "difficulty": "mid",
+      "prompt": "Turning at 120 m/min surface speed on a 20 mm diameter workpiece, compute the spindle speed in rpm. Give the final value on the last line as `ANSWER: <value> rpm`.",
+      "checks": [{"expect": 1910, "tol": 0.01, "unit": "rpm"}]
+    },
+    {
+      "id": "design-bidirectional-converter",
+      "discipline": "electrical",
+      "difficulty": "brutal",
+      "prompt": "Design a 3 kW bidirectional 48 V to 400 V DC-DC converter for a battery-test rack. Constraints: 98% efficiency target, 2 L volume, 45 C ambient with forced air, galvanic isolation preferred. Specify topology, switching devices with voltage and current margins, magnetics, a loss budget, the thermal path, and protection/control. End with the three biggest risks and the test that retires each.",
+      "checks": [],
+      "rubric": [
+        "Topology justified against alternatives (dual active bridge vs interleaved buck/boost) with device count and soft-switching argument",
+        "Switch and passive ratings with explicit voltage/current margins and loss estimates that add up to the efficiency target",
+        "Thermal path quantified: junction-to-ambient resistance budget, airflow and heatsink sizing",
+        "Protection: precharge/inrush, overcurrent, overvoltage, isolation, dead-time",
+        "Control: bidirectional transition, current limiting, loop stability",
+        "Concrete risks with a test or prototype that retires each"
+      ]
+    },
+    {
+      "id": "design-uav-frame",
+      "discipline": "mechanical",
+      "difficulty": "brutal",
+      "prompt": "Design a modular frame for a 4-rotor drone carrying a 2 kg payload with 30 min endurance. Constraints: 1000 units/year, field-repairable with hand tools, payload vibration must not reach the flight controller. Choose material and process, specify joints and stiffness, and give a mass and cost estimate. End with the three design decisions you would test first and why.",
+      "checks": [],
+      "rubric": [
+        "Material and process chosen with specific strength/stiffness and manufacturing-rate reasoning",
+        "Joint and modularity design that survives crashes and can be repaired with hand tools",
+        "Vibration isolation path from payload to flight controller with a quantitative target",
+        "Mass budget that is consistent with the endurance and payload targets",
+        "Cost estimate grounded in process choice and volume",
+        "Priority tests named and tied to the riskiest assumptions"
+      ]
+    },
+    {
+      "id": "design-exhaust-manifold",
+      "discipline": "materials",
+      "difficulty": "brutal",
+      "prompt": "A diesel engine exhaust manifold sees 750 C gas inside and repeated 20-750 C cycles. Choose material, manufacturing process (cast vs fabricated), wall thickness, and any coating. Quantify thermal fatigue risk and specify the bolted flange joint. End with the most likely failure mode and the inspection that catches it.",
+      "checks": [],
+      "rubric": [
+        "Material grade appropriate for 750 C oxidation and thermal cycling, with rationale",
+        "Cast vs fabricated decision defended on tooling cost, volume, and fatigue",
+        "Wall thickness and thermal gradient/stress estimate, not just a guess",
+        "Coating or surface treatment with a service-life argument",
+        "Flange joint: gasket, bolt material, preload and thermal expansion mismatch",
+        "Failure mode and a specific inspection method"
+      ]
+    },
+    {
+      "id": "design-enclosure-thermal",
+      "discipline": "mechanical",
+      "difficulty": "brutal",
+      "prompt": "A sealed IP67 outdoor enclosure dissipates 100 W continuously at 45 C ambient with no fans, inside a 300 x 200 x 150 mm envelope. Design the thermal path from die to air, including internal conduction, enclosure material and finish, and mounting. Show a thermal-resistance budget that closes. End with the two numbers you would measure on the first prototype.",
+      "checks": [],
+      "rubric": [
+        "Thermal resistance budget from junction to ambient that closes with margin",
+        "Internal conduction path (spreader, gap filler, mounting) specified with materials",
+        "Enclosure material, wall thickness, surface finish and orientation justified",
+        "Convection/radiation estimate appropriate for outdoor conditions",
+        "IP67 sealing compatible with the thermal solution",
+        "Two concrete first-prototype measurements named"
+      ]
+    },
+    {
+      "id": "design-pothole-sensing",
+      "discipline": "systems",
+      "difficulty": "brutal",
+      "prompt": "Propose a system to map potholes across a city using sensors on fleet vehicles at under 50 USD per vehicle. Cover sensing modality, detection and severity estimation, localisation accuracy, calibration drift, data pipeline, and privacy. End with the metric you would use to prove the system is trustworthy and how you would guard against false positives.",
+      "checks": [],
+      "rubric": [
+        "Sensing modality and bill of materials that fit the 50 USD budget",
+        "Detection and severity estimation approach with expected accuracy",
+        "Localisation method and stated accuracy versus pothole size",
+        "Calibration drift strategy across a fleet over time",
+        "Data pipeline, storage and update cadence",
+        "Privacy handling and a trust metric with a false-positive guard"
+      ]
+    },
+    {
+      "id": "design-heat-exchanger-line",
+      "discipline": "manufacturing",
+      "difficulty": "brutal",
+      "prompt": "Plan a production line for 10,000 brazed-plate heat exchangers per year. Define takt, stations, buffers, and the bottleneck. Specify the leak test and inspection plan and how you would ramp from 100 to 10,000 per year without rebuilding the line. End with the station you would automate last and why.",
+      "checks": [],
+      "rubric": [
+        "Takt time computed from the annual volume and a realistic shift pattern",
+        "Station list with cycle times that identifies the actual bottleneck",
+        "Buffers placed where variability is highest, with a reason",
+        "Leak test method and acceptance criterion appropriate for brazed plates",
+        "Inspection plan covering incoming, in-process and final",
+        "Ramp strategy from 100 to 10,000 units/year and a justified last automation"
+      ]
+    },
+    {
+      "id": "design-pedestrian-bridge",
+      "discipline": "civil",
+      "difficulty": "brutal",
+      "prompt": "Design an 18 m span pedestrian bridge, 5 m wide, for 4.5 kN/m^2 live load and a 30 year life, over a road that cannot close for more than one weekend. Choose the structural system and material (steel, timber, or concrete), check deflection against L/300, detail foundations and erection. End with the governing limit state and the construction risk you would mitigate first.",
+      "checks": [],
+      "rubric": [
+        "Structural system and material chosen with span-to-depth and durability reasoning",
+        "Load path and member sizing with a deflection check against L/300",
+        "Foundation type appropriate to the site and erection sequence",
+        "One-weekend erection plan including crane and closure logistics",
+        "Durability and maintenance plan over 30 years",
+        "Governing limit state identified and top construction risk mitigated"
+      ]
+    },
+    {
+      "id": "debug-buck-hot",
+      "discipline": "electrical",
+      "difficulty": "brutal",
+      "prompt": "A 48 V to 12 V, 10 A synchronous buck converter overheats at 60 C ambient and its high-side FET fails during a 0-10 A load step. It works at 25 C. List the most likely root causes ranked, the measurements that separate them, and the fix for each. End with the single measurement that would settle it fastest.",
+      "checks": [],
+      "rubric": [
+        "Ranked hypotheses that distinguish thermal from control/loop causes",
+        "Measurement plan: waveforms, thermocouples, gate drive, inductor current",
+        "Load-step behaviour tied to a specific failure mechanism",
+        "Fixes matched to each hypothesis rather than a generic list",
+        "Component derating and thermal resistance check at 60 C",
+        "One decisive measurement named"
+      ]
+    }
+  ]
+}

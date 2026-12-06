@@ -8,7 +8,9 @@
 //! snapshot path the cache stores it under.
 //!
 //! This module owns the roots and the matching; the setup screen's picker in
-//! [`crate::chat::tui`] still owns what a listed entry reports.
+//! [`crate::chat::tui`] still owns what a listed entry reports. Ollama models
+//! are named blobs rather than directories, so they are resolved through
+//! [`crate::ollama`] and are not part of the directory scan.
 
 use std::collections::HashSet;
 use std::fs;
@@ -32,7 +34,38 @@ pub struct Checkpoint {
 /// match in root order wins, and the roots are ordered so a project's own
 /// checkpoints come before a shared cache.
 pub fn resolve(spec: &str) -> Result<Checkpoint, String> {
+    // An Ollama model is a named blob in the daemon's store, not a path; its
+    // `name:tag` spelling cannot collide with a checkpoint directory. Importing
+    // it writes the small files and leaves the weights where they are.
+    if !Path::new(spec.trim()).exists() {
+        if let Some(model) = crate::ollama::find(spec) {
+            return ollama_checkpoint(&model);
+        }
+    }
     resolve_in(&search_roots(), spec)
+}
+
+/// Make an Ollama model runnable (`gguf_import::install_as`) and return the
+/// checkpoint that names the same blob. A dense model takes seconds; a
+/// mixture of experts is packed for the pager here, as any other GGUF is.
+fn ollama_checkpoint(model: &crate::ollama::OllamaModel) -> Result<Checkpoint, String> {
+    let library = crate::gguf_import::library_dir();
+    let dir = library.join(crate::gguf_import::dir_name(&model.name));
+    if let Some(cp) = checkpoint_at(&dir) {
+        return Ok(cp);
+    }
+    eprintln!(
+        "weaver: importing the Ollama model {} (the weights stay in Ollama's store)",
+        model.name
+    );
+    let ready = crate::gguf_import::install_as(&model.blob, &library, &model.name, false)?;
+    checkpoint_at(&ready).ok_or_else(|| {
+        format!(
+            "{} was imported to {}, but that is not a checkpoint",
+            model.name,
+            ready.display()
+        )
+    })
 }
 
 fn resolve_in(roots: &[(PathBuf, usize)], spec: &str) -> Result<Checkpoint, String> {
@@ -74,11 +107,8 @@ fn resolve_in(roots: &[(PathBuf, usize)], spec: &str) -> Result<Checkpoint, Stri
 /// directory under the cache, named after the file and a hash of its path.
 fn import_gguf(path: &Path) -> Result<Checkpoint, String> {
     let src = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let base = std::env::var_os("WEAVER_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("weaver")))
-        .unwrap_or_else(|| PathBuf::from(".weaver-cache"));
-    let hash = src.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let base = cache_root();
+    let hash = path_hash(&src);
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
     let dir = base.join("gguf").join(format!("{stem}-{:08x}", hash as u32));
     let rep = crate::gguf_import::import(&src, &dir)?;
@@ -190,6 +220,22 @@ pub fn home_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Where `weaver` keeps derived files: `$WEAVER_CACHE`, else
+/// `~/.cache/weaver` (the GGUF import tree, the Inkling system-prefix state).
+pub fn cache_root() -> PathBuf {
+    std::env::var_os("WEAVER_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".cache").join("weaver")))
+        .unwrap_or_else(|| PathBuf::from(".weaver-cache"))
+}
+
+/// FNV-1a of a path, for cache file names that stay stable across runs.
+pub fn path_hash(p: &Path) -> u64 {
+    p.to_string_lossy()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// A checkpoint at `dir`: a plain one, or a packed layout whose dense half is

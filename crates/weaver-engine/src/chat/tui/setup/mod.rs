@@ -724,9 +724,14 @@ impl Setup {
     /// dense model, minutes for a mixture of experts, which is packed.
     pub(crate) fn begin_import(&mut self, model: &ModelEntry) {
         let done = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let (file, out) = (model.path.clone(), done.clone());
+        let (file, out, import_name) =
+            (model.path.clone(), done.clone(), model.import_name.clone());
         std::thread::spawn(move || {
-            let r = crate::gguf_import::install_with(&file, &crate::gguf_import::library_dir(), true);
+            let library = crate::gguf_import::library_dir();
+            let r = match import_name {
+                Some(name) => crate::gguf_import::install_as(&file, &library, &name, true),
+                None => crate::gguf_import::install_with(&file, &library, true),
+            };
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         });
         self.importing = Some(Importing { name: model.name.clone(), file: model.path.clone(), since: Instant::now(), done });
@@ -905,6 +910,8 @@ impl Setup {
                     info: Ok(info),
                     custom: false,
                     gguf: false,
+                    import_name: None,
+                    partial: false,
                 };
                 let custom_index = self.models.iter().position(|m| m.custom);
                 let insert_at = custom_index.unwrap_or(self.models.len());

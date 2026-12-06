@@ -29,12 +29,24 @@ pub(crate) struct ModelEntry {
     /// A GGUF file not imported yet: listed so it does not silently vanish; the
     /// profile gives the `weaver import` command that makes it runnable.
     pub(crate) gguf: bool,
+    /// The name to import under when `path` is a blob named by hash (Ollama's
+    /// store), rather than a file whose stem is the model name.
+    pub(crate) import_name: Option<String>,
+    /// A checkpoint that is only missing a separately published part (Qwen4's
+    /// n-gram table). It stays in the list so the reason is visible.
+    pub(crate) partial: bool,
 }
 
 impl ModelEntry {
     pub(crate) fn tag(&self) -> (&'static str, &'static str) {
         if self.custom {
             return ("Custom", GRAY);
+        }
+        if self.import_name.is_some() {
+            return ("Ollama", GRAY);
+        }
+        if self.partial {
+            return ("Incomplete", ACCENT);
         }
         if self.gguf {
             return ("GGUF", GRAY);
@@ -120,6 +132,7 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
     // A checkpoint unpacked into the working directory, or one directory
     // below it, is what most people mean by "it is right here".
     scan_root(Path::new("."), 1, &mut out, &mut seen);
+    push_ollama(&mut out, &mut seen);
 
     out.sort_by(|a, b| {
         a.name
@@ -133,7 +146,7 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
     // says how many were.
     let before = out.len();
     if !std::env::var("WEAVER_SHOW_ALL").map(|v| v == "1").unwrap_or(false) {
-        out.retain(|e| (e.info.is_ok() || e.gguf) && !is_test_fixture(&e.path));
+        out.retain(|e| (e.info.is_ok() || e.gguf || e.partial) && !is_test_fixture(&e.path));
     }
     let hidden = before - out.len();
     let hint = if hidden == 0 {
@@ -151,6 +164,8 @@ pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
         info: Err(hint),
         custom: true,
         gguf: false,
+        import_name: None,
+        partial: false,
     });
     out
 }
@@ -245,13 +260,20 @@ pub(crate) fn push_dense(out: &mut Vec<ModelEntry>, seen: &mut HashSet<PathBuf>,
     if !seen.insert(key) {
         return;
     }
+    let info = runnable(&path, false).and_then(|()| inspect_dir(&path, 0));
+    let partial = info
+        .as_ref()
+        .err()
+        .is_some_and(|e| crate::qwen4::is_missing_ngram(e));
     out.push(ModelEntry {
         name: model_name(&path),
-        info: runnable(&path, false).and_then(|()| inspect_dir(&path, 0)),
+        info,
         path,
         packed: None,
         custom: false,
         gguf: false,
+        import_name: None,
+        partial,
     });
 }
 
@@ -290,6 +312,8 @@ pub(crate) fn push_packed(
         packed: Some((dense, experts)),
         custom: false,
         gguf: false,
+        import_name: None,
+        partial: false,
     });
 }
 
@@ -311,10 +335,18 @@ pub(crate) fn runnable(dir: &Path, packed: bool) -> Result<(), String> {
     // The weights first: a GGUF download usually has no tokenizer.json either,
     // and "no tokenizer" sent people looking for the wrong problem.
     if !files.iter().any(|f| f.ends_with(".safetensors")) {
-        if files.iter().any(|f| f.ends_with(".gguf")) {
-            return Err("GGUF weights: Weaver reads safetensors (or its own packed format), not GGUF".into());
+        match crate::qwen4::Config::from_dir(dir) {
+            // A qwen4exp GGUF is read in place; it has no safetensors.
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if files.iter().any(|f| f.ends_with(".gguf")) {
+                    return Err("GGUF weights: Weaver reads qwen4exp GGUFs in place; other architectures need safetensors (or a packed checkpoint)".into());
+                }
+                return Err(format!("no *.safetensors in {}", dir.display()));
+            }
+            // Keep the real reason: usually Qwen4's second split file.
+            Err(e) => return Err(e),
         }
-        return Err(format!("no *.safetensors in {}", dir.display()));
     }
     let tok_dir = if packed { dir.parent().unwrap_or(dir) } else { dir };
     if !dir.join("tokenizer.json").is_file() && !tok_dir.join("tokenizer.json").is_file() {
@@ -327,6 +359,28 @@ pub(crate) fn runnable(dir: &Path, packed: bool) -> Result<(), String> {
 }
 
 pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, String> {
+    // qwen4exp is a GGUF-only hybrid MoE; its config lives in the GGUF header.
+    if let Ok(Some(c)) = crate::qwen4::Config::from_dir(dir) {
+        let attention = if c.linear.iter().any(|l| *l) {
+            "GQA + GatedDeltaNet"
+        } else {
+            "GQA"
+        };
+        return Ok(ModelInfo {
+            arch: format!("MoE · {} experts · hybrid SSM", c.n_experts),
+            attention: attention.into(),
+            layers: c.n_layers,
+            hidden: c.hidden,
+            vocab: c.vocab,
+            heads: c.n_heads,
+            kv_heads: c.n_kv,
+            head_dim: c.head_dim,
+            max_ctx: Some(c.max_ctx),
+            bytes: dir_bytes(dir).saturating_add(extra_bytes),
+            params: c.params as f64 / 1e9,
+            instruct: true,
+        });
+    }
     // The depth-mixed family (Inkling 2) has its own config shape and decoder;
     // `ArchConfig` does not parse it, and should not have to.
     if let Ok(Some(c)) = crate::loopedtrans::LoopConfig::from_dir(dir) {
@@ -520,9 +574,14 @@ pub(crate) fn push_gguf(dir: &Path, out: &mut Vec<ModelEntry>, seen: &mut HashSe
             continue;
         }
         // Already imported (`gguf_import::install` names the result after the
-        // file): the runnable copy is listed, the raw file is not.
+        // file): the runnable copy is listed, the raw file is not. A qwen4
+        // import that failed for a missing second part does not count, so the
+        // raw part 1 stays visible and can explain itself.
         let library = crate::gguf_import::library_dir();
-        if library.join(&stem).join("config.json").is_file() {
+        let imported = library.join(&stem);
+        if imported.join("config.json").is_file()
+            && !matches!(crate::qwen4::Config::from_dir(&imported), Err(_))
+        {
             continue;
         }
         let (name, quant) = match &base {
@@ -532,17 +591,78 @@ pub(crate) fn push_gguf(dir: &Path, out: &mut Vec<ModelEntry>, seen: &mut HashSe
             _ => (stem.clone(), String::new()),
         };
         let name = if quant.is_empty() { name } else { format!("{name} · {quant}") };
+        let info = match crate::qwen4::split_counts(&file) {
+            Some((no, count)) => Err(format!(
+                "Split GGUF, part {} of {}. {}",
+                no + 1,
+                count,
+                if no + 1 < count {
+                    "Qwen4 keeps its 20.5B n-gram table in a separate file under `ngram/`; download the Q8_0 (21.8 GB) or BF16 table, then import part 1. Pressing Enter now will say exactly what is missing."
+                } else {
+                    "This is the companion n-gram table; import part 1 instead."
+                }
+            )),
+            None => Err(format!(
+                "Not imported yet. Press Enter to import it: Weaver reads the GGUF's own config and tokenizer, and packs a mixture of experts for the pager (a few minutes). From a shell: weaver import {}",
+                file.display()
+            )),
+        };
         out.push(ModelEntry {
             name,
             path: file.clone(),
             packed: None,
-            info: Err(format!(
-                "Not imported yet. Press Enter to import it: Weaver reads the GGUF's own config and tokenizer, and packs a mixture of experts for the pager (a few minutes). From a shell: weaver import {}",
-                file.display()
-            )),
+            info,
             custom: false,
             gguf: true,
+            import_name: None,
+            partial: false,
         });
     }
     true
+}
+
+/// Ollama models that are not imported yet. Its weights are blobs named by
+/// hash with no extension, so neither the checkpoint scan nor `push_gguf` sees
+/// them; [`crate::ollama`] reads the manifests instead. Selecting one imports
+/// it exactly like a GGUF file in the list.
+pub(crate) fn push_ollama(out: &mut Vec<ModelEntry>, seen: &mut HashSet<PathBuf>) {
+    let library = crate::gguf_import::library_dir();
+    push_ollama_models(crate::ollama::models(), &library, out, seen);
+}
+
+pub(crate) fn push_ollama_models(
+    models: Vec<crate::ollama::OllamaModel>,
+    library: &Path,
+    out: &mut Vec<ModelEntry>,
+    seen: &mut HashSet<PathBuf>,
+) {
+    for model in models {
+        // Already imported: the scan above lists the runnable copy, under the
+        // model's own name.
+        if library
+            .join(crate::gguf_import::dir_name(&model.name))
+            .join("config.json")
+            .is_file()
+        {
+            continue;
+        }
+        let key = PathBuf::from(format!("ollama:{}", model.name));
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(ModelEntry {
+            name: format!("{} (Ollama)", model.name),
+            path: model.blob,
+            packed: None,
+            info: Err(format!(
+                "Ollama model, {:.1} GiB. Press Enter to make it runnable: Weaver reads the GGUF's own config and tokenizer, and packs a mixture of experts for the pager on first use (a few minutes). From a shell: weaver import {}",
+                model.size as f64 / (1u64 << 30) as f64,
+                model.name
+            )),
+            custom: false,
+            gguf: true,
+            import_name: Some(model.name),
+            partial: false,
+        });
+    }
 }

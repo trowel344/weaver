@@ -46,6 +46,7 @@ weaver serve --port 8080                 # OpenAI-compatible API at /v1/chat/com
 weaver pull <org/name>                   # download (and pack) a model
 weaver pull <org/name>-GGUF:Q4_K_M       # or one file of a GGUF repo
 weaver import model.gguf                 # use a GGUF you already have
+weaver import llama3.2:3b                # or a model from Ollama's store
 weaver inspect <model>                   # show a model's architecture
 ```
 

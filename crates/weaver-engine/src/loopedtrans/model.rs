@@ -594,6 +594,12 @@ impl LoopModel {
         dense + experts + 2 * c.vocab as u64 * c.hidden as u64
     }
 
+    /// The short-convolution width, which recovers a KV row width from an
+    /// application's history (used by `LoopState::snapshot`).
+    pub fn conv_width(&self) -> usize {
+        self.cfg.conv_width
+    }
+
     pub fn new_state(&self, ctx: usize) -> LoopState {
         let c = &self.cfg;
         let sched = c.schedule();

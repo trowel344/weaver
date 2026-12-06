@@ -6,7 +6,7 @@ use super::gguf::{GgufModel, NativeLayer, NAT_HDR};
 use super::*;
 use weaver_model::gguf::{block_size, type_name};
 
-const TYPES: [u32; 16] = [16, 17, 22, 18, 21, 19, 42, 40, 2, 6, 8, 20, 12, 13, 14, 23];
+const TYPES: [u32; 17] = [16, 17, 22, 18, 21, 19, 42, 40, 2, 6, 8, 20, 11, 12, 13, 14, 23];
 
 fn rnd(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -25,7 +25,9 @@ fn rand_rows(ty: u32, rows: usize, cols: usize, seed: &mut u64) -> Vec<u8> {
         }
         if ty != 40 {
             let d = 0.01 + 0.05 * (rnd(seed) * 0.5 + 0.5);
-            let at = if ty == 14 { 208 } else { 0 };
+            // K-quant super-scales live at the end of the block; Q4_K/Q5_K
+            // additionally carry their min at byte 2.
+            let at = if ty == 14 { 208 } else if ty == 11 { 108 } else { 0 };
             b[at..at + 2].copy_from_slice(&crate::math::f32_to_f16(d).to_le_bytes());
             if ty == 12 || ty == 13 {
                 // dmin, so the offset is of the same size as the scale

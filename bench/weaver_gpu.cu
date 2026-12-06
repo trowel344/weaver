@@ -744,6 +744,13 @@ int wg_copy_in(void *dst, const void *host, size_t bytes) {
     return rc;
 }
 
+// Device-to-device fill for the qwen4 expert cache: the miss staging arena is
+// uploaded once, then copied into its cache slot on the compute stream.
+int wg_copy_d2d(void *dst, const void *src, size_t bytes) {
+    if (wg_streams() != 0) return -1;
+    return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_stream);
+}
+
 // The other direction: a demoted KV blob lives in VRAM and has to come back to
 // the host before attention can read it again. Same stream and the same
 // synchronize, so a promoted blob is complete when this returns.
@@ -3698,13 +3705,13 @@ __global__ void wg_d_gdn_conv_kernel(float *mixed, float *hist, const float *w, 
 __global__ void wg_d_gdn_step_kernel(const float *mixed, const float *z, const float *b,
                                      const float *a, const float *a_log, const float *dt_bias,
                                      const float *normw, float *state, float *out, int nkh,
-                                     int dk, int nvh, int dv, float eps) {
+                                     int dk, int nvh, int dv, float eps, int sig, int tiled) {
     extern __shared__ float sh[];
     float *qn = sh;            // dk
     float *kn = sh + dk;       // dk
     float *red = sh + 2 * dk;  // 33
     const int h = blockIdx.x;
-    const int hi = h * nkh / nvh;
+    const int hi = tiled ? (h % nkh) : (h * nkh / nvh);
     const int kd = nkh * dk;
     const float *q = mixed + (size_t)hi * dk;
     const float *k = mixed + kd + (size_t)hi * dk;
@@ -3751,7 +3758,9 @@ __global__ void wg_d_gdn_step_kernel(const float *mixed, const float *z, const f
     const float o2 = wg_block_sum(c < dv ? acc * acc : 0.0f, red);
     const float scale = 1.0f / sqrtf(o2 / (float)dv + eps);
     if (c < dv) {
-        out[(size_t)h * dv + c] = acc * scale * normw[c] * wg_silu(z[(size_t)h * dv + c]);
+        const float g = sig ? 1.0f / (1.0f + expf(-z[(size_t)h * dv + c]))
+                            : wg_silu(z[(size_t)h * dv + c]);
+        out[(size_t)h * dv + c] = acc * scale * normw[c] * g;
     }
 }
 
@@ -3949,7 +3958,18 @@ int wg_d_gdn_step(const float *mixed, const float *z, const float *b, const floa
     int t = ((dv + 31) / 32) * 32;
     size_t shm = (size_t)(2 * dk + 33) * sizeof(float);
     wg_d_gdn_step_kernel<<<nvh, t, shm, g_stream>>>(mixed, z, b, a, a_log, dt_bias, normw, state,
-                                                   out, nkh, dk, nvh, dv, eps);
+                                                   out, nkh, dk, nvh, dv, eps, 0, 0);
+    return 0;
+}
+
+int wg_d_gdn_step_sig(const float *mixed, const float *z, const float *b, const float *a,
+                      const float *a_log, const float *dt_bias, const float *normw, float *state,
+                      float *out, int nkh, int dk, int nvh, int dv, float eps) {
+    if (dv <= 0 || dv > 1024 || dk <= 0 || nvh <= 0 || nkh <= 0) return -2;
+    int t = ((dv + 31) / 32) * 32;
+    size_t shm = (size_t)(2 * dk + 33) * sizeof(float);
+    wg_d_gdn_step_kernel<<<nvh, t, shm, g_stream>>>(mixed, z, b, a, a_log, dt_bias, normw, state,
+                                                   out, nkh, dk, nvh, dv, eps, 1, 1);
     return 0;
 }
 
@@ -7093,7 +7113,7 @@ __global__ void loop_sum_kernel(int n, int d, const float *y, float *out) {
 // `0x10000 | ggml type of w13 << 8 | ggml type of w2`; the per-expert scalar
 // (`ffn_*_exps.scale`) rides in `o13` / `o2`. The types:
 //
-//   16 IQ2_XXS  17 IQ2_XS  22 IQ2_S  18 IQ3_XXS  21 IQ3_S  19 IQ1_S   (256-value blocks, codebooks)
+//   16 IQ2_XXS  17 IQ2_XS  22 IQ2_S  18 IQ3_XXS  21 IQ3_S  19 IQ1_S  29 IQ1_M   (256-value blocks, codebooks)
 //   42 Q2_0 (64 values, f16 scale, 2-bit codes)  40 NVFP4 (64 values, four UE4M3 scales, E2M1)
 //   2 Q4_0  6 Q5_0  8 Q8_0  20 IQ4_NL (32-value blocks)
 //   12 Q4_K  13 Q5_K  14 Q6_K  23 IQ4_XS (256-value blocks, no codebook; IQ4_* use a 16-entry table)
@@ -7108,11 +7128,11 @@ __global__ void loop_sum_kernel(int n, int d, const float *y, float *out) {
 
 #include "weaver_gpu_nat_tables.cuh"
 
-#define NAT_NG(TY) ((TY) == 16 ? 256 : (TY) == 17 ? 512 : (TY) == 22 ? 1024 : (TY) == 19 ? 2048 : 1)
+#define NAT_NG(TY) ((TY) == 16 ? 256 : (TY) == 17 ? 512 : (TY) == 22 ? 1024 : (TY) == 19 ? 2048 : (TY) == 29 ? 2048 : 1)
 #define NAT_NG3(TY) ((TY) == 18 ? 256 : (TY) == 21 ? 512 : 1)
 #define NAT_BE(TY) (((TY) == 42 || (TY) == 40) ? 64 : ((TY) == 2 || (TY) == 6 || (TY) == 8 || (TY) == 20) ? 32 : 256)
 #define NAT_BB(TY) ((TY) == 16 ? 66 : (TY) == 17 ? 74 : (TY) == 22 ? 82 : (TY) == 18 ? 98 : (TY) == 21 ? 110 : (TY) == 19 ? 50 : (TY) == 42 ? 18 : \
-                    (TY) == 2 ? 18 : (TY) == 6 ? 22 : (TY) == 8 ? 34 : (TY) == 20 ? 18 : (TY) == 12 ? 144 : (TY) == 13 ? 176 : (TY) == 14 ? 210 : (TY) == 23 ? 136 : 36)
+                    (TY) == 2 ? 18 : (TY) == 6 ? 22 : (TY) == 8 ? 34 : (TY) == 20 ? 18 : (TY) == 11 ? 110 : (TY) == 12 ? 144 : (TY) == 13 ? 176 : (TY) == 14 ? 210 : (TY) == 23 ? 136 : (TY) == 29 ? 56 : 36)
 
 // ggml's kvalues_iq4nl.
 __device__ const int8_t nat_kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
@@ -7145,7 +7165,7 @@ __device__ __forceinline__ float nat_ue4m3(uint32_t x) {
 template <int TY>
 __device__ __forceinline__ void nat_load_tabs(uint64_t *sg, uint32_t *sg3, uint8_t *ss) {
     const int t = threadIdx.x, nt = blockDim.x;
-    if (TY == 16 || TY == 17 || TY == 22 || TY == 19) {
+    if (TY == 16 || TY == 17 || TY == 22 || TY == 19 || TY == 29) {
         const uint64_t *g = TY == 16 ? nat_iq2xxs_grid : TY == 17 ? nat_iq2xs_grid : TY == 22 ? nat_iq2s_grid : nat_iq1s_grid;
         for (int i = t; i < NAT_NG(TY); i += nt) sg[i] = g[i];
     }
@@ -7205,6 +7225,27 @@ __device__ __forceinline__ void nat_dec8(const uint8_t *row, int g, const uint64
         const uint8_t *q = b + 8 + 16 * ib + 8 * (sg & 1);
 #pragma unroll
         for (int j = 0; j < 8; j++) w[j] = dl * (float)(int)(int8_t)ss[(q[j] >> sh) & 15u];
+    } else if (TY == 11) {  // Q3_K
+        const uint8_t *b = row + (g >> 5) * 110;
+        const int gi = g & 31;
+        const int n = gi >> 4, rem = gi & 15;
+        const int j = rem >> 2, h = (rem >> 1) & 1, l0 = (rem & 1) * 8;
+        const int si = n * 8 + j * 2 + h;
+        const float d = nat_f16(b + 108);
+        const int lo6 = si < 8 ? (b[96 + si] & 15) : (b[96 + si - 8] >> 4);
+        const int hi2 = (b[104 + (si & 3)] >> (2 * (si >> 2))) & 3;
+        const float dl = d * (float)((lo6 | (hi2 << 4)) - 32);
+        const int sh = 2 * j;
+        // The high-bit mask advances once per 32 values across both 128-halves.
+        const uint8_t m = (uint8_t)(1u << (j + 4 * n));
+        const uint8_t *q = b + 32 + n * 32 + h * 16 + l0;
+        const uint8_t *hm = b + h * 16 + l0;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int lo = (q[i] >> sh) & 3;
+            const int hi = (hm[i] & m) ? 0 : 4;
+            w[i] = dl * (float)(lo - hi);
+        }
     } else if (TY == 12) {  // Q4_K
         const uint8_t *b = row + (g >> 5) * 144;
         const int gi = g & 31, c = gi >> 3, sub = gi & 7, hi = sub >> 2;
@@ -7325,6 +7366,25 @@ __device__ __forceinline__ void nat_dec8(const uint8_t *row, int g, const uint64
             w[j] = (sn >> j) & 1u ? -v1 : v1;
             w[j + 4] = (sn >> (j + 4)) & 1u ? -v2 : v2;
         }
+    } else if (TY == 29) {  // IQ1_M: 8 bytes of packed scales after the 48 of qs/qh
+        const uint8_t *b = row + (g >> 5) * 56;
+        const int gi = g & 31, ib = gi >> 2, l = gi & 3;
+        const uint32_t sc0 = nat_u16(b + 48), sc1 = nat_u16(b + 50);
+        const uint32_t sc2 = nat_u16(b + 52), sc3 = nat_u16(b + 54);
+        // The fp16 block scale is stored as one nibble in each scale word.
+        const uint32_t sbits = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u);
+        const float d = __half2float(__ushort_as_half((unsigned short)sbits));
+        const uint32_t scw = ib < 2 ? sc0 : ib < 4 ? sc1 : ib < 6 ? sc2 : sc3;
+        const int shift = 6 * (ib & 1);
+        const float dl1 = d * (float)(2 * ((scw >> shift) & 7u) + 1);
+        const float dl2 = d * (float)(2 * ((scw >> (shift + 3)) & 7u) + 1);
+        const float dl = l < 2 ? dl1 : dl2;
+        const uint8_t qh = b[32 + 2 * ib + (l >> 1)];
+        const uint32_t idx = (uint32_t)b[4 * ib + l] | (((uint32_t)qh << (8 - 4 * (l & 1))) & 0x700u);
+        const float delta = ((l & 1) ? (qh & 0x80u) : (qh & 0x08u)) ? -0.125f : 0.125f;
+        const uint64_t gr = sg[idx];
+#pragma unroll
+        for (int j = 0; j < 8; j++) w[j] = dl * ((float)(int)(int8_t)((gr >> (8 * j)) & 255u) + delta);
     } else {  // 19, IQ1_S
         const uint8_t *b = row + (g >> 5) * 50;
         const int gi = g & 31, ib = gi >> 2, l = gi & 3;
@@ -7466,7 +7526,7 @@ __global__ __launch_bounds__(32 * NAT2_NW(TY)) void nat2_gemv_kernel(const WgLoo
     __shared__ float2 l2[TY == 40 ? 256 : 1];
     extern __shared__ float4 sx[];  // cols / 4 float4, swizzled; then cols / 8 floats of group sums (IQ1_S)
     const int tid = threadIdx.x;
-    if (TY == 16 || TY == 17 || TY == 22 || TY == 19) {
+    if (TY == 16 || TY == 17 || TY == 22 || TY == 19 || TY == 29) {
         const uint64_t *g = TY == 16 ? nat_iq2xxs_grid : TY == 17 ? nat_iq2xs_grid : TY == 22 ? nat_iq2s_grid : nat_iq1s_grid;
         for (int i = tid; i < NAT_NG(TY); i += NT) sg[i] = g[i];
     }
@@ -7723,6 +7783,7 @@ __global__ __launch_bounds__(32 * NAT2_NW(TY)) void nat2_gemv_kernel(const WgLoo
         case 19: K<19><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 21: K<21><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 22: K<22><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 29: K<29><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 40: K<40><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 2: K<2><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;               \
         case 6: K<6><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;               \
@@ -7732,6 +7793,7 @@ __global__ __launch_bounds__(32 * NAT2_NW(TY)) void nat2_gemv_kernel(const WgLoo
         case 14: K<14><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 20: K<20><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 23: K<23><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
+        case 11: K<11><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         case 42: K<42><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;             \
         default: return -1;                                                         \
     }
@@ -8312,6 +8374,7 @@ __global__ __launch_bounds__(256) void nat_tc2_kernel(const WgLoopGroup *groups,
         case 14: K<14><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
         case 20: K<20><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
         case 23: K<23><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
+        case 11: K<11><<<grid, blk, 0, g_stream>>>(__VA_ARGS__); break;              \
         default: return -1;                                                         \
     }
 

@@ -50,6 +50,27 @@ Measured on the box, one fresh process per run, real prompts, prefill included:
 `bench/MODELS.md` has the whole ladder, the exact commands, and what each row
 proves.
 
+## Engineering bench
+
+`bench/engbench.py` asks hard problems across electrical, mechanical, materials,
+civil, chemical, aerospace, control and manufacturing engineering, plus open design
+prompts. Numeric tasks end with a checkable `ANSWER: <value>` line, so a run needs no
+human in the loop; design tasks are reported for review and can be scored by a second
+model (`--judge-model`). It talks to `weaver serve` over the OpenAI-compatible API and
+records the model's `reasoning_content` separately from its answer.
+
+```bash
+./target/release/weaver serve --port 8123
+python3 bench/engbench.py --model Inkling-2-Mini-UD-IQ2_XXS
+python3 bench/engbench.py --only electrical,mechanical --limit 4
+python3 bench/engbench.py --list
+```
+
+Results land in `bench/engbench-runs/<UTC stamp>/` (`report.md`, `results.json`, one
+markdown file per task). A first sample on Inkling 2 Mini UD-IQ2_XXS: the two numeric
+tasks tried (buck ripple, gear train) passed, with reasoning streamed on both and the
+first reasoning delta at 1.3-1.4 s.
+
 ## Gates
 
 `bench/gate.sh` is the single check. It runs the test suite, compares decode speed

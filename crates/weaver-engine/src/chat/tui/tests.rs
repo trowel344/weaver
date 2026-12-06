@@ -441,6 +441,36 @@ fn a_dense_directory_beside_an_expert_container_is_listed_as_packed() {
 }
 
 #[test]
+fn ollama_models_are_listed_until_they_are_imported() {
+    let root = std::env::temp_dir().join(format!("weaver-ollama-list-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let lib = root.join("library");
+    let models = vec![crate::ollama::OllamaModel {
+        name: "smol:135m".into(),
+        blob: root.join("blob"),
+        size: 4 << 30,
+    }];
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    push_ollama_models(models.clone(), &lib, &mut out, &mut seen);
+    assert_eq!(out.len(), 1);
+    let e = &out[0];
+    assert_eq!(e.name, "smol:135m (Ollama)");
+    assert_eq!(e.tag().0, "Ollama");
+    assert_eq!(e.import_name.as_deref(), Some("smol:135m"));
+    assert!(e.gguf);
+    let why = e.info.as_ref().err().expect("not imported yet");
+    assert!(why.contains("weaver import smol:135m"), "{why}");
+    assert!(why.contains("4.0 GiB"), "{why}");
+    // Once the import has written config.json, the scan lists that instead.
+    fs::create_dir_all(lib.join("smol-135m")).unwrap();
+    fs::write(lib.join("smol-135m/config.json"), b"{}").unwrap();
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    push_ollama_models(models, &lib, &mut out, &mut seen);
+    assert!(out.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn presenting_sends_only_what_changed() {
     let frame = |text: &str| {
         let mut c = Canvas::new(40, 12, Palette { on: true });
