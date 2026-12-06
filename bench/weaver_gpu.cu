@@ -3994,6 +3994,20 @@ int wg_d_gdn_step(const float *mixed, const float *z, const float *b, const floa
     return 0;
 }
 
+// The step with its gate and head order explicit: `sig` gates the norm with
+// sigmoid(z) instead of silu(z); `tiled` reads value head h's key head as
+// h % nkh (llama.cpp's file order) instead of h / (nvh / nkh) (HF order).
+int wg_d_gdn_step_ex(const float *mixed, const float *z, const float *b, const float *a,
+                     const float *a_log, const float *dt_bias, const float *normw, float *state,
+                     float *out, int nkh, int dk, int nvh, int dv, float eps, int sig, int tiled) {
+    if (dv <= 0 || dv > 1024 || dk <= 0 || nvh <= 0 || nkh <= 0) return -2;
+    int t = ((dv + 31) / 32) * 32;
+    size_t shm = (size_t)(2 * dk + 33) * sizeof(float);
+    wg_d_gdn_step_kernel<<<nvh, t, shm, g_stream>>>(mixed, z, b, a, a_log, dt_bias, normw, state,
+                                                   out, nkh, dk, nvh, dv, eps, sig, tiled);
+    return 0;
+}
+
 int wg_d_gdn_step_sig(const float *mixed, const float *z, const float *b, const float *a,
                       const float *a_log, const float *dt_bias, const float *normw, float *state,
                       float *out, int nkh, int dk, int nvh, int dv, float eps) {
@@ -6413,7 +6427,7 @@ extern "C" int wg_d_gdn_step2(const float *mixed, const float *b, const float *a
 }
 
 // The GatedDeltaNet output norm: per value head, RMSNorm * weight * silu(z).
-__global__ void wg_d_gated_norm_kernel(float *o, const float *z, const float *w, int dv, float eps) {
+__global__ void wg_d_gated_norm_kernel(float *o, const float *z, const float *w, int dv, float eps, int sig) {
     __shared__ float red[33];
     float *row = o + (size_t)blockIdx.x * dv;
     const float *zr = z + (size_t)blockIdx.x * dv;
@@ -6421,13 +6435,67 @@ __global__ void wg_d_gated_norm_kernel(float *o, const float *z, const float *w,
     for (int i = threadIdx.x; i < dv; i += blockDim.x) ss += row[i] * row[i];
     ss = wg_block_sum(ss, red);
     const float scale = 1.0f / sqrtf(ss / (float)dv + eps);
-    for (int i = threadIdx.x; i < dv; i += blockDim.x) row[i] = row[i] * scale * w[i] * wg_silu(zr[i]);
+    for (int i = threadIdx.x; i < dv; i += blockDim.x)
+        row[i] = row[i] * scale * w[i] * (sig ? 1.0f / (1.0f + expf(-zr[i])) : wg_silu(zr[i]));
 }
 
 extern "C" int wg_d_gated_norm(float *o, const float *z, const float *w, int nvh, int dv, float eps) {
     if (nvh <= 0 || dv <= 0) return -2;
     const int t = dv >= 1024 ? 1024 : ((dv + 31) / 32) * 32;
-    wg_d_gated_norm_kernel<<<nvh, t, 0, g_stream>>>(o, z, w, dv, eps);
+    wg_d_gated_norm_kernel<<<nvh, t, 0, g_stream>>>(o, z, w, dv, eps, 0);
+    return 0;
+}
+extern "C" int wg_d_gated_norm_ex(float *o, const float *z, const float *w, int nvh, int dv, float eps, int sig) {
+    if (nvh <= 0 || dv <= 0) return -2;
+    const int t = dv >= 1024 ? 1024 : ((dv + 31) / 32) * 32;
+    wg_d_gated_norm_kernel<<<nvh, t, 0, g_stream>>>(o, z, w, dv, eps, sig);
+    return 0;
+}
+
+// ---- hyper-connections (blocks::hyper on the card) ---------------------------
+// prepare: streams normed (per-stream rmsnorm launches), m = down_inject . hn,
+// m[:low] = silu(m[:low] / hc), mix = up . m[:low], then
+// branch = mean_s hn[s] * sigmoid(mix[s]). inject: hx[s] += 2 sigmoid(c[s]/hc) y.
+
+__global__ void wg_d_hc_mid_kernel(float *m, int low, float inv_hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < low) m[i] = wg_silu(m[i] * inv_hc);
+}
+
+extern "C" int wg_d_hc_mid(float *m, int low, int hc) {
+    wg_d_hc_mid_kernel<<<(low + 255) / 256, 256, 0, g_stream>>>(m, low, 1.0f / (float)hc);
+    return 0;
+}
+
+// `zero` (optional) is cleared: the block that follows accumulates into it.
+__global__ void wg_d_hc_mix_kernel(const float *hn, const float *mix, float *branch, float *zero,
+                                   int hc, int h) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= h) return;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        const float g = 1.0f / (1.0f + expf(-mix[(size_t)s * h + i]));
+        acc += hn[(size_t)s * h + i] * g;
+    }
+    branch[i] = acc / (float)hc;
+    if (zero) zero[i] = 0.0f;
+}
+
+extern "C" int wg_d_hc_mix(const float *hn, const float *mix, float *branch, float *zero, int hc, int h) {
+    wg_d_hc_mix_kernel<<<(h + 255) / 256, 256, 0, g_stream>>>(hn, mix, branch, zero, hc, h);
+    return 0;
+}
+
+__global__ void wg_d_hc_inject_kernel(float *hx, const float *y, const float *coef, int hc, int h) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hc * h) return;
+    const int s = i / h;
+    const float w = 2.0f / (1.0f + expf(-coef[s] / (float)hc));
+    hx[i] += w * y[i - s * h];
+}
+
+extern "C" int wg_d_hc_inject(float *hx, const float *y, const float *coef, int hc, int h) {
+    wg_d_hc_inject_kernel<<<(hc * h + 255) / 256, 256, 0, g_stream>>>(hx, y, coef, hc, h);
     return 0;
 }
 

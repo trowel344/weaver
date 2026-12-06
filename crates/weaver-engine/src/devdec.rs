@@ -154,6 +154,9 @@ pub struct Parts<'a> {
     pub head: &'a W,
     pub norm: &'a [f32],
     pub cache: &'a mut KvCache,
+    /// A hyper-connection model's streams: the head's reduce, the n-gram block
+    /// and its state. `None` for a plain residual.
+    pub streams: Option<&'a mut crate::model::Streams>,
 }
 
 /// The device-resident decode's state for one `Model`.
@@ -428,7 +431,7 @@ impl DevDecode {
     /// is sized, like [`Self::prepare`]).
     #[cfg(cuda)]
     fn prepare_verify(&mut self, parts: &mut Parts<'_>) -> bool {
-        if !self.ensure(parts) {
+        if parts.layers.iter().any(|l| l.hyper.is_some()) || parts.cfg.lin_gate_sigmoid || !self.ensure(parts) {
             return false;
         }
         let eng = self.eng.as_ref().unwrap();
@@ -571,11 +574,24 @@ mod imp {
         },
     }
 
+    /// One hyper-connection on the card (`blocks::hyper::Hyper`).
+    struct HcDev {
+        /// Per-stream gammas, `hc * hidden`.
+        norm: u64,
+        /// Mix rows then inject rows, `[rows, hc * hidden]`.
+        down: DevW,
+        rows: usize,
+        /// `[hc * hidden, low]`.
+        up: DevW,
+    }
+
     struct LayerDev {
         input_norm: u64,
         post_norm: u64,
         attn: AttnDev,
         mlp: MlpDev,
+        /// The streams' connections into the attention and the MLP.
+        hyper: Option<(HcDev, HcDev)>,
     }
 
     /// Addresses of the activation buffers inside the device arena.
@@ -606,6 +622,17 @@ mod imp {
         ys: u64,
         ptrs: u64,
         wts: u64,
+        /// Hyper-connection models: the streams, their normed copy, the mix
+        /// and inject coefficients, the per-element mix; the n-gram block's
+        /// embedding, projections and the add it produces.
+        hx: u64,
+        hn: u64,
+        hm: u64,
+        hmix: u64,
+        pemb: u64,
+        pk: u64,
+        pv: u64,
+        padd: u64,
     }
 
     pub(super) struct Engine {
@@ -638,6 +665,20 @@ mod imp {
         state_len: usize,
         taps: usize,
         gdn: bool,
+        /// Hyper-connection streams (0: plain residual) and their mixing rank.
+        hc: usize,
+        hc_low: usize,
+        /// The reduce before the head.
+        out_hc: Option<HcDev>,
+        /// The n-gram block: its layer and its two projections on the card.
+        ple: Option<(usize, DevW, DevW)>,
+        /// Pinned offsets: the n-gram embedding and add going up; the streams
+        /// and the projections coming home.
+        in_pemb: usize,
+        in_padd: usize,
+        out_hx: usize,
+        out_pk: usize,
+        out_pv: usize,
     }
 
     impl Drop for Engine {
@@ -902,9 +943,33 @@ mod imp {
                 let mut kv_at = 0usize;
                 let mut gdn = false;
                 let mut has_gqa = false;
+                // Hyper-connections: every layer has them or none does.
+                let hc = if parts.layers.first().is_some_and(|l| l.hyper.is_some()) { cfg.hc } else { 0 };
+                if hc > 0 && (parts.layers.iter().any(|l| l.hyper.is_none()) || parts.streams.is_none()) {
+                    return None;
+                }
+                let width = hc.max(1) * hidden;
+                let hc_low = cfg.hc_low;
+                let hc_dev = |c: &crate::blocks::hyper::Hyper, perms: &mut Vec<u64>| -> Option<HcDev> {
+                    let rows = c.low + c.inject;
+                    Some(HcDev {
+                        norm: own(&c.norm)?,
+                        down: proj(&c.down, rows, c.hc * c.hidden, false, perms)?,
+                        rows,
+                        up: proj(&c.up, c.hc * c.hidden, c.low, false, perms)?,
+                    })
+                };
+                let mut ple = None;
                 for l in parts.layers {
-                    let input_norm = own(&l.input_norm)?;
-                    let post_norm = own(&l.post_norm)?;
+                    let (input_norm, post_norm) = if hc > 0 { (0, 0) } else { (own(&l.input_norm)?, own(&l.post_norm)?) };
+                    let hyper = match &l.hyper {
+                        Some(h) => Some((hc_dev(&h.attn, &mut perms)?, hc_dev(&h.mlp, &mut perms)?)),
+                        None => None,
+                    };
+                    if let Some(p) = &l.ple {
+                        let at = layers.len();
+                        ple = Some((at, proj(&p.key, width, hidden, false, &mut perms)?, proj(&p.value, hidden, hidden, false, &mut perms)?));
+                    }
                     let attn = match &l.attn {
                         Attn::Gqa(g) => {
                             if nh == 0 || nkv == 0 || nh % nkv != 0 || hd == 0 || hd > 256 || nh / nkv > 32 {
@@ -1018,15 +1083,19 @@ mod imp {
                             MlpDev::Moe { router: own(&p.gate)?, shared, shared_gate }
                         }
                     };
-                    layers.push(LayerDev { input_norm, post_norm, attn, mlp });
+                    layers.push(LayerDev { input_norm, post_norm, attn, mlp, hyper });
                 }
                 let vocab = cfg.vocab;
                 let head = proj(parts.head, vocab, hidden, false, &mut perms)?;
-                let final_norm = own(parts.norm)?;
+                let (final_norm, out_hc) = match parts.streams.as_deref() {
+                    Some(st) if hc > 0 => (0, Some(hc_dev(&st.out, &mut perms)?)),
+                    _ => (own(parts.norm)?, None),
+                };
 
                 // One arena for every activation buffer.
                 let (qw, kd, qd) = (nh * stride, nkv * hd, nh * hd);
-                let scratch_n = [hidden, qd, vd, max_inter, conv_dim].into_iter().max().unwrap_or(hidden);
+                let hw = if hc > 0 { width } else { 1 };
+                let scratch_n = [hidden, qd, vd, max_inter, conv_dim, hw, hc_low + hc].into_iter().max().unwrap_or(hidden);
                 let sizes = [
                     hidden,               // x
                     hidden,               // normed
@@ -1051,11 +1120,19 @@ mod imp {
                     hidden * (top_k + 1), // ys
                     12 * (top_k + 1),     // ptrs: 6m u64
                     64.max(top_k + 1),    // wts
+                    hw,                   // hx
+                    hw,                   // hn
+                    (hc_low + hc).max(1), // hm
+                    hw,                   // hmix
+                    if hc > 0 { hidden } else { 1 }, // pemb
+                    hw,                   // pk
+                    if hc > 0 { hidden } else { 1 }, // pv
+                    hw,                   // padd
                 ];
                 let total: usize = sizes.iter().map(|&n| align(n)).sum();
                 let arena = crate::gpu::alloc(total * 4)?;
                 let mut at = 0usize;
-                let mut off = [0u64; 23];
+                let mut off = [0u64; 31];
                 for (i, &n) in sizes.iter().enumerate() {
                     off[i] = arena + (at * 4) as u64;
                     at += align(n);
@@ -1084,10 +1161,20 @@ mod imp {
                     ys: off[20],
                     ptrs: off[21],
                     wts: off[22],
+                    hx: off[23],
+                    hn: off[24],
+                    hm: off[25],
+                    hmix: off[26],
+                    pemb: off[27],
+                    pk: off[28],
+                    pv: off[29],
+                    padd: off[30],
                 };
                 let in_cs = align(hidden);
                 let in_y = in_cs + align(cfg.rotary_dim.max(2));
-                let pin_in = match Pinned::new(in_y + top_k.max(1) * hidden) {
+                let in_pemb = in_y + align(top_k.max(1) * hidden);
+                let in_padd = in_pemb + align(hidden);
+                let pin_in = match Pinned::new(in_padd + hw) {
                     Some(p) => p,
                     None => {
                         crate::gpu::free_ptr(arena);
@@ -1097,7 +1184,10 @@ mod imp {
                 let out_rl = align(kv_at.max(1));
                 let out_normed = out_rl + align(3 * n_experts.max(1));
                 let out_logits = out_normed + align(hidden);
-                let pin_out = match Pinned::new(out_logits + vocab) {
+                let out_hx = out_logits + align(vocab);
+                let out_pk = out_hx + align(hw);
+                let out_pv = out_pk + align(hw);
+                let pin_out = match Pinned::new(out_pv + hidden) {
                     Some(p) => p,
                     None => {
                         crate::gpu::free_ptr(arena);
@@ -1139,6 +1229,15 @@ mod imp {
                     state_len: nvh * dk * dv,
                     taps,
                     gdn,
+                    hc,
+                    hc_low,
+                    out_hc,
+                    ple,
+                    in_pemb,
+                    in_padd,
+                    out_hx,
+                    out_pk,
+                    out_pv,
                 })
             })();
             match built {
@@ -1197,7 +1296,7 @@ mod imp {
             token: u32,
             experts: &mut dyn ExpertSource,
         ) -> Option<Vec<f32>> {
-            let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache } = parts;
+            let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache, mut streams } = parts;
             let Engine {
                 layers,
                 head,
@@ -1217,8 +1316,20 @@ mod imp {
                 rope_half,
                 conv_dim,
                 taps,
+                hc,
+                hc_low,
+                out_hc,
+                ple,
+                in_pemb,
+                in_padd,
+                out_hx,
+                out_pk,
+                out_pv,
                 ..
             } = self;
+            let (hcn, low) = (*hc, *hc_low);
+            let (in_pemb, in_padd, out_hx, out_pk, out_pv) = (*in_pemb, *in_padd, *out_hx, *out_pk, *out_pv);
+            let width = hcn.max(1) * (*hidden);
             let (b, hidden, vocab, half, conv_dim, taps) = (*b, *hidden, *vocab, *rope_half, *conv_dim, *taps);
             let max_m = *max_m;
             let (in_cs, in_y, out_rl, out_normed, out_logits) = (*in_cs, *in_y, *out_rl, *out_normed, *out_logits);
@@ -1255,6 +1366,19 @@ mod imp {
 
             embed.row_into(t, hidden, &mut pin_in.as_mut_slice()[..hidden]);
             let mut ok = dev::h2d(b.x, pin_in, 0, hidden);
+            // Streams start as copies of the embedding.
+            for s in 0..hcn {
+                ok = ok && dev::h2d(b.hx + (s * hidden * 4) as u64, pin_in, 0, hidden);
+            }
+            // The n-gram block's embedding depends only on the tokens: look it up
+            // now, so its upload is queued with the rest.
+            if let (Some(_), Some(st)) = (ple.as_ref(), streams.as_deref()) {
+                let at = ple.as_ref().map(|p| p.0).unwrap_or(0);
+                let (Some(block), Some(table)) = (mlayers[at].ple.as_ref(), st.table.as_ref()) else { return None };
+                let emb = block.embed(table, st.prev, token).ok()?;
+                pin_in.as_mut_slice()[in_pemb..in_pemb + hidden].copy_from_slice(&emb);
+                ok = ok && dev::h2d(b.pemb, pin_in, in_pemb, hidden);
+            }
             if let (Some(p), true) = (pos, half > 0) {
                 let rd = 2 * half;
                 let tab = &mut pin_in.as_mut_slice()[in_cs..in_cs + rd];
@@ -1283,13 +1407,56 @@ mod imp {
                     && dev::gemv(d.down, hidden, inter, b.h, out, scratch)
             };
 
-            let hinting = experts.wants_hints();
+            // A connection's prepare: the streams, normed per stream, mixed down
+            // to the block's input in `normed`; `zero` (the accumulator the
+            // block adds into) is cleared. Leaves the inject coefficients at
+            // `hm + low`.
+            let hc_pre = |c: &HcDev, zero: u64| -> bool {
+                let mut ok = true;
+                for s in 0..hcn {
+                    let o = (s * hidden * 4) as u64;
+                    ok = ok && dev::rmsnorm(b.hx + o, b.hn + o, c.norm + o, hidden, 1, hidden, eps);
+                }
+                ok && dev::gemv(c.down, c.rows, width, b.hn, b.hm, scratch)
+                    && dev::hc_mid(b.hm, low, hcn)
+                    && dev::gemv(c.up, width, low, b.hm, b.hmix, scratch)
+                    && dev::hc_mix(b.hn, b.hmix, b.normed, zero, hcn, hidden)
+            };
+            let hc_post = || dev::hc_inject(b.hx, b.x, b.hm + (low * 4) as u64, hcn, hidden);
+
+            // The router lookahead reads the plain residual; streams have none.
+            let hinting = experts.wants_hints() && hcn == 0;
             let nl = layers.len();
             let mut mk = Marks::new(super::prof_on());
             for i in 0..nl {
                 let ld = &layers[i];
                 let m_attn = mk.start();
-                let mut ok = dev::rmsnorm(b.x, b.normed, ld.input_norm, hidden, 1, hidden, eps);
+                // The n-gram block: projections on the card, the per-stream gate
+                // and dilated conv on the host (one readback), the sum added back.
+                if let (Some((at, pk_w, pv_w)), Some(st)) = (ple.as_ref(), streams.as_deref_mut()) {
+                    if *at == i {
+                        let block = mlayers[i].ple.as_ref()?;
+                        if !(dev::gemv(*pk_w, width, hidden, b.pemb, b.pk, scratch)
+                            && dev::gemv(*pv_w, hidden, hidden, b.pemb, b.pv, scratch)
+                            && dev::d2h(pin_out, out_hx, b.hx, width)
+                            && dev::d2h(pin_out, out_pk, b.pk, width)
+                            && dev::d2h(pin_out, out_pv, b.pv, hidden)
+                            && dev::sync())
+                        {
+                            return None;
+                        }
+                        let po = pin_out.as_slice();
+                        let add = block.mix(&po[out_pk..out_pk + width], &po[out_pv..out_pv + hidden], &po[out_hx..out_hx + width], &mut st.ple_state);
+                        pin_in.as_mut_slice()[in_padd..in_padd + width].copy_from_slice(&add);
+                        if !(dev::h2d(b.padd, pin_in, in_padd, width) && dev::axpy(b.hx, b.padd, 1.0, width)) {
+                            return None;
+                        }
+                    }
+                }
+                let mut ok = match &ld.hyper {
+                    Some((ca, _)) => hc_pre(ca, b.x),
+                    None => dev::rmsnorm(b.x, b.normed, ld.input_norm, hidden, 1, hidden, eps),
+                };
                 match &ld.attn {
                     AttnDev::Gqa(g) => {
                         let c = &cache.layers[i];
@@ -1370,11 +1537,11 @@ mod imp {
                             && if split {
                                 FAST[2].fetch_add(1, Relaxed);
                                 dev::gdn_step2(b.mixed, ba, hidden, g.a_log, g.dt_bias, g.state, b.gdn, nkh, dk, nvh, dv)
-                                    && dev::gated_norm(b.gdn, b.z, g.norm, nvh, dv, eps)
+                                    && dev::gated_norm_ex(b.gdn, b.z, g.norm, nvh, dv, eps, cfg.lin_gate_sigmoid)
                             } else {
-                                dev::gdn_step(
+                                dev::gdn_step_ex(
                                     b.mixed, b.z, b.b, b.a, g.a_log, g.dt_bias, g.norm, g.state, b.gdn, nkh, dk,
-                                    nvh, dv, eps,
+                                    nvh, dv, eps, cfg.lin_gate_sigmoid, false,
                                 )
                             };
                         mk.stop(CAT_GDN_STEP, m);
@@ -1384,6 +1551,9 @@ mod imp {
                             && dev::axpy(b.x, b.y, 1.0, hidden);
                         mk.stop(CAT_GDN_OUT, m);
                     }
+                }
+                if ok && ld.hyper.is_some() {
+                    ok = hc_post();
                 }
                 if !ok {
                     return None;
@@ -1434,7 +1604,10 @@ mod imp {
                     }
                 }
 
-                let mut ok = dev::rmsnorm(b.x, b.normed, ld.post_norm, hidden, 1, hidden, eps);
+                let mut ok = match &ld.hyper {
+                    Some((_, cm)) => hc_pre(cm, b.x),
+                    None => dev::rmsnorm(b.x, b.normed, ld.post_norm, hidden, 1, hidden, eps),
+                };
                 match (&ld.mlp, &mlayers[i].mlp) {
                     (MlpDev::Dense(d), _) => {
                         ok = ok && dense(d, b.normed, b.y) && dev::axpy(b.x, b.y, 1.0, hidden);
@@ -1521,7 +1694,9 @@ mod imp {
                         // `begin_layer` makes everything look resident. Not in
                         // the chunked path, whose slots are reused within the layer.
                         let deferred_in = crate::defer::take(i);
-                        let (late_ids, late_w) = if wanted.len() > room {
+                        // Deferral moves a layer's experts into the next layer;
+                        // a stream model injects each layer's output first.
+                        let (late_ids, late_w) = if wanted.len() > room || hcn > 0 {
                             (Vec::new(), Vec::new())
                         } else {
                             moe::deferred_of(i, &(sel.clone(), w.clone()), experts)
@@ -1687,14 +1862,19 @@ mod imp {
                     }
                     _ => return None,
                 }
+                if ok && ld.hyper.is_some() {
+                    ok = hc_post();
+                }
                 if !ok {
                     return None;
                 }
             }
 
             let m_head = mk.start();
-            let ok = dev::rmsnorm(b.x, b.normed, *final_norm, hidden, 1, hidden, eps)
-                && dev::gemv(*head, vocab, hidden, b.normed, b.logits, scratch);
+            let ok = match out_hc.as_ref() {
+                Some(c) => hc_pre(c, 0),
+                None => dev::rmsnorm(b.x, b.normed, *final_norm, hidden, 1, hidden, eps),
+            } && dev::gemv(*head, vocab, hidden, b.normed, b.logits, scratch);
             mk.stop(CAT_HEAD, m_head);
             let ok = ok && dev::d2h(pin_out, out_logits, b.logits, vocab);
             let t0 = std::time::Instant::now();

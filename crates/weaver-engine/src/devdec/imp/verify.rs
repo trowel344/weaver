@@ -567,7 +567,11 @@ pub fn run(
     if crate::defer::rank_cut().is_some() {
         return None;
     }
-    let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache } = parts;
+    let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache, streams: _ } = parts;
+    // Multi-row verify has no stream residual and gates the GDN with silu.
+    if mlayers.iter().any(|l| l.hyper.is_some()) || cfg.lin_gate_sigmoid {
+        return None;
+    }
     let hidden = eng.hidden;
     let n = match input {
         Input::Tokens(t) => t.len(),

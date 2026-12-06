@@ -513,6 +513,42 @@ pub enum GdnBa {
 }
 
 /// Per value head: RMSNorm * weight * silu(z), in place on `o`.
+/// [`gated_norm`] with the gate explicit: `sig` is `norm(o) * sigmoid(z)`.
+pub fn gated_norm_ex(o: u64, z: u64, w: u64, nvh: usize, dv: usize, eps: f32, sig: bool) -> bool {
+    unsafe { wg_d_gated_norm_ex(f(o), f(z), f(w), nvh as i32, dv as i32, eps, sig as i32) == 0 }
+}
+
+/// The fused GatedDeltaNet decode step with its gate (`sig`: sigmoid, else
+/// silu) and head order (`tiled`: llama.cpp's, else HF's) explicit.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_ex(
+    mixed: u64, z: u64, b: u64, a: u64, a_log: u64, dt_bias: u64, normw: u64, state: u64, out: u64, nkh: usize,
+    dk: usize, nvh: usize, dv: usize, eps: f32, sig: bool, tiled: bool,
+) -> bool {
+    unsafe {
+        wg_d_gdn_step_ex(
+            f(mixed), f(z), f(b), f(a), f(a_log), f(dt_bias), f(normw), f(state) as *mut f32, f(out) as *mut f32,
+            nkh as i32, dk as i32, nvh as i32, dv as i32, eps, sig as i32, tiled as i32,
+        ) == 0
+    }
+}
+
+/// Hyper-connection mid activation: `m[:low] = silu(m[:low] / hc)`.
+pub fn hc_mid(m: u64, low: usize, hc: usize) -> bool {
+    unsafe { wg_d_hc_mid(f(m) as *mut f32, low as i32, hc as i32) == 0 }
+}
+
+/// `branch = mean_s hn[s] * sigmoid(mix[s])`; `zero` (0: none) is cleared.
+pub fn hc_mix(hn: u64, mix: u64, branch: u64, zero: u64, hc: usize, h: usize) -> bool {
+    let z = if zero == 0 { std::ptr::null_mut() } else { f(zero) as *mut f32 };
+    unsafe { wg_d_hc_mix(f(hn), f(mix), f(branch) as *mut f32, z, hc as i32, h as i32) == 0 }
+}
+
+/// `hx[s] += 2 sigmoid(coef[s] / hc) * y` for every stream.
+pub fn hc_inject(hx: u64, y: u64, coef: u64, hc: usize, h: usize) -> bool {
+    unsafe { wg_d_hc_inject(f(hx) as *mut f32, f(y), f(coef), hc as i32, h as i32) == 0 }
+}
+
 pub fn gated_norm(o: u64, z: u64, w: u64, nvh: usize, dv: usize, eps: f32) -> bool {
     unsafe { wg_d_gated_norm(f(o), f(z), f(w), nvh as i32, dv as i32, eps) == 0 }
 }

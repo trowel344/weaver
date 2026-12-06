@@ -193,7 +193,8 @@ impl ArchConfig {
         // A qwen4exp GGUF import wrote its config.json before the engine read
         // these keys; its GGUF header has them.
         if c.hc == 0 {
-            if let Ok(Some(q)) = crate::qwen4::Config::from_dir(dir.as_ref()) {
+            let src = crate::qwen4::source_dir(dir.as_ref());
+            if let Some(Ok(Some(q))) = src.as_deref().map(crate::qwen4::Config::from_dir) {
                 c.hc = q.hc;
                 c.hc_low = q.hc_low;
                 // Its config.json predates `output_gate_type`, and the GGUF

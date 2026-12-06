@@ -370,6 +370,15 @@ extern "C" {
         dv: i32,
     ) -> i32;
     pub(crate) fn wg_d_gated_norm(o: *mut f32, z: *const f32, w: *const f32, nvh: i32, dv: i32, eps: f32) -> i32;
+    pub(crate) fn wg_d_gated_norm_ex(o: *mut f32, z: *const f32, w: *const f32, nvh: i32, dv: i32, eps: f32, sig: i32) -> i32;
+    pub(crate) fn wg_d_gdn_step_ex(
+        mixed: *const f32, z: *const f32, b: *const f32, a: *const f32, a_log: *const f32, dt_bias: *const f32,
+        normw: *const f32, state: *mut f32, out: *mut f32, nkh: i32, dk: i32, nvh: i32, dv: i32, eps: f32, sig: i32,
+        tiled: i32,
+    ) -> i32;
+    pub(crate) fn wg_d_hc_mid(m: *mut f32, low: i32, hc: i32) -> i32;
+    pub(crate) fn wg_d_hc_mix(hn: *const f32, mix: *const f32, branch: *mut f32, zero: *mut f32, hc: i32, h: i32) -> i32;
+    pub(crate) fn wg_d_hc_inject(hx: *mut f32, y: *const f32, coef: *const f32, hc: i32, h: i32) -> i32;
     pub(crate) fn wg_prof_mark(i: i32) -> i32;
     pub(crate) fn wg_prof_between(a: i32, b: i32) -> f32;
     /// Rotate a device query for an 8-bit cache (`attn::rotate_q_i8`).

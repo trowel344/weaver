@@ -100,6 +100,7 @@ impl Streams {
         if let Some(l) = cfg.ple_layer {
             // The n-gram geometry (hash multipliers, per-head primes, offsets)
             // is metadata of the GGUF that carries the table.
+            let dir = &crate::qwen4::source_dir(dir).unwrap_or_else(|| dir.to_path_buf());
             let q = crate::qwen4::Config::from_dir(dir)
                 .map_err(bad)?
                 .ok_or_else(|| bad(format!("{}: n-gram embeddings need the qwen4exp GGUF metadata", dir.display())))?;
@@ -863,6 +864,20 @@ impl Model {
                     }
                 }
             }
+            if let Some(hy) = &l.hyper {
+                for c in [&hy.attn, &hy.mlp] {
+                    proj(&c.down);
+                    proj(&c.up);
+                }
+            }
+            if let Some(p) = &l.ple {
+                proj(&p.key);
+                proj(&p.value);
+            }
+        }
+        if let Some(s) = &self.streams {
+            proj(&s.out.down);
+            proj(&s.out.up);
         }
         n.get()
     }
@@ -1006,6 +1021,50 @@ impl Model {
                 }
             }
         }
+        }
+        // Hyper-connection and n-gram projections. Measured on Qwen4 (400 decode
+        // tokens, teacher-forced): the mix-in/inject matrix takes 4 bits for free
+        // (NLL 1.608 vs 1.634 all-bf16), the `up` matrix does not (2.30 with it at
+        // 4 bits: its output is a per-element sigmoid gate on every block's
+        // input). So `up` stays at full width by default. `WEAVER_HC_BITS`:
+        // `4` both at 4 bits, `16` both full, `d16` only `down` full.
+        let hc_bits = std::env::var("WEAVER_HC_BITS").unwrap_or_default();
+        let (down_q4, up_q4) = match hc_bits.as_str() {
+            "16" => (false, false),
+            "d16" => (false, true),
+            "4" => (true, true),
+            _ => (true, false),
+        };
+        let width = self.cfg.hc * hidden;
+        let wide = |w: &W| match w {
+            W::F32(v) => crate::gpu::upload_bf16(v),
+            W::Bf16(v) => crate::gpu::upload_bf16_raw(v),
+            W::Q4(q) => q.device().is_some(),
+        };
+        let conn = |c: &crate::blocks::hyper::Hyper| {
+            if down_q4 {
+                put(&c.down, c.low + c.inject, width);
+            } else if wide(&c.down) {
+                n.set(n.get() + 1);
+            }
+            if up_q4 {
+                put(&c.up, width, c.low);
+            } else if wide(&c.up) {
+                n.set(n.get() + 1);
+            }
+        };
+        for l in &self.layers {
+            if let Some(hy) = &l.hyper {
+                conn(&hy.attn);
+                conn(&hy.mlp);
+            }
+            if let Some(p) = &l.ple {
+                put(&p.key, width, hidden);
+                put(&p.value, hidden, hidden);
+            }
+        }
+        if let Some(st) = &self.streams {
+            conn(&st.out);
         }
         (n.get(), before)
     }
@@ -1428,6 +1487,7 @@ impl Model {
             head,
             norm: &self.norm,
             cache: &mut self.cache,
+            streams: self.streams.as_deref_mut(),
         };
         self.dev.prepare(parts)
     }
@@ -1650,6 +1710,7 @@ impl Model {
                 head,
                 norm: &self.norm,
                 cache: &mut self.cache,
+                streams: self.streams.as_deref_mut(),
             };
             if let Some(last) = self.dev.step(parts, tokens[0], experts) {
                 return ForwardOut { rows: vec![last.clone()], last, exit: None, hidden: Vec::new() };
@@ -1933,6 +1994,25 @@ impl Model {
         let (h, eps) = (self.cfg.hidden, self.cfg.rms_eps);
         let hc = self.cfg.hc;
         let width = hc * h;
+        // One token: the device-resident step, with the streams on the card.
+        if n == 1 && !opts.all_logits && !opts.want_hidden && crate::devdec::enabled() {
+            let head = if self.lm_head.is_empty() { &self.embed } else { &self.lm_head };
+            let parts = crate::devdec::Parts {
+                cfg: &self.cfg,
+                layers: &self.layers,
+                embed: &self.embed,
+                head,
+                norm: &self.norm,
+                cache: &mut self.cache,
+                streams: self.streams.as_deref_mut(),
+            };
+            if let Some(last) = self.dev.step(parts, tokens[0], experts) {
+                if let Some(st) = self.streams.as_mut() {
+                    st.prev = [st.prev[1], tokens[0]];
+                }
+                return ForwardOut { rows: vec![last.clone()], last, exit: None, hidden: Vec::new() };
+            }
+        }
         self.dev.sync_host(&mut self.cache);
         self.dev.invalidate();
         let mut x = vec![0.0f32; n * width];
@@ -1947,7 +2027,7 @@ impl Model {
         let streams = self.streams.as_mut().expect("forward_streams without streams");
         let prev0 = streams.prev;
         let mut branch = vec![0.0f32; n * h];
-        let mut normed = vec![0.0f32; n * width];
+        let mut coefs = vec![0.0f32; n * hc];
         for i in 0..self.layers.len() {
             let layer = &self.layers[i];
             let hy = layer.hyper.as_ref().expect("a hyper-connection model's layer without connections");
@@ -1966,9 +2046,9 @@ impl Model {
             }
             for (conn, is_attn) in [(&hy.attn, true), (&hy.mlp, false)] {
                 for r in 0..n {
-                    let (b, nm) = conn.prepare(&x[r * width..(r + 1) * width], eps);
+                    let (b, c) = conn.prepare(&x[r * width..(r + 1) * width], eps);
                     branch[r * h..(r + 1) * h].copy_from_slice(&b);
-                    normed[r * width..(r + 1) * width].copy_from_slice(&nm);
+                    coefs[r * hc..(r + 1) * hc].copy_from_slice(&c);
                 }
                 let out = if is_attn {
                     layer.attn.forward(&self.cfg, &mut self.cache.layers[i], &branch, n)
@@ -1982,12 +2062,7 @@ impl Model {
                     }
                 };
                 for r in 0..n {
-                    conn.inject(
-                        &normed[r * width..(r + 1) * width],
-                        &out[r * h..(r + 1) * h],
-                        &mut x[r * width..(r + 1) * width],
-                        eps,
-                    );
+                    conn.inject(&coefs[r * hc..(r + 1) * hc], &out[r * h..(r + 1) * h], &mut x[r * width..(r + 1) * width]);
                 }
             }
         }
@@ -2253,6 +2328,7 @@ impl Model {
                 head,
                 norm: &self.norm,
                 cache: &mut self.cache,
+                streams: self.streams.as_deref_mut(),
             };
             if let Some((rows, hidden)) =
                 self.dev.verify_rows(parts, crate::devdec::VerifyInput::Tokens(tokens), true, experts)
@@ -2288,6 +2364,7 @@ impl Model {
             head,
             norm: &self.norm,
             cache: &mut self.cache,
+            streams: self.streams.as_deref_mut(),
         };
         self.dev.verify_rows(parts, crate::devdec::VerifyInput::Vecs(x), want_logits, experts)
     }
@@ -2313,6 +2390,7 @@ impl Model {
             head,
             norm: &self.norm,
             cache: &mut self.cache,
+            streams: self.streams.as_deref_mut(),
         };
         self.dev.verify_rows(parts, crate::devdec::VerifyInput::Cat { cat, fc }, want_logits, experts)
     }
@@ -2328,6 +2406,7 @@ impl Model {
             head: head.unwrap_or(own),
             norm: &self.norm,
             cache: &mut self.cache,
+            streams: self.streams.as_deref_mut(),
         };
         self.dev.prepare_with_verify(parts)
     }

@@ -344,19 +344,26 @@ pub fn load_hyper(sh: &Shards, cfg: &ArchConfig, q: &str, inject: bool) -> io::R
     let width = cfg.hc * cfg.hidden;
     let one = |s: &str| vec![format!("{q}.{s}")];
     let norm = sh.require(&one("hc_norm.weight"), "hc_norm")?;
-    let down = sh.require_proj(&one("input_mix_weight_down.weight"), "input_mix_weight_down")?;
-    let up = sh.require_proj(&one("input_mix_weight_up.weight"), "input_mix_weight_up")?;
     expect("hc_norm", norm.len(), width)?;
+    // Mix rows then inject rows, as one matrix (`blocks::hyper::Hyper::down`).
+    let mut down = sh.require(&one("input_mix_weight_down.weight"), "input_mix_weight_down")?;
     expect("input_mix_weight_down", down.len(), cfg.hc_low * width)?;
-    expect("input_mix_weight_up", up.len(), width * cfg.hc_low)?;
-    let inject = if inject {
-        let w = sh.require_proj(&one("block_inject_weight.weight"), "block_inject_weight")?;
+    if inject {
+        let w = sh.require(&one("block_inject_weight.weight"), "block_inject_weight")?;
         expect("block_inject_weight", w.len(), cfg.hc * width)?;
-        Some(w)
-    } else {
-        None
-    };
-    Ok(crate::blocks::hyper::Hyper { norm, down, inject, up, hc: cfg.hc, hidden: cfg.hidden, low: cfg.hc_low })
+        down.extend_from_slice(&w);
+    }
+    let up = sh.require_proj(&one("input_mix_weight_up.weight"), "input_mix_weight_up")?;
+    expect("input_mix_weight_up", up.len(), width * cfg.hc_low)?;
+    Ok(crate::blocks::hyper::Hyper {
+        norm,
+        down: W::load(down),
+        inject: if inject { cfg.hc } else { 0 },
+        up,
+        hc: cfg.hc,
+        hidden: cfg.hidden,
+        low: cfg.hc_low,
+    })
 }
 
 /// Layer `i`'s hashed n-gram block. The hash geometry comes from the table's

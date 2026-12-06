@@ -16,10 +16,12 @@ use crate::math::{self, W};
 pub struct Hyper {
     /// `hc * hidden`, one gamma per stream, already in multiplier form.
     pub norm: Vec<f32>,
-    /// `[low, hc * hidden]`.
+    /// `[low + inject, hc * hidden]`: the mix-in rows, then (for a block's
+    /// connection) the `hc` inject rows. One matrix because both read the same
+    /// normed streams, so one pass serves both (the file stores them fused).
     pub down: W,
-    /// `[hc, hc * hidden]`.
-    pub inject: Option<W>,
+    /// `hc` for a block's connection, 0 for the reduce before the head.
+    pub inject: usize,
     /// `[hc * hidden, low]`.
     pub up: W,
     pub hc: usize,
@@ -28,8 +30,8 @@ pub struct Hyper {
 }
 
 impl Hyper {
-    /// The branch input after reducing the streams, and the normed streams the
-    /// injection coefficient is computed from.
+    /// The block's input (the streams reduced to one row) and the `inject`
+    /// coefficients for writing its output back.
     pub fn prepare(&self, x: &[f32], eps: f32) -> (Vec<f32>, Vec<f32>) {
         let h = self.hidden;
         let hc = self.hc;
@@ -37,8 +39,9 @@ impl Hyper {
         for s in 0..hc {
             math::rmsnorm(&mut normed[s * h..(s + 1) * h], &self.norm[s * h..(s + 1) * h], eps);
         }
-        let mut mid = vec![0.0f32; self.low];
-        math::matvec_w(&self.down, self.low, hc * h, &normed, None, &mut mid);
+        let mut mid = vec![0.0f32; self.low + self.inject];
+        math::matvec_w(&self.down, self.low + self.inject, hc * h, &normed, None, &mut mid);
+        let coef = mid.split_off(self.low);
         for v in &mut mid {
             *v = math::silu(*v / hc as f32);
         }
@@ -53,18 +56,16 @@ impl Hyper {
         for v in &mut branch {
             *v /= hc as f32;
         }
-        (branch, normed)
+        (branch, coef)
     }
 
-    pub fn inject(&self, normed: &[f32], branch: &[f32], residual: &mut [f32], eps: f32) {
+    /// Add the block's output `branch` into every stream, weighted
+    /// `2 sigmoid(coef[s] / hc)`.
+    pub fn inject(&self, coef: &[f32], branch: &[f32], residual: &mut [f32]) {
         let (h, hc) = (self.hidden, self.hc);
-        let mut coef = vec![0.0f32; hc];
-        if let Some(w) = &self.inject {
-            math::matvec_w(w, hc, hc * h, normed, None, &mut coef);
-        }
-        let _ = eps;
         for s in 0..hc {
-            let weight = 2.0 * math::sigmoid(coef[s] / hc as f32);
+            let c = coef.get(s).copied().unwrap_or(0.0);
+            let weight = 2.0 * math::sigmoid(c / hc as f32);
             for i in 0..h {
                 residual[s * h + i] += weight * branch[i];
             }
@@ -75,4 +76,3 @@ impl Hyper {
         self.prepare(x, eps).0
     }
 }
-

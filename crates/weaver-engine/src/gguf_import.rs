@@ -343,6 +343,12 @@ fn config_json(g: &Gguf, arch: &str) -> Result<String, String> {
         t.raw("rope_scaling", s);
     }
 
+    if arch == "qwen4exp" {
+        for (k, v) in crate::qwen4::hf_config_extras(g)? {
+            t.raw(k, v);
+        }
+    }
+
     // The full-attention `q_proj` doubles in width when it carries an output gate.
     let q_out = (0..n_block).find_map(|i| g.tensor(&format!("blk.{i}.attn_q.weight"))).and_then(|t| t.dims.get(1).copied());
     if q_out.is_some_and(|q| q as usize == 2 * n_heads * head_dim) {

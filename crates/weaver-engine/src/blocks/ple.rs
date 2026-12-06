@@ -52,20 +52,12 @@ impl PleState {
 }
 
 impl Ple {
-    pub fn forward(
-        &self,
-        g: &Gguf,
-        residual: &[f32],
-        prev: [u32; 2],
-        token: u32,
-        state: &mut PleState,
-    ) -> Result<Vec<f32>, String> {
+    /// The token's n-gram embedding: `hidden` values from the table's rows.
+    pub fn embed(&self, g: &Gguf, prev: [u32; 2], token: u32) -> Result<Vec<f32>, String> {
         let cfg = &self.spec;
         let h = cfg.hidden;
-        let hc = cfg.hc;
-        let width = hc * h;
         let hashes = ngram_hashes(cfg, prev, token);
-        let mut emb = Vec::with_capacity(cfg.hidden);
+        let mut emb = Vec::with_capacity(h);
         for id in hashes {
             let row = g
                 .read_f32_range(
@@ -79,9 +71,28 @@ impl Ple {
         if emb.len() != h {
             return Err(format!("PLE lookup produced {} values, want {h}", emb.len()));
         }
+        Ok(emb)
+    }
 
+    /// The two projections of the embedding: a key per stream (`hc * hidden`)
+    /// and one value (`hidden`).
+    pub fn project(&self, emb: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let (h, width) = (self.spec.hidden, self.spec.hc * self.spec.hidden);
         let mut key = vec![0.0f32; width];
-        math::matvec_w(&self.key, width, h, &emb, None, &mut key);
+        math::matvec_w(&self.key, width, h, emb, None, &mut key);
+        let mut value = vec![0.0f32; h];
+        math::matvec_w(&self.value, h, h, emb, None, &mut value);
+        (key, value)
+    }
+
+    /// What the block adds to the streams, from the projections and the
+    /// streams themselves; advances the convolution's history.
+    pub fn mix(&self, key: &[f32], value: &[f32], residual: &[f32], state: &mut PleState) -> Vec<f32> {
+        let cfg = &self.spec;
+        let h = cfg.hidden;
+        let hc = cfg.hc;
+        let width = hc * h;
+        let mut key = key.to_vec();
         for s in 0..hc {
             math::rmsnorm(&mut key[s * h..(s + 1) * h], &self.norm_key[s * h..(s + 1) * h], cfg.eps);
         }
@@ -101,8 +112,6 @@ impl Ple {
             gate[s] = math::sigmoid(x.abs().max(1e-6).sqrt() * x.signum());
         }
 
-        let mut value = vec![0.0f32; h];
-        math::matvec_w(&self.value, h, h, &emb, None, &mut value);
         let mut gated = vec![0.0f32; width];
         for s in 0..hc {
             for i in 0..h {
@@ -148,7 +157,21 @@ impl Ple {
         for i in 0..width {
             gated[i] += conv[i];
         }
-        Ok(gated)
+        gated
+    }
+
+    /// The whole block on the host.
+    pub fn forward(
+        &self,
+        g: &Gguf,
+        residual: &[f32],
+        prev: [u32; 2],
+        token: u32,
+        state: &mut PleState,
+    ) -> Result<Vec<f32>, String> {
+        let emb = self.embed(g, prev, token)?;
+        let (key, value) = self.project(&emb);
+        Ok(self.mix(&key, &value, residual, state))
     }
 }
 

@@ -63,6 +63,17 @@ pub fn gguf_path(dir: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
+/// The directory holding a checkpoint's GGUF: `dir` itself, or for a packed
+/// import (`<model>/dense` beside `<model>/.source`) the source directory.
+pub fn source_dir(dir: &Path) -> Option<PathBuf> {
+    let mut c = vec![dir.to_path_buf(), dir.join(".source")];
+    if let Some(p) = dir.parent() {
+        c.push(p.join(".source"));
+        c.push(p.to_path_buf());
+    }
+    c.into_iter().find(|d| gguf_path(d).is_some())
+}
+
 /// Every `*.gguf` in `dir`, with the canonical `model.gguf` first. A Qwen4
 /// build is split into the model and the 20.5B-parameter n-gram table; the
 /// table is published as a second file (`ngram/*.gguf`) and is not optional.
@@ -342,6 +353,62 @@ fn marr_bool(g: &Gguf, name: &str) -> Option<Vec<bool>> {
     })
 }
 
+/// `true` per layer for a GatedDeltaNet block.
+fn linear_layers(g: &Gguf, n_layers: usize) -> Result<Vec<bool>, String> {
+    let interval = mu(g, &key("full_attention_interval")).unwrap_or(4).max(1);
+    let linear: Vec<bool> = match marr_bool(g, &key("attention.recurrent_layers")) {
+        Some(mut a) => {
+            a.truncate(n_layers);
+            a
+        }
+        None => (0..n_layers).map(|i| (i + 1) % interval != 0).collect(),
+    };
+    if linear.len() != n_layers {
+        return Err(format!("recurrent_layers has {} entries, want {n_layers}", linear.len()));
+    }
+    Ok(linear)
+}
+
+/// Tokens pooled per indexer block, read at the first full-attention layer.
+fn indexer_ratio(g: &Gguf, linear: &[bool]) -> usize {
+    let compress = marr_u64(g, &key("attention.compress_ratios")).unwrap_or_default();
+    linear
+        .iter()
+        .enumerate()
+        .find(|(_, l)| !**l)
+        .and_then(|(i, _)| compress.get(i).copied())
+        .filter(|r| *r > 0)
+        .unwrap_or(4) as usize
+}
+
+/// The 0-based layer that adds the n-gram embeddings.
+fn ple_layer(g: &Gguf) -> usize {
+    marr_i64(g, &key("ple.layers")).and_then(|v| v.first().copied()).unwrap_or(0).max(0) as usize
+}
+
+/// The HF `config.json` keys this GGUF's header implies beyond the ones every
+/// hybrid model has, as `(key, json value)`: hyper-connections, the indexer,
+/// the n-gram layer (1-based, as the reference counts it) and the
+/// GatedDeltaNet's sigmoid output gate. The import writes them so a packed
+/// checkpoint describes itself without the GGUF.
+pub fn hf_config_extras(g: &Gguf) -> Result<Vec<(&'static str, String)>, String> {
+    let n_block = mu(g, &key("block_count")).ok_or("no block_count")?;
+    let n_layers = n_block - mu(g, &key("nextn_predict_layers")).unwrap_or(0);
+    let linear = linear_layers(g, n_layers)?;
+    let mut v = vec![
+        ("hc_count", mu(g, &key("hyper_connection.count")).ok_or("no hyper_connection.count")?.to_string()),
+        ("hc_lowrank", mu(g, &key("hyper_connection.low_rank")).ok_or("no hyper_connection.low_rank")?.to_string()),
+        ("ple_layer_ids", format!("[{}]", ple_layer(g) + 1)),
+        ("output_gate_type", "\"sigmoid\"".to_string()),
+        ("indexer_budget", mu(g, &key("attention.indexer.top_k")).unwrap_or(2048).to_string()),
+        ("indexer_n_heads", mu(g, &key("attention.indexer.head_count")).unwrap_or(1).to_string()),
+        ("indexer_head_dim", mu(g, &key("attention.indexer.key_length")).unwrap_or(128).to_string()),
+        ("compress_ratio", indexer_ratio(g, &linear).to_string()),
+    ];
+    v.retain(|(_, x)| !x.is_empty());
+    Ok(v)
+}
+
 fn parse_config(g: &Gguf, ple: Option<&Gguf>) -> Result<Config, String> {
     let hidden = mu(g, &key("embedding_length")).ok_or("no embedding_length")?;
     let block_count = mu(g, &key("block_count")).ok_or("no block_count")?;
@@ -357,17 +424,7 @@ fn parse_config(g: &Gguf, ple: Option<&Gguf>) -> Result<Config, String> {
     let eps = mf(g, &key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
     let max_ctx = mu(g, &key("context_length")).unwrap_or(4096);
 
-    let interval = mu(g, &key("full_attention_interval")).unwrap_or(4).max(1);
-    let linear: Vec<bool> = match marr_bool(g, &key("attention.recurrent_layers")) {
-        Some(mut a) => {
-            a.truncate(n_layers);
-            a
-        }
-        None => (0..n_layers).map(|i| (i + 1) % interval != 0).collect(),
-    };
-    if linear.len() != n_layers {
-        return Err(format!("recurrent_layers has {} entries, want {n_layers}", linear.len()));
-    }
+    let linear = linear_layers(g, n_layers)?;
 
     let lin_k_heads = mu(g, &key("ssm.group_count")).ok_or("no ssm.group_count")?;
     let lin_v_heads = mu(g, &key("ssm.time_step_rank")).ok_or("no ssm.time_step_rank")?;
@@ -390,14 +447,7 @@ fn parse_config(g: &Gguf, ple: Option<&Gguf>) -> Result<Config, String> {
     let indexer_budget = mu(g, &key("attention.indexer.top_k")).unwrap_or(2048);
     let indexer_heads = mu(g, &key("attention.indexer.head_count")).unwrap_or(1);
     let indexer_dim = mu(g, &key("attention.indexer.key_length")).unwrap_or(128);
-    let compress = marr_u64(g, &key("attention.compress_ratios")).unwrap_or_default();
-    let indexer_ratio = linear
-        .iter()
-        .enumerate()
-        .find(|(_, l)| !**l)
-        .and_then(|(i, _)| compress.get(i).copied())
-        .filter(|r| *r > 0)
-        .unwrap_or(4) as usize;
+    let indexer_ratio = indexer_ratio(g, &linear);
     let indexer_kv_heads = g
         .tensor(&format!("blk.{}.indexer.k_proj.weight", 0))
         .and_then(|t| t.dims.last().copied())
@@ -411,10 +461,7 @@ fn parse_config(g: &Gguf, ple: Option<&Gguf>) -> Result<Config, String> {
         .or_else(|| marr(g, "tokenizer.ggml.tokens").map(|a| a.len()))
         .ok_or("cannot tell the vocabulary size")?;
 
-    let ple_layer = marr_i64(g, &key("ple.layers"))
-        .and_then(|v| v.first().copied())
-        .unwrap_or(0)
-        .max(0) as usize;
+    let ple_layer = ple_layer(g);
     let ple_dim = g
         .tensor("per_layer_token_embd.weight")
         .or_else(|| ple.and_then(|p| p.tensor("per_layer_token_embd.weight")))
@@ -668,15 +715,14 @@ fn load_hyper(
     }
     let full = read_f32(g, down)?;
     let inject_first = std::env::var("WEAVER_QWEN4_INJECT_FIRST").is_ok_and(|v| v == "1");
-    let (down_part, inject_part) = if inject && inject_first {
+    // Kept fused, mix rows first (`blocks::hyper::Hyper::down`).
+    let fused: Vec<f32> = if inject && inject_first {
         let split = cfg.hc * cols;
-        (&full[split..], Some(&full[..split]))
+        full[split..].iter().chain(&full[..split]).copied().collect()
     } else {
-        let split = cfg.hc_low * cols;
-        (&full[..split], inject.then(|| &full[split..]))
+        full
     };
-    let down_w = to_dense(down_part, down_part.len() / want_cols, want_cols);
-    let inject_w = inject_part.map(|v| to_dense(v, v.len() / width, width));
+    let down_w = to_dense(&fused, want_rows, want_cols);
     let (urows, ucols) = dims2(g, up)?;
     if urows != width || ucols != cfg.hc_low {
         return Err(format!("{up}: dims [{ucols}, {urows}], want [{} , {width}]", cfg.hc_low));
@@ -685,7 +731,7 @@ fn load_hyper(
     Ok(Hyper {
         norm,
         down: down_w,
-        inject: inject_w,
+        inject: if inject { cfg.hc } else { 0 },
         up,
         hc: cfg.hc,
         hidden: cfg.hidden,
@@ -2961,7 +3007,7 @@ impl Qwen4 {
 
             let layer = &mut self.layers[b];
             let now = std::time::Instant::now();
-            let (branch, normed) = layer.attn_hc.prepare(&residual, self.cfg.eps);
+            let (branch, coef) = layer.attn_hc.prepare(&residual, self.cfg.eps);
             t[2] += now.elapsed().as_secs_f64() * 1e3;
             let now = std::time::Instant::now();
             let out = layer.attn.forward(&self.cfg, &branch, self.pos, self.cap)?;
@@ -2971,11 +3017,11 @@ impl Qwen4 {
                 Attn::Full(_) => t[8] += dt,
             }
             let now = std::time::Instant::now();
-            layer.attn_hc.inject(&normed, &out, &mut residual, self.cfg.eps);
+            layer.attn_hc.inject(&coef, &out, &mut residual);
             t[4] += now.elapsed().as_secs_f64() * 1e3;
 
             let now = std::time::Instant::now();
-            let (branch, normed) = layer.mlp_hc.prepare(&residual, self.cfg.eps);
+            let (branch, coef) = layer.mlp_hc.prepare(&residual, self.cfg.eps);
             t[5] += now.elapsed().as_secs_f64() * 1e3;
             let now = std::time::Instant::now();
             let out = layer
@@ -2983,7 +3029,7 @@ impl Qwen4 {
                 .forward(b, &self.g, &self.cfg, &branch, pack, &mut self.moe_gpu)?;
             t[6] += now.elapsed().as_secs_f64() * 1e3;
             let now = std::time::Instant::now();
-            layer.mlp_hc.inject(&normed, &out, &mut residual, self.cfg.eps);
+            layer.mlp_hc.inject(&coef, &out, &mut residual);
             t[7] += now.elapsed().as_secs_f64() * 1e3;
         }
 
@@ -3125,15 +3171,17 @@ mod tests {
         let h = 2;
         let low = 2;
         let norm = vec![1.0f32; hc * h];
-        let down = W::F32(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]); // low x (hc*h)
+        // (low + hc) x (hc*h): two mix rows, then two all-zero inject rows.
+        let mut fused = vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        fused.extend([0.0; 8]);
+        let down = W::F32(fused);
         let up = W::F32(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]); // (hc*h) x low
-        let inject = W::F32(vec![0.0; 8]); // hc x (hc*h)
-        let hy = Hyper { norm, down, inject: Some(inject), up, hc, hidden: h, low };
+        let hy = Hyper { norm, down, inject: hc, up, hc, hidden: h, low };
         let x = vec![1.0, 0.0, 0.0, 1.0];
-        let (branch, normed) = hy.prepare(&x, 1e-6);
+        let (branch, coef) = hy.prepare(&x, 1e-6);
         assert!(branch[0] > 0.0);
         let mut residual = x.clone();
-        hy.inject(&normed, &branch, &mut residual, 1e-6);
+        hy.inject(&coef, &branch, &mut residual);
         // With an all-zero inject projection every coefficient is 2*sigmoid(0)=1.
         assert!((residual[0] - (1.0 + branch[0])).abs() < 1e-5);
         assert!((residual[3] - (1.0 + branch[1])).abs() < 1e-5);

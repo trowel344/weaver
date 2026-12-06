@@ -49,6 +49,9 @@ fn main() {
     // `--engine general`: run the checkpoint on the general engine (blocks from
     // its description, experts read from the GGUF) instead of qwen4.rs.
     let mut general = false;
+    // `--skip N`: score only predictions from position N on (bench_a2 scores
+    // its decode tokens after an N-token prompt).
+    let mut skip = 0usize;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -63,6 +66,10 @@ fn main() {
             "--ref-argmax" => {
                 i += 1;
                 reference = args.get(i).map(PathBuf::from);
+            }
+            "--skip" => {
+                i += 1;
+                skip = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
             }
             "--engine" => {
                 i += 1;
@@ -128,12 +135,15 @@ fn main() {
             eprintln!("non-finite logprob at {at} (target {target})");
             std::process::exit(1);
         }
-        sum += -lp;
+        if at >= skip {
+            sum += -lp;
+        }
         picks.push(argmax(&logits));
         if (at + 1) % 128 == 0 {
             eprintln!("  {}/{} tokens", at + 1, n);
         }
     }
+    let n = n - skip.min(n.saturating_sub(1));
     let ppl = (sum / n as f64).exp();
     let secs = started.elapsed().as_secs_f64();
     println!(
