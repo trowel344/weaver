@@ -52,6 +52,7 @@ pub(super) fn cfg() -> ArchConfig {
         attn_output_gate: false,
         rotary_dim: 4,
         zero_centered_norm: false,
+        by_name: Vec::new(),
     }
 }
 

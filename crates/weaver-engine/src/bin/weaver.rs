@@ -116,6 +116,19 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 fn inspect(dir: &Path) -> io::Result<()> {
     let cp = locate::resolve(&dir.to_string_lossy())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // The block-level description first: read from metadata alone, for every
+    // engine (docs/design/unified-engine.md, step 1).
+    match weaver_engine::describe::ModelDesc::of_dir(&cp.dir) {
+        Ok(d) => {
+            println!("checkpoint   {}", cp.dir.display());
+            print!("{d}");
+            if d.engine != weaver_engine::describe::Engine::General {
+                return Ok(());
+            }
+            println!();
+        }
+        Err(e) => eprintln!("weaver: no description for {}: {e}", cp.dir.display()),
+    }
     // Inspect reads the weights only to count and name them, so it does not
     // need f32. The 4B checkpoint was OOM-killed at that width on a 15 GB box;
     // bf16 is lossless for a bf16 checkpoint, and no tensor value is printed.

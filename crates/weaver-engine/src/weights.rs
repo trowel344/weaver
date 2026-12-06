@@ -311,7 +311,7 @@ fn find_gguf(dir: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-fn names(sh: &Shards, layer: usize, suffixes: &[&str]) -> Vec<String> {
+pub(crate) fn names(sh: &Shards, layer: usize, suffixes: &[&str]) -> Vec<String> {
     suffixes.iter().map(|s| format!("{}layers.{layer}.{s}", sh.prefix())).collect()
 }
 

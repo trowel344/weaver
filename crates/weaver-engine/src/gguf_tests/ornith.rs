@@ -43,7 +43,13 @@ fn ornith_35b_name_map_covers_every_tensor_and_config_matches_weavers() {
         PathBuf::from("/home/cleanerbox/Documents/LLM-Research/Weaver/target/ornith35b/dense")
     };
     if theirs.join("config.json").is_file() {
-        assert_eq!(got, ArchConfig::from_dir(&theirs).unwrap(), "config vs target/ornith35b/dense");
+        // `by_name` records where a value came from, not the value: the GGUF
+        // states `norm_topk_prob`, Ornith's config.json leaves it to the name.
+        let mut theirs_cfg = ArchConfig::from_dir(&theirs).unwrap();
+        let mut got = got.clone();
+        got.by_name.clear();
+        theirs_cfg.by_name.clear();
+        assert_eq!(got, theirs_cfg, "config vs target/ornith35b/dense");
         eprintln!("ornith: synthesized config equals {}", theirs.display());
     } else {
         eprintln!("(no ornith35b/dense/config.json to compare with)");

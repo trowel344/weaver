@@ -243,6 +243,7 @@ pub struct Config {
     pub indexer_heads: usize,
     pub indexer_kv_heads: usize,
     pub indexer_dim: usize,
+    /// 0-based (the reference config's `ple_layer_ids` are 1-based).
     pub ple_layer: usize,
     pub ple_dim: usize,
     pub ple_conv: usize,

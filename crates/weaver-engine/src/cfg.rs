@@ -155,6 +155,10 @@ pub struct ArchConfig {
     pub rotary_dim: usize,
     /// Norms are stored around zero and applied as `x * (1 + w)` (Qwen3.5).
     pub zero_centered_norm: bool,
+    /// Values taken from the model's *name* (`model_type`) rather than from a
+    /// property the config states. Each one is a place where a new release could
+    /// silently get the wrong behaviour; `weaver inspect` lists them.
+    pub by_name: Vec<&'static str>,
 }
 
 impl ArchConfig {
@@ -234,6 +238,13 @@ impl ArchConfig {
             .get("model_type")
             .and_then(|v| v.as_str())
             .map_or(false, |t| t.starts_with("qwen3_5"));
+        let mut by_name = Vec::new();
+        if zero_centered_norm {
+            by_name.push("zero-centered norms (model_type qwen3_5*)");
+        }
+        if n_experts > 0 && b(j, &["norm_topk_prob"]).is_none() && renormalizes_by_default(j) {
+            by_name.push("top-k renormalization (model_type mixtral / qwen3_5*)");
+        }
 
         Ok(Self {
             hidden,
@@ -279,6 +290,7 @@ impl ArchConfig {
             attn_output_gate: b(j, &["attn_output_gate"]).unwrap_or(false),
             rotary_dim,
             zero_centered_norm,
+            by_name,
         })
     }
 
