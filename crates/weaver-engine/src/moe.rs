@@ -751,7 +751,10 @@ pub fn moe_block_rs(
         if ids.len() == n * p.top_k {
             if let Some(tmp) = crate::gpu::alloc(n * hidden * 4) {
                 let r = experts.moe_dev(layer, &ids, &wts, x_dev, tmp, n);
+                #[cfg(cuda)]
                 let added = r == Some(true) && crate::gpu::dev::axpy(r_dev, tmp, 1.0, n * hidden);
+                #[cfg(not(cuda))]
+                let added = false;
                 crate::gpu::free_ptr(tmp);
                 match r {
                     Some(_) if !added => return false,

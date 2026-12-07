@@ -53,7 +53,11 @@ fn imported(gguf: &str) -> Option<PathBuf> {
         eprintln!("skipped: no fixture {}", f.display());
         return None;
     }
-    let out = std::env::temp_dir().join(format!("weaver-gguf-test-{}-{gguf}", std::process::id()));
+    // One directory per call: tests run in parallel, and two importing the same
+    // fixture into one directory removed each other's files mid-load.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("weaver-gguf-test-{}-{k}-{gguf}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     let rep = import(&f, &out).expect("import");
     assert!(!rep.up_to_date);

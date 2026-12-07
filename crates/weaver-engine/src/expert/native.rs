@@ -295,14 +295,24 @@ impl ExpertSource for NativeExperts {
     }
 
     fn moe_dev(&mut self, layer: usize, ids: &[u32], weights: &[f32], x_dev: u64, out_dev: u64, n: usize) -> Option<bool> {
+        #[cfg(not(cuda))]
+        {
+            let _ = (layer, ids, weights, x_dev, out_dev, n);
+            return None;
+        }
+        #[cfg(cuda)]
         let picked: Vec<usize> = ids.iter().map(|&e| e as usize).collect();
+        #[cfg(cuda)]
         let ex = &self.layers[layer];
+        #[cfg(cuda)]
         let mut g = self.gx.lock().expect("pager");
+        #[cfg(cuda)]
         let r = if n == 1 {
             g.run_dev(&self.st, &self.geom, layer, ex, &picked, weights, x_dev, out_dev, None)
         } else {
             g.run_rows_dev(&self.st, &self.geom, layer, ex, &picked, weights, x_dev, out_dev, n, None)
         };
-        Some(r.unwrap_or(false))
+        #[cfg(cuda)]
+        return Some(r.unwrap_or(false));
     }
 }

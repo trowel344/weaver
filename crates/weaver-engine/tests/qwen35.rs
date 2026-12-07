@@ -127,7 +127,11 @@ fn fixture() -> PathBuf {
     ts.push(t(&format!("{pre}self_attn.q_norm.weight"), vec![HD], vals(HD, 114, 0.02)));
     ts.push(t(&format!("{pre}self_attn.k_norm.weight"), vec![HD], vals(HD, 115, 0.02)));
 
-    let dir = std::env::temp_dir().join(format!("weaver-qwen35-{}", std::process::id()));
+    // One directory per call: the tests run in parallel and each writes its
+    // own fixture.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("weaver-qwen35-{}-{k}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), CONFIG).unwrap();
     SafeTensors::write_f32(dir.join("model.safetensors"), &ts).unwrap();
