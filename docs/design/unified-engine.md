@@ -1,6 +1,6 @@
 # One engine for every model: blocks, not models
 
-Status: proposal, 2026-12-06. For review before any code moves.
+Status: steps 1, 2 and 4 done (released in 0.4.0, 2026-12-07); step 3 in progress.
 
 ## The goal
 
@@ -185,6 +185,31 @@ clip, window(1024)` on 20 of 24 layers.
 
 Order matters: step 1 is what keeps the rest honest, and steps 2-3 prove the
 abstraction costs nothing before anything new is built on it.
+
+## Where it stands (2026-12-07)
+
+- **Step 1 done.** `describe.rs`; `weaver inspect` prints the blocks and lists every
+  decision still taken from a model's name.
+- **Step 2 done in part.** The general engine's device step (`devdec`) is the shared
+  executor; the expert pager is shared (`expert::native` over Inkling's `GpuExperts`, by
+  `ExpertGeom`), and import pages whichever expert form is smaller.
+- **Step 4 done.** Qwen4 runs on the shared executor from three blocks in
+  `crate::blocks` (hyper-connections, hashed n-gram embeddings, the QSA selector) and one
+  config property (`output_gate_type`): 28-30 tok/s, against 10.6 for the retired
+  host-first decoder, NLL 1.608 against its 1.629.
+- **Step 3 (Inkling) is next.** Its layer carries about twenty parts the executor has no
+  block for yet (relative-position projection, sinks, per-head query and relative scales,
+  K/V convolutions with dynamic taps, attention and MLP convolutions, controllers, the
+  depth mixture's queries). Order, each stage gated on identical greedy text and
+  decode speed within noise at 4k and 98k (38 tok/s with the 4-bit ring):
+  1. KV: the segmented quantized ring and its streaming attention kernel become the
+     executor's KV manager option, used by Inkling first, then offered to Ornith/Qwen4.
+  2. Residual topology: the depth mixture as a third topology beside plain and hyper.
+  3. Inkling's attention options as `Attention` block parameters; its convolutions as a
+     short-conv block.
+  4. The loop as a range walked N times; controllers as per-pass block inputs.
+  5. Inkling's prefill (layer-major over row groups) as the executor's prefill schedule.
+  6. Delete `loopedtrans/devstep.rs`, `model/dev.rs` and the duplicated host paths.
 
 ## Risks
 
