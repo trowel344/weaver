@@ -1416,6 +1416,8 @@ impl Session {
     /// generation prompt — the model opens its own reply with
     /// `<|message_model|>` and a `<|content_thinking|>` or `<|content_text|>`
     /// part, and ends it with `<|end_message|><|content_model_end_sampling|>`.
+    /// With thinking off the turn opens `<|message_model|><|content_text|>`
+    /// for it.
     fn turn_ink<F>(&mut self, input: &str, on_text: &mut F) -> Result<Option<TurnReport>, String>
     where
         F: FnMut(StreamKind, &str),
@@ -1429,6 +1431,12 @@ impl Session {
             ids.extend(self.tk.encode(&format!("<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>")));
         }
         ids.extend(self.tk.encode(&format!("<|message_user|><|content_text|>{input}<|end_message|>")));
+        // Thinking off: effort 0 alone still lets the model open a thinking
+        // part, so the reply is opened as an answer (the form the template
+        // gives an earlier answer turn) and the model writes the text directly.
+        if !self.thinking {
+            ids.extend(self.tk.encode("<|message_model|><|content_text|>"));
+        }
         // The output limit is a cap, not a reservation: a reply may use what is
         // left of the context. Refusing whenever prompt + limit exceeded the
         // context turned a long conversation into an error long before it
