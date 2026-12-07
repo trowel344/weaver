@@ -37,7 +37,8 @@ gives memory back when the machine needs it; in these runs the desktop stayed us
 
 ## What runs here
 
-Measured on the box, one fresh process per run, real prompts, prefill included:
+Measured on the box, one fresh process per run, real prompts, prefill included
+(the Qwen4 row: `bench_a2`, 64-token prompt, 400 teacher-forced decode tokens):
 
 | model | total / active | on disk | decode |
 |---|---|---|---|
@@ -46,6 +47,7 @@ Measured on the box, one fresh process per run, real prompts, prefill included:
 | Ornith-1.5-9B, dense hybrid | 9.0 B | 19 G | 46–50 tok/s short, 32–35 at 120k; 58 with `WEAVER_MTP=1` |
 | Qwen3.5-35B-A3B, MoE + GDN | 35 B / 3 B | 25 G | 21 tok/s, 88 % disk-free |
 | Qwen3.5-122B-A10B, MoE | 122 B / 10 B | 79 G packed | see `bench/MODELS.md` |
+| Qwen4-35B-A3B (Q4_K_M), MoE + GDN + hyper-connections + sparse attention | 35 B / 3 B | 17 G experts + 11 G dense | 28–30 tok/s (int4 experts, NLL 1.61); 20 tok/s with its own Q4_K blocks (`WEAVER_EXPERTS=native`, NLL 1.52); 28.9 past its 2k selector bound |
 
 `bench/MODELS.md` has the whole ladder, the exact commands, and what each row
 proves.
