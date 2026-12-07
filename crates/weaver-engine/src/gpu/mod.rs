@@ -23,6 +23,14 @@
 //!
 //! The public surface of this module is exactly the union of the two
 //! backends', and it is re-exported from whichever one is compiled in.
+//!
+//! # One caller at a time
+//!
+//! The CUDA side keeps its scratch buffers, staging and stream as process
+//! globals and grows them in place, so it must be driven from one thread at a
+//! time (the engine does: one model, one request). Two threads calling in at
+//! once can free each other's buffers. Tests therefore run serially by default
+//! (`RUST_TEST_THREADS=1` in `.cargo/config.toml`).
 
 #[cfg(cuda)]
 mod cuda;

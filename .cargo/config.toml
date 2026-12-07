@@ -2,3 +2,10 @@
 # host kernels get AVX2 and FMA instead of the x86-64 baseline (SSE2).
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+# The CUDA layer is single-caller: its scratch buffers and stream are process
+# globals, so two tests on the card at once free each other's buffers (SIGSEGV
+# in `wg_pf_stage`). Tests run one at a time unless `--test-threads` says
+# otherwise (CI's CPU-only build passes 4; the stub has no shared state).
+[env]
+RUST_TEST_THREADS = "1"
