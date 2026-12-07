@@ -77,6 +77,9 @@ pub struct Layer {
     pub hyper: Option<Box<LayerHyper>>,
     /// Hashed n-gram embeddings added to the streams before this layer.
     pub ple: Option<Box<crate::blocks::ple::Ple>>,
+    /// A depth-mixture model's mixture queries, norms, output convolutions and
+    /// loop controllers for this layer.
+    pub depth: Option<Box<crate::depth::LayerDepth>>,
 }
 
 /// What a hyper-connection model carries beyond its layers: the reduce of the
@@ -137,7 +140,7 @@ pub struct LayerHyper {
 
 impl Layer {
     pub fn n_params(&self) -> u64 {
-        (self.input_norm.len() + self.post_norm.len()) as u64 + self.attn.n_params() + self.mlp.n_params()
+        (self.input_norm.len() + self.post_norm.len()) as u64 + self.attn.n_params() + self.mlp.n_params() + self.depth.as_ref().map_or(0, |d| d.n_params())
     }
 }
 
@@ -158,7 +161,7 @@ pub struct Model {
     /// copy of the recurrent state: every way in goes through [`Model::cache`],
     /// [`Model::cache_mut`], [`Model::take_cache`] or [`Model::set_cache`],
     /// which bring it home first.
-    cache: KvCache,
+    pub(crate) cache: KvCache,
     dev: crate::devdec::DevDecode,
     /// The last [`Model::verify_rows`] ran on the device, so its rollback is
     /// the device's (no recurrent state crosses the bus).
@@ -173,6 +176,9 @@ pub struct Model {
     /// and the per-sequence state of the n-gram block. `None` for a plain
     /// residual.
     pub streams: Option<Box<Streams>>,
+    /// Depth-mixture models (Inkling): the residual as sealed blocks, the loop,
+    /// the head's mixture. `None` for every other residual.
+    pub depth: Option<Box<crate::depth::DepthNet>>,
 }
 
 /// Move one layer's dense projections to 4 bits on the card and drop their host
@@ -216,7 +222,7 @@ fn shed_layer_to_q4(layer: &Layer, cfg: &ArchConfig) -> usize {
             put(&d.in_z, vd, hidden);
             put(&d.out_proj, hidden, vd);
         }
-        Attn::Mla(_) => {}
+        Attn::Mla(_) | Attn::Rel(_) => {}
     }
     match &layer.mlp {
         Mlp::Dense(d) => {
@@ -718,6 +724,7 @@ impl Model {
                 lm_head,
                 tied,
                 streams,
+                depth: None,
             },
             experts,
             unused,
@@ -851,6 +858,16 @@ impl Model {
                     proj(&d.out_proj);
                     // conv taps, A_log, dt_bias and the gated norm are read
                     // host-side per token; they stay where they are.
+                }
+                Attn::Rel(r) => {
+                    for w in [&r.wq, &r.wk, &r.wv, &r.wr, &r.wg, &r.ws, &r.wo] {
+                        proj(w);
+                    }
+                    for c in [&r.kconv, &r.vconv] {
+                        if let Some((p, _)) = &c.dynamic {
+                            proj(p);
+                        }
+                    }
                 }
             }
             match &l.mlp {
@@ -992,7 +1009,7 @@ impl Model {
                 }
                 // MLA's low-rank pair is not a plain row-major 2-D projection
                 // the q4 registration understands; it stays at full width.
-                Attn::Mla(_) => {}
+                Attn::Mla(_) | Attn::Rel(_) => {}
                 Attn::Gqa(g) => {
                 let (qd, kd) = (g.q.len() / hidden, g.k.len() / hidden);
                 put(&g.q, qd, hidden);
@@ -1105,6 +1122,7 @@ impl Model {
                     rel(&d.in_z);
                     rel(&d.out_proj);
                 }
+                Attn::Rel(_) => {}
                 Attn::Mla(m) => {
                     rel(&m.q_a);
                     rel(&m.q_b);
@@ -1149,6 +1167,7 @@ impl Model {
             let attn = match &l.attn {
                 Attn::Gqa(g) => q4(&g.q) || q4(&g.k) || q4(&g.v) || q4(&g.o),
                 Attn::Gdn(d) => q4(&d.in_qkv) || q4(&d.in_z) || q4(&d.out_proj),
+                Attn::Rel(r) => q4(&r.wq),
                 Attn::Mla(m) => q4(&m.q_a) || q4(&m.q_b) || q4(&m.kv_a) || q4(&m.kv_b) || q4(&m.o),
             };
             let mlp = match &l.mlp {
@@ -1192,7 +1211,7 @@ impl Model {
                         d.out_proj.len() / hidden,
                     ));
                 }
-                Attn::Mla(_) => {}
+                Attn::Mla(_) | Attn::Rel(_) => {}
             }
             match &layer.mlp {
                 Mlp::Dense(d) => {
@@ -1422,7 +1441,7 @@ impl Model {
                     n += solve("out_proj", &mut d.out_proj, hidden, od, group, ho.as_ref());
                 }
                 // MLA's low-rank pair is not a plain row-major projection.
-                Attn::Mla(_) => {}
+                Attn::Mla(_) | Attn::Rel(_) => {}
             }
             match &mut layer.mlp {
                 Mlp::Dense(d) => {
@@ -1705,6 +1724,9 @@ impl Model {
         let n = tokens.len();
         assert!(n > 0, "need at least one token");
         let hidden = self.cfg.hidden;
+        if self.depth.is_some() {
+            return self.forward_depth(tokens, experts, opts);
+        }
         if self.streams.is_some() {
             return self.forward_streams(tokens, experts, opts);
         }
@@ -2185,6 +2207,7 @@ impl Model {
             shed_on_load: false,
             shed_layers: 0,
             streams: None,
+            depth: None,
         }
     }
 
@@ -2223,6 +2246,7 @@ impl Model {
                     trim(&mut c.v, len * per);
                     trim(&mut c.pe, 0);
                 }
+                Attn::Rel(_) => return false,
                 Attn::Mla(_) => {
                     let kper = self.cfg.n_heads * self.cfg.qk_nope;
                     let vper = self.cfg.n_heads * self.cfg.v_head;
@@ -2291,6 +2315,7 @@ impl Model {
                     c.len = len;
                     c.stable = c.stable.min(len);
                 }
+                Attn::Rel(_) => return false,
                 Attn::Mla(_) => {
                     let kper = self.cfg.n_heads * self.cfg.qk_nope;
                     let vper = self.cfg.n_heads * self.cfg.v_head;
@@ -2358,6 +2383,7 @@ impl Model {
                     c.len = len;
                     c.stable = c.stable.min(len);
                 }
+                Attn::Rel(_) => return false,
                 Attn::Mla(_) => {
                     let kper = self.cfg.n_heads * self.cfg.qk_nope;
                     let vper = self.cfg.n_heads * self.cfg.v_head;
@@ -2566,7 +2592,7 @@ fn set_projection(layers: &mut [Layer], prefix: &str, name: &str, w: &W) -> bool
             }
             _ => false,
         },
-        Attn::Mla(_) => false,
+        Attn::Mla(_) | Attn::Rel(_) => false,
     };
     if attn_hit {
         return true;
@@ -2761,7 +2787,7 @@ fn apply_payloads(sh: &Shards, cfg: &ArchConfig, i: usize, layer: &mut Layer) {
                 d.out_proj = w;
             }
         }
-        Attn::Mla(_) => {}
+        Attn::Mla(_) | Attn::Rel(_) => {}
     }
     match &mut layer.mlp {
         Mlp::Dense(d) => {
@@ -2839,6 +2865,11 @@ impl Drop for Model {
                     }
                     for t in [&g.q_b, &g.k_b, &g.v_b, &g.q_norm, &g.k_norm] {
                         o(t, &mut f);
+                    }
+                }
+                Attn::Rel(r) => {
+                    for t in [&r.wq, &r.wk, &r.wv, &r.wr, &r.wg, &r.ws, &r.wo] {
+                        w(t, &mut f);
                     }
                 }
                 Attn::Mla(m) => {

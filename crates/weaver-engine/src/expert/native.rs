@@ -212,6 +212,19 @@ impl NativeExperts {
         Ok(NativeExperts { gx, _filler: filler, geom, layers, st, host: Vec::new(), host_key: None, pf, ahead: Vec::new() })
     }
 
+    /// The source over a pager someone else built (a looped model's, moved
+    /// into the general engine), with its RAM filler and read-ahead.
+    pub(crate) fn from_parts(
+        gx: std::sync::Arc<std::sync::Mutex<GpuExperts>>,
+        filler: Option<crate::loopedtrans::cache::Filler>,
+        pf: Option<crate::loopedtrans::Prefetch>,
+        geom: ExpertGeom,
+        layers: Vec<Experts>,
+        st: std::sync::Arc<weaver_model::safetensors::SafeTensors>,
+    ) -> NativeExperts {
+        NativeExperts { gx, _filler: filler, geom, layers, st, host: Vec::new(), host_key: None, pf, ahead: Vec::new() }
+    }
+
     /// For a general-engine model: SwiGLU experts (caps off), the container
     /// beside its `dense/`, any of its safetensors files as the placeholder.
     pub fn for_model(cfg: &crate::cfg::ArchConfig, dense: &Path, kv_reserve: usize) -> Result<NativeExperts, String> {
@@ -288,7 +301,8 @@ impl ExpertSource for NativeExperts {
                 let s = nat.off2 + r * rb2;
                 down.extend(deq(nat.ty2, &b[s..s + rb2], i));
             }
-            let (o13, o2) = (self.layers[layer].outer13[expert], self.layers[layer].outer2[expert]);
+            let outer = |v: &[f32]| v.get(expert).copied().unwrap_or(1.0);
+            let (o13, o2) = (outer(&self.layers[layer].outer13), outer(&self.layers[layer].outer2));
             self.host = gate.into_iter().chain(up).map(|v| v * o13).chain(down.into_iter().map(|v| v * o2)).collect();
             self.host_key = Some((layer, expert));
         }

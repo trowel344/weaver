@@ -75,6 +75,40 @@ fn main() {
         m.on_gpu(),
         rss_mib()
     );
+    // `--unified`: the same checkpoint on the general engine (`crate::depth`):
+    // prefill in chunks, then a greedy continuation, to compare with the looped
+    // engine's text.
+    if flag(&args, "--unified") {
+        let (eos, u) = (m.cfg.eos.clone(), m.cfg.unpadded_vocab.min(m.cfg.vocab));
+        let (mut g, mut ex) = m.into_general(ctx).expect("into the general engine");
+        let chunk: usize = arg(&args, "--chunk").map_or(512, |v| v.parse().unwrap());
+        let t = Instant::now();
+        let mut last = Vec::new();
+        for part in ids.chunks(chunk) {
+            last = g.forward(part, &mut ex);
+        }
+        let pt = t.elapsed().as_secs_f64();
+        println!("unified prefill {} tokens in {pt:.2}s ({:.1} tok/s)", ids.len(), ids.len() as f64 / pt);
+        let t = Instant::now();
+        let mut out = Vec::new();
+        let mut next = argmax(&last[..u]) as u32;
+        for _ in 0..gen {
+            out.push(next);
+            if eos.contains(&next) {
+                break;
+            }
+            let l = g.forward(&[next], &mut ex);
+            next = argmax(&l[..u]) as u32;
+        }
+        let dt = t.elapsed().as_secs_f64();
+        println!("unified decode {} tokens in {dt:.2}s ({:.2} tok/s)", out.len(), out.len() as f64 / dt);
+        if let Some(tk) = &tk {
+            let text = tk.decode(&out);
+            println!("gen text {:?}", if text.len() > 400 { &text[..text.char_indices().nth(400).map_or(text.len(), |c| c.0)] } else { &text });
+        }
+        println!("gen ids {}", out.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        return;
+    }
     let chunk: usize = arg(&args, "--chunk").map_or(loopedtrans::prefill_chunk(), |v| v.parse().unwrap());
     let want_nll = flag(&args, "--nll");
     let reference = arg(&args, "--ref").map(|p| {

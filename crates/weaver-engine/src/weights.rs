@@ -515,7 +515,7 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
         Mlp::Dense(DenseMlp { gate, up, down })
     };
 
-    let mut layer = Layer { input_norm, post_norm, attn, mlp, hyper, ple: None };
+    let mut layer = Layer { input_norm, post_norm, attn, mlp, hyper, ple: None, depth: None };
     if cfg.zero_centered_norm {
         // Qwen3.5 stores norm weights around zero and applies `x * (1 + w)`.
         // Folding the 1 in here keeps every consumer at `x * w`. The GDN gated

@@ -964,6 +964,32 @@ pub fn route_from_logits(p: &MoEParams, mut scores: Vec<f32>) -> (Vec<u32>, Vec<
     (candidates, weights)
 }
 
+/// `n` rows' routed experts through [`ExpertSource::moe_dev`]: `None` when
+/// the source or the card declines (the caller runs them one by one).
+fn moe_on_source(routes: &[(Vec<u32>, Vec<f32>)], x: &[f32], n: usize, hidden: usize, layer: usize, top_k: usize, experts: &mut dyn ExpertSource) -> Option<Vec<f32>> {
+    let ids: Vec<u32> = routes.iter().flat_map(|(s, _)| s.iter().copied()).collect();
+    let wts: Vec<f32> = routes.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+    if ids.len() != n * top_k {
+        return None;
+    }
+    let bytes = n * hidden * 4;
+    let (xd, yd) = (crate::gpu::alloc(bytes)?, crate::gpu::alloc(bytes));
+    let Some(yd) = yd else {
+        crate::gpu::free_ptr(xd);
+        return None;
+    };
+    let xb: Vec<u8> = x[..n * hidden].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut yb = vec![0u8; bytes];
+    // The one-row run is queued on the compute stream, not waited for.
+    let ok = crate::gpu::copy_in(xd, &xb) && experts.moe_dev(layer, &ids, &wts, xd, yd, n) == Some(true) && {
+        crate::gpu::sync();
+        crate::gpu::copy_out(&mut yb, yd)
+    };
+    crate::gpu::free_ptr(xd);
+    crate::gpu::free_ptr(yd);
+    ok.then(|| yb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
 /// MoE block over `n` rows of `x` (`[n x hidden]`). Returns `[n x hidden]`.
 pub fn moe_block(
     p: &MoEParams,
@@ -981,6 +1007,13 @@ pub fn moe_block(
     let tp = std::time::Instant::now();
     let routes = route_rows(p, x, n, hidden);
     crate::pftrace::add(6, tp);
+    // A source that runs the routed experts itself (the native pager): the
+    // rows go up once and the weighted sum comes back.
+    if experts.runs_moe() && p.shared.is_none() {
+        if let Some(y) = moe_on_source(&routes, x, n, hidden, layer, p.top_k, experts) {
+            return y;
+        }
+    }
     // `WEAVER_ROUTE_TRACE=<path>`: one `layer id:weight ...` line per routed
     // row, for studying router skew (dynamic top-k). Gated to single-row calls
     // so prefill chunks do not flood it; decode is one row per forward.

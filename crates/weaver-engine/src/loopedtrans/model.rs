@@ -11,6 +11,8 @@ use crate::math::{bf16_to_f32, threads};
 #[path = "devstep.rs"]
 pub(crate) mod devstep;
 mod dev;
+#[path = "general.rs"]
+mod general;
 
 pub struct LoopLayer {
     local: bool,

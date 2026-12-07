@@ -785,6 +785,12 @@ pub struct LayerCache {
     /// The sparse-attention selector's pooled keys (`blocks::qsa`): sequence
     /// state like K/V, but not rebuildable from them.
     pub qsa: crate::blocks::qsa::QsaState,
+    /// A relative-attention layer's K/V ring (`attn::ring`), which holds its
+    /// own positions; `None` for every other mixer.
+    pub ring: Option<super::ring::KvRing>,
+    /// A depth-mixture layer's convolution histories: K, V, attention output,
+    /// MoE output (`width - 1` rows each).
+    pub hists: [Vec<f32>; 4],
     /// Identifies the conversation this layer's cache holds. Bumped by
     /// [`KvCache::new`] and [`KvCache::reset`], so the device KV mirror — which
     /// appends by length — cannot serve another conversation's keys when a
@@ -897,6 +903,12 @@ impl KvCache {
             l.pe.clear();
             l.conv.clear();
             l.state.clear();
+            if let Some(r) = l.ring.as_mut() {
+                r.clear();
+            }
+            for h in l.hists.iter_mut() {
+                h.iter_mut().for_each(|v| *v = 0.0);
+            }
             l.len = 0;
             l.stable = 0;
         }

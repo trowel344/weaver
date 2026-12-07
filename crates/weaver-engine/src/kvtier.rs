@@ -556,6 +556,8 @@ fn read_blob<R: Read + ?Sized>(r: &mut R, shape: &KvShape) -> io::Result<(KvCach
             pe: read_buf(r, c[2], width.k_buf())?,
             conv: read_f32s(r, c[3] as usize)?,
             state: read_f32s(r, c[4] as usize)?,
+            ring: None,
+            hists: Default::default(),
             // Not in the record format: a stream model's selector state is
             // not parked (see `Model::can_park`).
             qsa: Default::default(),

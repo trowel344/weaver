@@ -119,6 +119,8 @@ pub struct KvRing {
     pub(crate) kvq: u8,
     pub(crate) k: Vec<f32>,
     pub(crate) v: Vec<f32>,
+    /// Values per row.
+    pub(crate) width: usize,
 }
 
 /// A ring's rows copied out ([`KvRing::save`]), for a state snapshot.
@@ -133,7 +135,41 @@ pub(crate) struct RingRows {
     pub(crate) host: Option<(Vec<f32>, Vec<f32>)>,
 }
 
+impl std::fmt::Debug for KvRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KvRing").field("cap", &self.cap).field("pushed", &self.pushed).field("kvq", &self.kvq).field("on_card", &(self.dev_k != 0)).finish()
+    }
+}
+
+/// A copy of the rows: a card ring gets its own card rings (or, when the card
+/// cannot hold a second copy, the copy keeps none and holds no rows).
+impl Clone for KvRing {
+    fn clone(&self) -> KvRing {
+        let mut c = KvRing { dev_k: 0, dev_v: 0, dev_tried: false, k: self.k.clone(), v: self.v.clone(), ..*self };
+        if self.dev_k != 0 {
+            let kv = self.row_width();
+            match self.save(kv) {
+                Ok(rows) if c.load(&rows, kv) => {}
+                _ => c.pushed = 0,
+            }
+        }
+        c
+    }
+}
+
 impl KvRing {
+    /// Forget every row (the ring and its card copy are kept).
+    pub(crate) fn clear(&mut self) {
+        self.pushed = 0;
+        self.k.clear();
+        self.v.clear();
+    }
+
+    /// Values per row, as fixed when the ring was made.
+    fn row_width(&self) -> usize {
+        self.width
+    }
+
     /// An empty ring of `cap` rows of `kv` values, stored on the card as `kvq`.
     pub(crate) fn new(cap: usize, kv: usize, kvq: u8, f16: bool) -> KvRing {
         KvRing {
@@ -146,6 +182,7 @@ impl KvRing {
             kvq,
             k: Vec::with_capacity(cap.min(4096) * kv),
             v: Vec::with_capacity(cap.min(4096) * kv),
+            width: kv,
         }
     }
 

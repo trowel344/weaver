@@ -1666,11 +1666,11 @@ mod tests {
         for &window in &[None, Some(1024usize)] {
             let cap = total;
             let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             assert!(dev.device(kv));
@@ -1729,11 +1729,11 @@ mod tests {
         for &(tiled, window, cap, total, n) in &[(false, Some(16usize), 24usize, 40usize, 5usize), (false, None, 64, 50, 7), (true, Some(16), 24 + 19, 60, 19), (true, None, 200, 150, 37), (true, Some(40), 40 + 33, 120, 33)] {
             crate::gpu::loop_set_attn_tiled(tiled);
             let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             assert!(dev.device(kv));
@@ -1861,16 +1861,16 @@ mod tests {
             let k: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed) * 3.0).collect();
             let v: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed)).collect();
             let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             assert!(dev.device(kv));
             let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let mut exact = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let (mut pk, mut pv) = (vec![0u8; total * row], vec![0u8; total * row]);
@@ -1952,7 +1952,7 @@ mod tests {
         let mut seed = 29u64;
         for &(window, cap, total) in &[(None, 100_000usize, 100_000usize), (Some(1024usize), 2048, 100_000), (None, 70_000, 100_000)] {
             let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             if !dev.device(kv) {
@@ -1960,7 +1960,7 @@ mod tests {
                 return;
             }
             let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new() },
+                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
                 k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
             };
             let row = kv_row_bytes(mode, kv);

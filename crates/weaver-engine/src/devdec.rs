@@ -1008,6 +1008,7 @@ mod imp {
                         ple = Some((at, proj(&p.key, width, hidden, false, &mut perms)?, proj(&p.value, hidden, hidden, false, &mut perms)?));
                     }
                     let attn = match &l.attn {
+                        Attn::Rel(_) => return None,
                         Attn::Gqa(g) => {
                             if nh == 0 || nkv == 0 || nh % nkv != 0 || hd == 0 || hd > 256 || nh / nkv > 32 {
                                 return None;

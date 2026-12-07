@@ -49,6 +49,10 @@ pub enum Attn {
     Gqa(Gqa),
     Mla(Mla),
     Gdn(Gdn),
+    /// Relative-bias attention with sinks (Inkling): it reads three inputs
+    /// (Q, K, V mixtures) and keeps a ring, so a depth-mixture model calls it
+    /// directly (`depth.rs`), never through [`Attn::forward`].
+    Rel(Box<crate::blocks::relattn::RelAttn>),
 }
 
 impl Attn {
@@ -57,6 +61,7 @@ impl Attn {
             Attn::Gqa(g) => g.forward(cfg, cache, x, n),
             Attn::Mla(m) => m.forward(cfg, cache, x, n),
             Attn::Gdn(d) => d.forward(cfg, cache, x, n),
+            Attn::Rel(_) => panic!("relative attention runs inside its depth-mixture model"),
         }
     }
 
@@ -68,7 +73,7 @@ impl Attn {
         match self {
             Attn::Gqa(g) => g.forward_rs(cfg, cache, n, x_dev, r_dev),
             Attn::Gdn(d) => d.forward_rs(cfg, cache, n, x_dev, r_dev),
-            Attn::Mla(_) => false,
+            Attn::Mla(_) | Attn::Rel(_) => false,
         }
     }
 
@@ -90,6 +95,7 @@ impl Attn {
                     + vsum(&d.conv) + vsum(&d.dt_bias) + vsum(&d.a_log) + vsum(&d.norm)
                     + sum(&d.out_proj)
             }
+            Attn::Rel(r) => r.n_params(),
         }
     }
 }
