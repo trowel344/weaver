@@ -16,6 +16,8 @@
 //!   host scan that the device kernel is checked against.
 //! * `mla` — multi-head latent attention: the DeepSeek layout, where the KV
 //!   cache holds a low-rank latent and the rope key beside it.
+//! * `ring` — the segmented, optionally 4- or 8-bit KV ring and its device
+//!   rows, for layers whose state lives on the card (Inkling today).
 //! * `gdn` — GatedDeltaNet: linear attention with a recurrent state instead of
 //!   a KV cache.
 //!
@@ -28,6 +30,7 @@ mod fixtures;
 mod gdn;
 mod gqa;
 mod mla;
+pub(crate) mod ring;
 #[cfg(test)]
 mod scanprobe;
 

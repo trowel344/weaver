@@ -75,7 +75,7 @@ pub use model::{prefill_chunk, LoopLayer, LoopModel};
 pub(crate) use cache::{nat_store, q3_autoload, q3_store, read_blob, slot_layout, GpuExperts, Prefetch};
 pub(crate) use experts::expert_forward;
 pub(crate) use kv::{
-    DevHist, kv_row_bytes, l2clip, mix, mix_rows, par_rows, rms, rms_rows, Depth,
+    KvRing, DevHist, kv_row_bytes, l2clip, mix, mix_rows, par_rows, rms, rms_rows, Depth,
 };
 pub(crate) use model::{cores, ATTN_ROWS, GEMM_ROWS, MOE_ROWS};
 
@@ -88,8 +88,7 @@ pub(crate) use kv::{kv_q4_pack, kv_q8_pack};
 pub(crate) use kv::{kv_q4_row_bytes, kv_q4_unpack, kv_q8_unpack};
 #[cfg(test)]
 pub(crate) use layer::bf16_matmul_host;
-#[cfg(test)]
-pub(crate) use model::attend_host;
+pub(crate) use crate::blocks::relattn::attend_host;
 
 /// Wall time per stage, nanoseconds: attention, routed MoE, everything else
 /// in a layer, then the details of loading (3-5), dense GEMVs (6, calls in 7)

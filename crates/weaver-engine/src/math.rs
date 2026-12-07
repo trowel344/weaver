@@ -1671,3 +1671,45 @@ mod tests {
         }
     }
 }
+
+/// `x / rms(x) * w`, with the reference's epsilon placement (a new vector).
+pub(crate) fn rms(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ms + eps).sqrt();
+    match w {
+        Some(w) => x.iter().zip(w).map(|(v, g)| v * inv * g).collect(),
+        None => x.iter().map(|v| v * inv).collect(),
+    }
+}
+
+/// `f(row index, row out)` over `out`'s rows of `width`, split over cores
+/// when there are enough rows to pay for the threads.
+pub(crate) fn par_rows<F: Fn(usize, &mut [f32]) + Sync>(out: &mut [f32], width: usize, f: F) {
+    let n = out.len() / width.max(1);
+    let nt = std::thread::available_parallelism().map_or(4, |c| c.get()).min(n / 16).max(1);
+    if nt == 1 {
+        for (t, o) in out.chunks_mut(width).enumerate() {
+            f(t, o);
+        }
+        return;
+    }
+    let per = n.div_ceil(nt);
+    std::thread::scope(|s| {
+        for (ci, part) in out.chunks_mut(per * width).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (k, o) in part.chunks_mut(width).enumerate() {
+                    f(ci * per + k, o);
+                }
+            });
+        }
+    });
+}
+
+/// [`rms`] over the rows of `x`, each `d` wide.
+pub(crate) fn rms_rows(x: &[f32], w: Option<&[f32]>, eps: f32, d: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len()];
+    par_rows(&mut out, d, |t, o| o.copy_from_slice(&rms(&x[t * d..(t + 1) * d], w, eps)));
+    out
+}
+

@@ -640,7 +640,7 @@ impl DevDecode {
         self.mark("2 projections");
 
         // 3. Convolve K and V, clip and norm, write the rings.
-        let tau = if l.local { 1.0 } else { 1.0 + c.log_alpha * (((pos as f32 + 1.0) / c.log_floor).max(1.0)).ln() };
+        let tau = if l.local { 1.0 } else { crate::blocks::relattn::log_tau(pos, c.log_alpha, c.log_floor) };
         let slot = app.pushed % app.cap;
         let prep = InkQkv {
             h,
@@ -666,8 +666,7 @@ impl DevDecode {
         self.mark("3 qkv prep");
 
         // 4. Attention over the ring, the sigmoid gate, the output projection.
-        let held = app.pushed.min(app.cap);
-        let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, pos, app.pushed - held, app.kvq as usize];
+        let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, pos, app.first_kept(), app.kvq as usize];
         let scale = (hd as f32).powf(-0.5);
         let mut done = dev::ink_attn(b.q, b.r, b.sink, app.dev_k, app.dev_v, l.table_dev, geom, scale, b.ctx);
         if !done {

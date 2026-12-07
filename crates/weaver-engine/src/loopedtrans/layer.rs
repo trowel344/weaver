@@ -202,81 +202,25 @@ impl Conv {
     /// `n` rows in order, advancing the history row by row. Dynamic taps are
     /// generated for all rows in one GEMM of `dynamic` (`n x hidden`).
     pub(crate) fn step_rows(&self, x: &[f32], hist: &mut [f32], width: usize, dynamic: Option<&[f32]>, n: usize) -> Vec<f32> {
-        let c = self.channels();
         let gen = match self {
             Conv::Dynamic { proj, .. } => Some(proj.mm(dynamic.expect("dynamic taps need their input"), n)),
             Conv::Static { .. } => None,
         };
-        let gw = gen.as_ref().map_or(0, |g| g.len() / n);
-        let h = width - 1;
-        // Row t reads only inputs (its own and the h before it), never an
-        // earlier output, so rows are independent given [history ++ x].
-        let mut ext = Vec::with_capacity((h + n) * c);
-        ext.extend_from_slice(&hist[..h * c]);
-        ext.extend_from_slice(&x[..n * c]);
-        let mut out = vec![0.0f32; n * c];
-        par_rows(&mut out, c, |t, o| {
-            let g = gen.as_ref().map(|g| &g[t * gw..(t + 1) * gw]);
-            o.copy_from_slice(&self.compute(&ext[(h + t) * c..(h + t + 1) * c], &ext[t * c..(t + h) * c], width, g));
-        });
-        hist[..h * c].copy_from_slice(&ext[n * c..(n + h) * c]);
-        out
+        crate::blocks::conv::step_rows(self.taps(), self.channels(), x, hist, width, gen.as_deref(), n)
     }
 
-    fn channels(&self) -> usize {
+    pub(crate) fn taps(&self) -> crate::blocks::conv::Taps<'_> {
+        use crate::blocks::conv::Taps;
+        match self {
+            Conv::Static { w, .. } => Taps::Static(w),
+            Conv::Dynamic { static_w, heads, .. } => Taps::Dynamic { static_w, heads: *heads },
+        }
+    }
+
+    pub(crate) fn channels(&self) -> usize {
         match self {
             Conv::Static { channels, .. } | Conv::Dynamic { channels, .. } => *channels,
         }
-    }
-
-    /// `hist` holds the previous `W - 1` inputs, oldest first, `C` each; it is
-    /// advanced by one row. `dynamic` is the generating input for dynamic taps.
-    #[allow(dead_code)] // the one-row reference the batched path is checked against
-    fn step(&self, x: &[f32], hist: &mut [f32], width: usize, gen: Option<&[f32]>) -> Vec<f32> {
-        let out = self.compute(x, hist, width, gen);
-        let (c, h) = (self.channels(), width - 1);
-        if h > 0 {
-            hist.copy_within(c.., 0);
-            hist[(h - 1) * c..].copy_from_slice(x);
-        }
-        out
-    }
-
-    /// One row's output from its input and the `W - 1` inputs before it.
-    fn compute(&self, x: &[f32], hist: &[f32], width: usize, gen: Option<&[f32]>) -> Vec<f32> {
-        let c = self.channels();
-        let h = width - 1;
-        // lagged(l) = x_{t-l}: lag 0 is the current input, lag l >= 1 is
-        // hist[(h - l) * C ..].
-        let lag = |l: usize, i: usize| -> f32 { if l == 0 { x[i] } else { hist[(h - l) * c + i] } };
-        let mut out = vec![0.0f32; c];
-        match self {
-            Conv::Static { w, .. } => {
-                let scale = ((width + 1) as f32).powf(-0.5);
-                for i in 0..c {
-                    let mut f = 0.0f32;
-                    for j in 0..width {
-                        // tap j multiplies x_{t - (W - 1) + j}
-                        f += w[i * width + j] * lag(width - 1 - j, i);
-                    }
-                    out[i] = (x[i] + f) * scale;
-                }
-            }
-            Conv::Dynamic { static_w, heads, .. } => {
-                let gen = gen.expect("dynamic taps need their generated coefficients");
-                let per = c / heads;
-                let scale = ((2 * width + 1) as f32).powf(-0.5);
-                for i in 0..c {
-                    let hd = i / per;
-                    let mut f = 0.0f32;
-                    for l in 0..width {
-                        f += lag(l, i) * (static_w[l * c + i] + gen[hd * width + l]);
-                    }
-                    out[i] = (x[i] + f) * scale;
-                }
-            }
-        }
-        out
     }
 }
 

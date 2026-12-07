@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use weaver_model::safetensors::{DType, SafeTensors};
 
-use crate::math::{bf16_to_f32, dot, threads};
+use crate::math::{bf16_to_f32, threads};
 
 #[cfg(cuda)]
 #[path = "devstep.rs"]
@@ -613,15 +613,7 @@ impl LoopModel {
                 // chunk's keys are appended before its rows attend.
                 let cap = if c.local[i] { (c.window + ATTN_ROWS).min(ctx.max(1)) } else { ctx.max(1) };
                 AppState {
-                    cap,
-                    pushed: 0,
-                    dev_k: 0,
-                    dev_v: 0,
-                    dev_tried: false,
-                    f16: self.host_kv_f16,
-                    kvq: self.kv_mode,
-                    k: Vec::with_capacity(cap.min(4096) * kv),
-                    v: Vec::with_capacity(cap.min(4096) * kv),
+                    ring: KvRing::new(cap, kv, self.kv_mode, self.host_kv_f16),
                     k_hist: vec![0.0; h * kv],
                     v_hist: vec![0.0; h * kv],
                     attn_hist: vec![0.0; h * c.hidden],
@@ -909,7 +901,7 @@ impl LoopModel {
         fine_add(4, &mut ft);
         for t in 0..n {
             let pos = p0 + t;
-            let tau = if l.local { 1.0 } else { 1.0 + c.log_alpha * (((pos as f32 + 1.0) / c.log_floor).max(1.0)).ln() };
+            let tau = if l.local { 1.0 } else { crate::blocks::relattn::log_tau(pos, c.log_alpha, c.log_floor) };
             for hh in 0..h {
                 let o = t * h * hd + hh * hd;
                 l2clip(&mut q[o..o + hd], Some(&l.qscale[hh * hd..(hh + 1) * hd]), c.qk_clip, tau);
@@ -942,8 +934,7 @@ impl LoopModel {
                     return Err(bad("device KV write failed"));
                 }
                 prof_add(8, tp);
-                let held = app.pushed.min(app.cap);
-                let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.pushed - held, app.kvq as usize];
+                let geom = [h, kvh, hd, dr, l.rel_extent, if l.local { c.window } else { 0 }, app.cap, p0 + t0, app.first_kept(), app.kvq as usize];
                 let tk = std::time::Instant::now();
                 let mut done = crate::gpu::loop_attn(qs, rs, ss, app.dev_k, app.dev_v, l.table_dev, m, geom, (hd as f32).powf(-0.5), out);
                 if !done && self.release_experts(512 << 20) {
@@ -1102,70 +1093,6 @@ pub(crate) fn cores() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
 
-/// Host attention for `n` rows at positions `p0..p0+n` over the app's cache
-/// (which already holds them): GQA, relative bias over `rel_extent`, a sink
-/// logit with a zero value, and the window on local layers. Split over
-/// (row, head) pairs.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn attend_host(window: Option<usize>, table: &[f32], ext: usize, dr: usize, app: &AppState, q: &[f32], r: &[f32], sink: &[f32], p0: usize, n: usize, geom: (usize, usize, usize)) -> Vec<f32> {
-    let (h, kvh, hd) = geom;
-    let kv = kvh * hd;
-    let g = h / kvh;
-    let scale = (hd as f32).powf(-0.5);
-    let held = app.len(kv);
-    let first_kept = app.pushed - held;
-    let mut ctx = vec![0.0f32; n * h * hd];
-    let work = n * h;
-    let nt = cores().min(work).max(1);
-    let per = work.div_ceil(nt);
-    std::thread::scope(|s| {
-        for (ci, part) in ctx.chunks_mut(per * hd).enumerate() {
-            s.spawn(move || {
-                let mut scores = Vec::new();
-                for (k, out) in part.chunks_mut(hd).enumerate() {
-                    let job = ci * per + k;
-                    let (t, hh) = (job / h, job % h);
-                    let pos = p0 + t;
-                    let lo = window.map_or(0, |w| (pos + 1).saturating_sub(w)).max(first_kept);
-                    let kh = hh / g;
-                    let qh = &q[t * h * hd + hh * hd..t * h * hd + (hh + 1) * hd];
-                    let rh = &r[t * h * dr + hh * dr..t * h * dr + (hh + 1) * dr];
-                    let sk = sink[t * h + hh];
-                    scores.clear();
-                    let mut best = sk;
-                    for p in lo..=pos {
-                        let row = app.row(p, kv);
-                        let mut v_ = dot(qh, &app.k[row + kh * hd..row + (kh + 1) * hd]) * scale;
-                        let dist = pos - p;
-                        if dist < ext {
-                            let mut b = 0.0f32;
-                            for (ri, rv) in rh.iter().enumerate() {
-                                b += rv * table[ri * ext + dist];
-                            }
-                            v_ += b;
-                        }
-                        best = best.max(v_);
-                        scores.push(v_);
-                    }
-                    let mut sum = (sk - best).exp();
-                    for sc in scores.iter_mut() {
-                        *sc = (*sc - best).exp();
-                        sum += *sc;
-                    }
-                    for (j, w) in scores.iter().enumerate() {
-                        let row = app.row(lo + j, kv);
-                        let vr = &app.v[row + kh * hd..row + (kh + 1) * hd];
-                        let w = w / sum;
-                        for (o, x) in out.iter_mut().zip(vr) {
-                            *o += w * x;
-                        }
-                    }
-                }
-            });
-        }
-    });
-    ctx
-}
 
 impl Drop for LoopModel {
     fn drop(&mut self) {

@@ -211,6 +211,27 @@ abstraction costs nothing before anything new is built on it.
   5. Inkling's prefill (layer-major over row groups) as the executor's prefill schedule.
   6. Delete `loopedtrans/devstep.rs`, `model/dev.rs` and the duplicated host paths.
 
+### Inkling on the general `Model`: the target
+
+Stages 1-3 (host side) move shared state and arithmetic out of `loopedtrans`
+without changing who runs it: the KV ring is `attn::ring::KvRing`, the depth
+mixture `blocks::depth`, the short convolution `blocks::conv`, the relative-bias
+attention with sinks and clips `blocks::relattn`. Gate (2026-12-07): identical
+greedy text at 4k and 98k; 98k decode with the 4-bit ring 40.1 / 40.1 / 40.0 tok/s
+before, 40.2 / 40.0 / 40.0 after. From stage 3 on, the port runs **beside** the looped engine
+(`WEAVER_INK_UNIFIED=1`) until it matches, then becomes the default, then the old
+path is deleted. What Inkling becomes on the general `Model`:
+
+| Inkling part | on the general `Model` |
+|---|---|
+| attention (relative bias, sinks, q/r scales, L2 clips, log-length tau, value norm, sigmoid gate, window) | a fourth mixer, `Attn::Rel`, state in `LayerCache.ring` (a `KvRing`) |
+| K/V convolutions (static or dynamic taps) | `blocks::conv`, histories in the layer cache |
+| attention / MoE output convolutions | `blocks::conv` on the block output, before the residual |
+| depth mixture (attn_q, mlp_q, output_q, block boundaries) | `Residual::Depth`, beside plain and hyper |
+| loop (layer range x passes, message bank, controllers) | a schedule of applications; the cache is per application, not per layer |
+| router (bias, scale, on-card top-k with read-ahead) | `Mlp::Moe` options; native experts are already shared |
+| prefill (layer-major over row groups, on the card) | the executor's prefill schedule (stage 5) |
+
 ## Risks
 
 - **Abstraction overhead.** A generic executor can be slower than hand-fused code.
