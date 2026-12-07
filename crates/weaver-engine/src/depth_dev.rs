@@ -596,13 +596,26 @@ fn layer_dev(cx: &Cx, l: &Layer, i: usize, ring: &mut crate::attn::ring::KvRing,
     let mut scores = vec![0.0f32; n * ne];
     ok(crate::gpu::pf_d2h(&mut scores, sc.ptr), "router download");
     drop(sc);
-    let mut ids = Vec::with_capacity(n * p.top_k);
-    let mut wts = Vec::with_capacity(n * p.top_k);
-    for t in 0..n {
-        let (s, w) = crate::moe::route_from_logits(p, scores[t * ne..(t + 1) * ne].to_vec());
-        ids.extend(s);
-        wts.extend(w);
-    }
+    // Rows route independently: split them over the cores (the picks are the
+    // same as one row at a time; on one thread this was ~4% of a 4k prefill).
+    let k = p.top_k;
+    let mut ids = vec![0u32; n * k];
+    let mut wts = vec![0.0f32; n * k];
+    let nt = std::thread::available_parallelism().map_or(4, |c| c.get()).min(n / 64).max(1);
+    let per = n.div_ceil(nt);
+    std::thread::scope(|sc| {
+        for (ci, (is, ws)) in ids.chunks_mut(per * k).zip(wts.chunks_mut(per * k)).enumerate() {
+            let scores = &scores;
+            sc.spawn(move || {
+                for (r, (i, w)) in is.chunks_mut(k).zip(ws.chunks_mut(k)).enumerate() {
+                    let t = ci * per + r;
+                    let (sel, wt) = crate::moe::route_from_logits(p, scores[t * ne..(t + 1) * ne].to_vec());
+                    i.copy_from_slice(&sel);
+                    w.copy_from_slice(&wt);
+                }
+            });
+        }
+    });
     mark(&mut t, 2);
     let mo = cx.buf(n * d);
     assert_eq!(experts.moe_dev(i, &ids, &wts, mi.ptr, mo.ptr, n), Some(true), "device prefill: the grouped experts were refused ({})", crate::gpu::last_error());

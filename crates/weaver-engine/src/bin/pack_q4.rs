@@ -871,7 +871,6 @@ mod tests {
             scales.len(),
             offset + (scales.len() * 4) as u64
         ));
-        offset += (scales.len() * 4) as u64;
         header.push('}');
         let mut hb = header.into_bytes();
         while hb.len() % 8 != 0 {

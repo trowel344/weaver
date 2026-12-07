@@ -318,6 +318,10 @@ impl GgufStore {
         // MoE.
         if self.has_t(&t("ffn_gate_inp.weight")) {
             self.add(format!("{p}.mlp.gate.weight"), &t("ffn_gate_inp.weight"), None, vec![], None);
+            // DeepSeek-V3's selection-only router bias (`e_score_correction_bias`),
+            // which llama.cpp calls `exp_probs_b`. No architecture this map
+            // accepts has one yet; it lands in `MoEParams.select_bias` when one does.
+            self.add(format!("{p}.mlp.e_score_correction_bias"), &t("exp_probs_b.bias"), None, vec![], None);
             self.add(format!("{p}.mlp.shared_expert.gate_proj.weight"), &t("ffn_gate_shexp.weight"), None, vec![], None);
             self.add(format!("{p}.mlp.shared_expert.up_proj.weight"), &t("ffn_up_shexp.weight"), None, vec![], None);
             self.add(format!("{p}.mlp.shared_expert.down_proj.weight"), &t("ffn_down_shexp.weight"), None, vec![], None);

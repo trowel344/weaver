@@ -982,19 +982,13 @@ fn ink_tools(tools: &Json) -> String {
     out
 }
 
-/// Inkling 2's own message format. The template puts tool declarations first,
-/// emits a "Thinking effort level" system turn before the first non-system
-/// message, and leaves the assistant turn open: the model starts its reply
-/// with `<|message_model|>` itself.
-fn render_ink(req: &ChatRequest) -> String {
-    let (head, body) = render_ink_parts(req);
-    head + &body
-}
-
-/// [`render_ink`], split at the system-prefix boundary: the tools declaration,
-/// the leading system turns and the effort turn end at `<|end_message|>`, so
-/// tokenizing that prefix on its own gives the ids a later conversation can
-/// reuse (see `InkChat::sys_snap`).
+/// Inkling 2's own message format, as `(prefix, rest)`. The template puts tool
+/// declarations first, emits a "Thinking effort level" system turn before the
+/// first non-system message, and leaves the assistant turn open: the model
+/// starts its reply with `<|message_model|>` itself. The split is at the
+/// system-prefix boundary: the tools declaration, the leading system turns and
+/// the effort turn end at `<|end_message|>`, so tokenizing that prefix on its
+/// own gives the ids a later conversation can reuse (see `InkChat::sys_snap`).
 fn render_ink_parts(req: &ChatRequest) -> (String, String) {
     let mut head = String::new();
     if let Some(tools) = &req.tools {
@@ -1810,7 +1804,13 @@ fn ink_prefill(
 ) -> Result<Vec<f32>, String> {
     let mut scores = Vec::new();
     for part in ids.chunks(chunk) {
-        scores = model.forward(part, experts);
+        // The device prefill panics when the card has no room for a group's
+        // buffers; the caller resets and retries in smaller slices.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.forward(part, experts)));
+        scores = r.map_err(|p| {
+            let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "prefill failed".into());
+            format!("prefill: {msg}")
+        })?;
         fed.extend_from_slice(part);
     }
     Ok(scores)
@@ -1973,7 +1973,6 @@ fn generate_ink(
                     );
                     ink.model.reset();
                     ink.fed.clear();
-                    resumed = 0;
                     hit = 0;
                     chunk = 128;
                     ink_prefill(&mut ink.model, &mut ink.experts, &mut ink.fed, ids, chunk)

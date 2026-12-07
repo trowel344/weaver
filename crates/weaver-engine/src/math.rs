@@ -1071,6 +1071,14 @@ pub fn matmul(
 /// the host each weight row is read (and for bf16 widened, for q4 decoded)
 /// once per block of inputs, and every output is the same sum in the same order
 /// as `matvec_w`'s host path.
+///
+/// Which copy a bf16 weight uses when the card has both (its bf16 mirror and a
+/// 4-bit shed copy) depends on the batch: a batch the tensor-core GEMM takes
+/// reads the bf16 mirror; a batch it declines (too few rows) goes row by row
+/// through [`matvec_w`], which prefers the 4-bit copy as decode does. So a
+/// short prompt is computed like decode and a long one like prefill; both are
+/// the model's measured configurations (the 4-bit dense half costs +1.55% PPL
+/// on Inkling).
 pub fn matmul_w(
     w: &W,
     rows: usize,

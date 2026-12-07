@@ -1,7 +1,5 @@
 use super::*;
 
-use super::*;
-
 #[test]
 fn terminal_width_counts_cells_not_chars() {
     assert_eq!(width("abc"), 3);
