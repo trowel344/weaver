@@ -1523,8 +1523,7 @@ mod imp {
             };
             let hc_post = || dev::hc_inject(b.hx, b.x, b.hm + (low * 4) as u64, hcn, hidden);
 
-            // The router lookahead reads the plain residual; streams have none.
-            let hinting = experts.wants_hints() && hcn == 0;
+            let hinting = experts.wants_hints();
             let nl = layers.len();
             let mut mk = Marks::new(super::prof_on());
             for i in 0..nl {
@@ -1760,15 +1759,7 @@ mod imp {
                     Mlp::Moe(p) => p.n_experts,
                     _ => 0,
                 };
-                if let Some((pn, r2)) = hint_next {
-                    let rl2 = b.rl + (e_here * 4) as u64;
-                    if !(dev::rmsnorm(b.x, b.tmp, layers[i + 1].post_norm, hidden, 1, hidden, eps)
-                        && dev::gemv(DevW::F32(r2), pn.n_experts, hidden, b.tmp, rl2, scratch)
-                        && dev::d2h(pin_out, out_rl + e_here, rl2, pn.n_experts))
-                    {
-                        return None;
-                    }
-                }
+
                 // Two layers ahead (`WEAVER_HINT_AHEAD=2`): layer i+2's router on
                 // the same residual, so its reads can start at this layer's
                 // `begin_layer` instead of the next one's.
@@ -1779,18 +1770,34 @@ mod imp {
                     },
                     _ => None,
                 };
-                if let Some((p2, r3, at)) = hint_next2 {
-                    let rl3 = b.rl + (at * 4) as u64;
-                    if !(dev::rmsnorm(b.x, b.tmp, layers[i + 2].post_norm, hidden, 1, hidden, eps)
-                        && dev::gemv(DevW::F32(r3), p2.n_experts, hidden, b.tmp, rl3, scratch)
-                        && dev::d2h(pin_out, out_rl + at, rl3, p2.n_experts))
-                    {
-                        return None;
+                // The routers ahead read the plain residual normed as their own
+                // layer will norm it; with streams there is no plain residual,
+                // so they read this layer's MoE input (as Inkling's step does).
+                let ahead = |src: u64, renorm: bool| -> bool {
+                    let mut ok = true;
+                    if let Some((pn, r2)) = hint_next {
+                        let rl2 = b.rl + (e_here * 4) as u64;
+                        let x = if renorm { b.tmp } else { src };
+                        ok = ok
+                            && (!renorm || dev::rmsnorm(src, b.tmp, layers[i + 1].post_norm, hidden, 1, hidden, eps))
+                            && dev::gemv(DevW::F32(r2), pn.n_experts, hidden, x, rl2, scratch)
+                            && dev::d2h(pin_out, out_rl + e_here, rl2, pn.n_experts);
                     }
+                    if let Some((p2, r3, at)) = hint_next2 {
+                        let rl3 = b.rl + (at * 4) as u64;
+                        let x = if renorm { b.tmp } else { src };
+                        ok = ok
+                            && (!renorm || dev::rmsnorm(src, b.tmp, layers[i + 2].post_norm, hidden, 1, hidden, eps))
+                            && dev::gemv(DevW::F32(r3), p2.n_experts, hidden, x, rl3, scratch)
+                            && dev::d2h(pin_out, out_rl + at, rl3, p2.n_experts);
+                    }
+                    ok
+                };
+                if ld.hyper.is_none() && !ahead(b.x, true) {
+                    return None;
                 }
-
                 let mut ok = match &ld.hyper {
-                    Some((_, cm)) => hc_pre(cm, b.x),
+                    Some((_, cm)) => hc_pre(cm, b.x) && ahead(b.normed, false),
                     None => dev::rmsnorm(b.x, b.normed, ld.post_norm, hidden, 1, hidden, eps),
                 };
                 match (&ld.mlp, &mlayers[i].mlp) {

@@ -54,6 +54,11 @@ pub struct MoEParams {
     /// `[n_experts x hidden]`
     pub gate: Vec<f32>,
     pub gate_bias: Option<Vec<f32>>,
+    /// A bias that chooses experts but does not weight them: added to the
+    /// scores (after the sigmoid / softmax) for the top-k and group choice
+    /// only, the weights staying the unbiased scores. DeepSeek-V3's
+    /// `e_score_correction_bias`, Inkling's router bias.
+    pub select_bias: Option<Vec<f32>>,
     pub n_experts: usize,
     pub top_k: usize,
     pub inter: usize,
@@ -79,6 +84,7 @@ impl Mlp {
             Mlp::Moe(m) => {
                 m.gate.len() as u64
                     + m.gate_bias.as_ref().map_or(0, |b| b.len() as u64)
+                    + m.select_bias.as_ref().map_or(0, |b| b.len() as u64)
                     + m.shared.as_ref().map_or(0, |d| d.n_params())
                     + m.shared_gate.as_ref().map_or(0, |g| g.len() as u64)
             }
@@ -880,6 +886,11 @@ pub fn route_from_logits(p: &MoEParams, mut scores: Vec<f32>) -> (Vec<u32>, Vec<
         }
     }
 
+    // What the choice ranks by: the scores, plus a selection-only bias.
+    let choice: Vec<f32> = match &p.select_bias {
+        Some(b) => scores.iter().zip(b).map(|(s, b)| s + b).collect(),
+        None => scores.clone(),
+    };
     // Which experts are even eligible. Group routing (DeepSeek) keeps the top
     // `topk_group` groups, scored by the sum of their two best experts, and no
     // expert outside them can be selected.
@@ -890,7 +901,7 @@ pub fn route_from_logits(p: &MoEParams, mut scores: Vec<f32>) -> (Vec<u32>, Vec<
         for g in 0..p.n_group {
             let mut top = [f32::NEG_INFINITY; 2];
             for i in 0..per {
-                let s = scores[g * per + i];
+                let s = choice[g * per + i];
                 if s > top[0] {
                     top[1] = top[0];
                     top[0] = s;
@@ -911,8 +922,8 @@ pub fn route_from_logits(p: &MoEParams, mut scores: Vec<f32>) -> (Vec<u32>, Vec<
 
     let k = p.top_k.min(candidates.len());
     let order = |a: &u32, b: &u32| {
-        scores[*b as usize]
-            .partial_cmp(&scores[*a as usize])
+        choice[*b as usize]
+            .partial_cmp(&choice[*a as usize])
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.cmp(b))
     };
@@ -1291,6 +1302,7 @@ mod tests {
                 0.0, -1.0,
             ],
             gate_bias: None,
+            select_bias: None,
             n_experts: 4,
             top_k: 2,
             inter: 3,
@@ -1302,6 +1314,18 @@ mod tests {
             shared: None,
             shared_gate: None,
         }
+    }
+
+    #[test]
+    fn a_selection_bias_chooses_but_does_not_weight() {
+        // x = [1, 0] -> logits [1, 0, -1, 0], sigmoid scores s. The bias lifts
+        // expert 2 into the top 2; its weight is still its own unbiased score.
+        let mut p = params(Scoring::Sigmoid, false, 1.0, 0, 0);
+        p.select_bias = Some(vec![0.0, 0.0, 2.0, 0.0]);
+        let (sel, w) = route_from_logits(&p, vec![1.0, 0.0, -1.0, 0.0]);
+        assert_eq!(sel, vec![2, 0], "ranked by score + bias");
+        assert!((w[0] - math::sigmoid(-1.0)).abs() < 1e-6, "weight is the unbiased score");
+        assert!((w[1] - math::sigmoid(1.0)).abs() < 1e-6);
     }
 
     #[test]
@@ -1464,6 +1488,7 @@ mod tests {
                 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
             ],
             gate_bias: None,
+            select_bias: None,
             n_experts: n_exp,
             top_k: 2,
             inter,

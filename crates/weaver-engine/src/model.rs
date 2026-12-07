@@ -2866,6 +2866,7 @@ impl Drop for Model {
                 Mlp::Moe(p) => {
                     v(&p.gate, &mut f);
                     o(&p.gate_bias, &mut f);
+                    o(&p.select_bias, &mut f);
                     o(&p.shared_gate, &mut f);
                     if let Some(s) = &p.shared {
                         for t in [&s.gate, &s.up, &s.down] {

@@ -2397,6 +2397,7 @@ mod tests {
         let p = MoEParams {
             gate,
             gate_bias: None,
+            select_bias: None,
             n_experts: 4,
             top_k: 2,
             inter: 6,

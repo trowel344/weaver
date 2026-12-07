@@ -495,7 +495,8 @@ pub fn load_layer(sh: &Shards, cfg: &ArchConfig, i: usize) -> io::Result<Layer> 
         expect("router", gate.len(), cfg.n_experts * cfg.hidden)?;
         Mlp::Moe(MoEParams {
             gate,
-            gate_bias: sh.opt(&names(sh, i, &["mlp.gate.bias", "mlp.e_score_correction_bias"])),
+            gate_bias: sh.opt(&names(sh, i, &["mlp.gate.bias"])),
+            select_bias: sh.opt(&names(sh, i, &["mlp.e_score_correction_bias", "mlp.gate.e_score_correction_bias"])),
             n_experts: cfg.n_experts,
             top_k: cfg.top_k,
             inter: cfg.moe_intermediate,

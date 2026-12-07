@@ -155,6 +155,12 @@ pub struct NativeExperts {
     st: std::sync::Arc<weaver_model::safetensors::SafeTensors>,
     host: Vec<f32>,
     host_key: Option<(usize, usize)>,
+    /// Background reads of hinted experts that are on neither the card nor
+    /// the RAM tier (Inkling's read-ahead); `WEAVER_NATIVE_PF=0` turns it off.
+    pf: Option<crate::loopedtrans::Prefetch>,
+    /// The hinted experts of the layers ahead, copied up from the RAM tier
+    /// once the current layer's experts are queued (copy-ahead).
+    ahead: Vec<(usize, Vec<usize>)>,
 }
 
 impl NativeExperts {
@@ -200,7 +206,10 @@ impl NativeExperts {
         let filler = (std::env::var("WEAVER_LOOP_RAM_FILL").map_or(true, |v| v != "0")
             && std::env::var("WEAVER_LOOP_RAM_TIER_MIB").map_or(true, |v| v != "0"))
         .then(|| crate::loopedtrans::cache::Filler::start(gx.clone(), st.clone(), layers.iter().map(|l| l.spec()).collect(), geom.n_experts));
-        Ok(NativeExperts { gx, _filler: filler, geom, layers, st, host: Vec::new(), host_key: None })
+        let pf = std::env::var("WEAVER_NATIVE_PF")
+            .map_or(true, |v| v != "0")
+            .then(|| crate::loopedtrans::Prefetch::new(st.clone(), layers.iter().map(|l| l.spec()).collect()));
+        Ok(NativeExperts { gx, _filler: filler, geom, layers, st, host: Vec::new(), host_key: None, pf, ahead: Vec::new() })
     }
 
     /// For a general-engine model: SwiGLU experts (caps off), the container
@@ -294,6 +303,30 @@ impl ExpertSource for NativeExperts {
         true
     }
 
+    fn wants_hints(&self) -> bool {
+        self.pf.is_some()
+    }
+
+    /// A guess at `layer`'s experts: read the ones held nowhere in the
+    /// background, and remember them for the copy-ahead after this layer.
+    fn hint_layer(&mut self, layer: usize, experts: &[u32]) {
+        let Some(pf) = &self.pf else { return };
+        if layer >= self.layers.len() {
+            return;
+        }
+        let es: Vec<usize> = experts.iter().map(|&e| e as usize).collect();
+        {
+            let g = self.gx.lock().expect("pager");
+            for &e in &es {
+                if !g.map.contains_key(&(layer, e)) && !g.ram.holds((layer, e)) {
+                    pf.request(layer, e);
+                }
+            }
+        }
+        self.ahead.retain(|(l, _)| *l != layer);
+        self.ahead.push((layer, es));
+    }
+
     fn moe_dev(&mut self, layer: usize, ids: &[u32], weights: &[f32], x_dev: u64, out_dev: u64, n: usize) -> Option<bool> {
         #[cfg(not(cuda))]
         {
@@ -308,10 +341,20 @@ impl ExpertSource for NativeExperts {
         let mut g = self.gx.lock().expect("pager");
         #[cfg(cuda)]
         let r = if n == 1 {
-            g.run_dev(&self.st, &self.geom, layer, ex, &picked, weights, x_dev, out_dev, None)
+            g.run_dev(&self.st, &self.geom, layer, ex, &picked, weights, x_dev, out_dev, self.pf.as_ref())
         } else {
-            g.run_rows_dev(&self.st, &self.geom, layer, ex, &picked, weights, x_dev, out_dev, n, None)
+            g.run_rows_dev(&self.st, &self.geom, layer, ex, &picked, weights, x_dev, out_dev, n, self.pf.as_ref())
         };
+        #[cfg(cuda)]
+        {
+            // Copy the layers ahead's guessed experts up from the RAM tier while
+            // this one computes; the hints of this layer and before are spent.
+            self.ahead.retain(|(l, _)| *l > layer);
+            if n == 1 && matches!(r, Ok(true)) && !self.ahead.is_empty() {
+                let plan: Vec<(usize, &Experts, &[usize])> = self.ahead.iter().map(|(l, es)| (*l, &self.layers[*l], es.as_slice())).collect();
+                g.prefetch_vram(&plan);
+            }
+        }
         #[cfg(cuda)]
         return Some(r.unwrap_or(false));
     }
