@@ -610,10 +610,39 @@ pub fn install_as(gguf: &Path, library: &Path, name: &str, quiet: bool) -> Resul
     for w in &rep.warnings {
         eprintln!("weaver: {w}");
     }
-    if dest.join("experts.q4").is_file() && dest.join("dense").is_dir() && rep.up_to_date {
+    if (dest.join("experts.q4").is_file() || dest.join("experts-nat.json").is_file()) && dest.join("dense").is_dir() && rep.up_to_date {
         return Ok(dest);
     }
     let packer = sibling_tool("pack_q4")?;
+    // The pager reads whichever form of the experts is smaller (bytes limit
+    // decode): the GGUF's own blocks when they are low-bit (IQ2/IQ3/Q2/Q3, and
+    // then exact too), Weaver's int4 otherwise. `WEAVER_EXPERTS=native|int4`.
+    if let Ok(cfg) = crate::cfg::ArchConfig::from_dir(&src) {
+        let int4 = (weaver_pager::q4::Layout::new(cfg.hidden, cfg.moe_intermediate, weaver_pager::q4::DEFAULT_GROUP).blob_bytes()
+            * cfg.n_layers
+            * cfg.n_experts) as u64;
+        let native = crate::expert::native::native_bytes(gguf, cfg.n_layers, cfg.n_experts, cfg.hidden, cfg.moe_intermediate);
+        let want = match std::env::var("WEAVER_EXPERTS").as_deref() {
+            Ok("native") => native.is_some(),
+            Ok("int4") => false,
+            _ => native.is_some_and(|n| n < int4),
+        };
+        if want {
+            eprintln!(
+                "weaver: packing {stem}: the GGUF's own expert blocks ({:.1} GB; int4 would be {:.1} GB)",
+                native.unwrap_or(0) as f64 / 1e9,
+                int4 as f64 / 1e9
+            );
+            run(Command::new(&packer).arg("--src").arg(&src).arg("--dense").arg(dest.join("dense")).arg("--dense-only"))?;
+            run(Command::new(&packer).arg("--src").arg(&src).arg("--native").arg(dest.join("experts-nat")))?;
+            for f in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"] {
+                if src.join(f).is_file() {
+                    fs::copy(src.join(f), dest.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
+                }
+            }
+            return Ok(dest);
+        }
+    }
     eprintln!("weaver: packing {stem}'s {experts} experts per layer for the pager (one pass over the weights; this takes a while)");
     run(Command::new(&packer)
         .arg("--src")

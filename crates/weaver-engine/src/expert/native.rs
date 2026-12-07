@@ -86,8 +86,14 @@ fn blob(g: &Gguf, f: &std::fs::File, layer: usize, e: usize, nl: &NativeLayer, h
 pub fn write_container(path: &Path, prefix: &Path, n_layers: usize, n_experts: usize, hidden: usize, inter: usize) -> Result<(), String> {
     let g = Gguf::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let plan = native_layers(&g, n_layers, hidden, inter)?;
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let slot = plan.iter().map(|p| p.size).max().unwrap_or(0);
+    if std::env::var_os("WEAVER_PACK_DRY").is_some() {
+        let total: usize = plan.iter().map(|p| p.size * n_experts).sum();
+        let int4 = weaver_pager::q4::Layout::new(hidden, inter, weaver_pager::q4::DEFAULT_GROUP).blob_bytes() * n_layers * n_experts;
+        eprintln!("  native {:.2} GB, int4 {:.2} GB (slot {:.2} MiB)", total as f64 / 1e9, int4 as f64 / 1e9, slot as f64 / 1048576.0);
+        return Ok(());
+    }
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let bin = prefix.with_extension("bin");
     let tmp = prefix.with_extension("bin.part");
     let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?);
@@ -118,6 +124,14 @@ pub fn write_container(path: &Path, prefix: &Path, n_layers: usize, n_experts: u
     std::fs::write(prefix.with_extension("json"), meta).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &bin).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Bytes of `gguf`'s experts as a native container, or `None` when some layer
+/// has no card kernel (or the file cannot be read).
+pub fn native_bytes(gguf: &Path, n_layers: usize, n_experts: usize, hidden: usize, inter: usize) -> Option<u64> {
+    let g = Gguf::open(gguf).ok()?;
+    let plan = native_layers(&g, n_layers, hidden, inter).ok()?;
+    Some(plan.iter().map(|p| (p.size * n_experts) as u64).sum())
 }
 
 /// The native container beside a packed checkpoint (`<model>/experts-nat`),

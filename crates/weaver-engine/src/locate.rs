@@ -261,10 +261,15 @@ pub fn checkpoint_at(dir: &Path) -> Option<Checkpoint> {
     let dense = dir.join("dense");
     let container = dir.join("experts.q4");
     if dense.join("config.json").is_file() {
-        return Some(Checkpoint {
-            dir: dense,
-            experts: container.is_file().then_some(container),
-        });
+        // The int4 container, or a checkpoint packed with only its own
+        // blocks (`experts-nat.json` / `.bin`).
+        let native = dir.join("experts-nat");
+        let experts = if container.is_file() {
+            Some(container)
+        } else {
+            native.with_extension("json").is_file().then_some(native)
+        };
+        return Some(Checkpoint { dir: dense, experts });
     }
     if !dir.join("config.json").is_file() || !hf_snapshot_is_current(dir) {
         return None;
