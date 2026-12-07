@@ -567,7 +567,7 @@ pub fn run(
     if crate::defer::rank_cut().is_some() {
         return None;
     }
-    let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache, streams: _ } = parts;
+    let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache, streams: _, depth: _ } = parts;
     // Multi-row verify has no stream residual and gates the GDN with silu.
     if mlayers.iter().any(|l| l.hyper.is_some()) || cfg.lin_gate_sigmoid {
         return None;

@@ -145,7 +145,9 @@ pub fn container_beside(dir: &Path) -> Option<std::path::PathBuf> {
 /// container. Routed experts run on the card in one call per layer
 /// ([`ExpertSource::moe_dev`]); the host path gets dequantized f32 weights.
 pub struct NativeExperts {
-    gx: std::sync::Arc<std::sync::Mutex<GpuExperts>>,
+    /// The card pager; `None` without a card (every expert then runs on the
+    /// host, `host_moe`).
+    gx: Option<std::sync::Arc<std::sync::Mutex<GpuExperts>>>,
     /// Reads experts into the RAM tier's free slots in the background.
     _filler: Option<crate::loopedtrans::cache::Filler>,
     geom: ExpertGeom,
@@ -209,13 +211,13 @@ impl NativeExperts {
         let pf = std::env::var("WEAVER_NATIVE_PF")
             .map_or(true, |v| v != "0")
             .then(|| crate::loopedtrans::Prefetch::new(st.clone(), layers.iter().map(|l| l.spec()).collect()));
-        Ok(NativeExperts { gx, _filler: filler, geom, layers, st, host: Vec::new(), host_key: None, pf, ahead: Vec::new() })
+        Ok(NativeExperts { gx: Some(gx), _filler: filler, geom, layers, st, host: Vec::new(), host_key: None, pf, ahead: Vec::new() })
     }
 
     /// The source over a pager someone else built (a looped model's, moved
     /// into the general engine), with its RAM filler and read-ahead.
     pub(crate) fn from_parts(
-        gx: std::sync::Arc<std::sync::Mutex<GpuExperts>>,
+        gx: Option<std::sync::Arc<std::sync::Mutex<GpuExperts>>>,
         filler: Option<crate::loopedtrans::cache::Filler>,
         pf: Option<crate::loopedtrans::Prefetch>,
         geom: ExpertGeom,
@@ -259,13 +261,27 @@ impl NativeExperts {
 
     /// `(ram tier bytes held, ram hits, blobs saved from the card)`.
     pub fn ram_stats(&self) -> (usize, u64, u64) {
-        let g = self.gx.lock().expect("pager");
+        let Some(g) = &self.gx else { return (0, 0, 0) };
+        let g = g.lock().expect("pager");
         (g.ram.bytes(), g.ram.hits(), g.ram.saves())
     }
 
     pub fn hits(&self) -> (u64, u64) {
-        let g = self.gx.lock().expect("pager");
+        let Some(g) = &self.gx else { return (0, 0) };
+        let g = g.lock().expect("pager");
         (g.hits, g.misses)
+    }
+
+    /// `(tier capacity, blobs the background filler read, lowest MemAvailable seen)`.
+    pub fn ram_detail(&self) -> (usize, u64, u64) {
+        let Some(g) = &self.gx else { return (0, 0, 0) };
+        let g = g.lock().expect("pager");
+        (g.ram.cap(), g.ram.filled(), g.ram.min_avail())
+    }
+
+    /// Card slots in the pager's pools (0 without a card).
+    pub fn slots(&self) -> usize {
+        self.gx.as_ref().map_or(0, |g| g.lock().expect("pager").pools.iter().map(|p| p.slots.len()).sum())
     }
 }
 
@@ -317,6 +333,36 @@ impl ExpertSource for NativeExperts {
         true
     }
 
+    /// The pager's own host path, with its capped activation (`expert_forward`).
+    fn host_moe(&mut self, layer: usize, ids: &[u32], weights: &[f32], x: &[f32]) -> Option<Vec<f32>> {
+        let (gc, uc) = (self.geom.gate_cap, self.geom.up_cap);
+        let ex = &self.layers[layer];
+        let mut y = vec![0.0f32; self.geom.hidden];
+        for (&e, &w) in ids.iter().zip(weights) {
+            let o = crate::loopedtrans::expert_forward_caps(&self.st, ex, e as usize, w, x, gc, uc).ok()?;
+            for (a, v) in y.iter_mut().zip(&o) {
+                *a += v;
+            }
+        }
+        Some(y)
+    }
+
+    /// A prefill's next layer: read every expert the card does not hold.
+    fn prefetch_layer(&mut self, layer: usize, experts: &[u32]) {
+        let Some(pf) = &self.pf else { return };
+        if layer >= self.layers.len() {
+            return;
+        }
+        let Some(g) = &self.gx else { return };
+        crate::loopedtrans::cache::prefetch_cap(self.geom.n_experts + 32);
+        let g = g.lock().expect("pager");
+        for &e in experts {
+            if !g.map.contains_key(&(layer, e as usize)) {
+                pf.request(layer, e as usize);
+            }
+        }
+    }
+
     fn wants_hints(&self) -> bool {
         self.pf.is_some()
     }
@@ -329,8 +375,8 @@ impl ExpertSource for NativeExperts {
             return;
         }
         let es: Vec<usize> = experts.iter().map(|&e| e as usize).collect();
-        {
-            let g = self.gx.lock().expect("pager");
+        if let Some(g) = &self.gx {
+            let g = g.lock().expect("pager");
             for &e in &es {
                 if !g.map.contains_key(&(layer, e)) && !g.ram.holds((layer, e)) {
                     pf.request(layer, e);
@@ -352,7 +398,9 @@ impl ExpertSource for NativeExperts {
         #[cfg(cuda)]
         let ex = &self.layers[layer];
         #[cfg(cuda)]
-        let mut g = self.gx.lock().expect("pager");
+        let Some(g) = &self.gx else { return None };
+        #[cfg(cuda)]
+        let mut g = g.lock().expect("pager");
         #[cfg(cuda)]
         let r = if n == 1 {
             g.run_dev(&self.st, &self.geom, layer, ex, &picked, weights, x_dev, out_dev, self.pf.as_ref())
@@ -362,8 +410,9 @@ impl ExpertSource for NativeExperts {
         #[cfg(cuda)]
         {
             // Copy the layers ahead's guessed experts up from the RAM tier while
-            // this one computes; the hints of this layer and before are spent.
-            self.ahead.retain(|(l, _)| *l > layer);
+            // this one computes; this layer's own hint is spent. (A loop's next
+            // application can be an earlier layer, so it is not `l > layer`.)
+            self.ahead.retain(|(l, _)| *l != layer);
             if n == 1 && matches!(r, Ok(true)) && !self.ahead.is_empty() {
                 let plan: Vec<(usize, &Experts, &[usize])> = self.ahead.iter().map(|(l, es)| (*l, &self.layers[*l], es.as_slice())).collect();
                 g.prefetch_vram(&plan);

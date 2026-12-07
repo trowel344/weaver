@@ -232,6 +232,24 @@ path is deleted. What Inkling becomes on the general `Model`:
 | router (bias, scale, on-card top-k with read-ahead) | `Mlp::Moe` options; native experts are already shared |
 | prefill (layer-major over row groups, on the card) | the executor's prefill schedule (stage 5) |
 
+Where the port is (2026-12-07):
+
+- **Done:** `LoopModel::into_general` builds the general `Model` (`depth.rs`:
+  `DepthNet`, `LayerDepth`, `Ctrl`; `blocks::relattn::RelAttn`; `MoEParams.select_bias`;
+  the shared `NativeExperts` over the same pager, with read-ahead and copy-ahead on
+  the executor's hints). It runs on the host forward (`Model::forward_depth`), the
+  device step (`devdec/imp/depth.rs`, in the executor's `DevDecode` lifecycle) and
+  the device prefill (`depth_dev.rs`, layer-major in groups of 16k rows). The chat
+  and server sessions use it (mark/rewind and the system-prefix snapshot, in the
+  looped engine's snapshot format so caches on disk stay valid).
+  Gate (2026-12-07, `loopedtrans_probe --unified`, 4-bit ring, interleaved): identical
+  greedy text at 4k and 98k; 4k decode 50.0 / 49.9 / 50.1 tok/s against 49.5 / 49.5 /
+  49.3, prefill 7.6 s against 7.5 s; 98k decode 39.9 / 40.0 / 40.0 against 40.1 / 40.0 /
+  40.0, prefill 209 s against 208 s.
+- **Next:** load Inkling straight into the general `Model` (today it loads the looped
+  way and converts), then delete `loopedtrans`' engine code (`devstep.rs`,
+  `model/dev.rs`, the host forward, `LoopState`), keeping its loader and pager.
+
 ## Risks
 
 - **Abstraction overhead.** A generic executor can be slower than hand-fused code.

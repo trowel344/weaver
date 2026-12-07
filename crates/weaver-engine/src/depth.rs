@@ -46,6 +46,17 @@ pub struct DepthNet {
     /// controllers read them (attn and MoE from `msg_q`, K and V from `msg_kv_q`).
     pub msg_q: Vec<f32>,
     pub msg_kv_q: Vec<f32>,
+    /// The device prefill's constants (norms, queries, scales, taps) on the
+    /// card, by host address.
+    pub(crate) consts: std::sync::Mutex<std::collections::HashMap<(usize, usize), u64>>,
+}
+
+impl Drop for DepthNet {
+    fn drop(&mut self) {
+        for (_, p) in self.consts.lock().expect("consts").drain() {
+            crate::gpu::free_ptr(p);
+        }
+    }
 }
 
 impl DepthNet {
@@ -104,13 +115,16 @@ pub struct LayerDepth {
     pub mlp_conv: Vec<f32>,
     /// attn Q, K, V and MoE controllers: loop-core layers only.
     pub ctrl: Option<Box<[Ctrl; 4]>>,
+    /// The router as stored (bf16 `[n_experts x d]`), for the card's step; the
+    /// MoE block's `gate` is the same values widened.
+    pub router: Vec<u16>,
 }
 
 impl LayerDepth {
     pub fn n_params(&self) -> u64 {
         let c = |c: &Ctrl| (c.down.len() + c.gain.len() + c.forget.len()) as u64;
         (self.attn_q.as_ref().map_or(0, |q| q.len()) + self.mlp_q.len() + self.norms.iter().map(|n| n.len()).sum::<usize>() + self.mlp_norm.len() + self.attn_conv.len() + self.mlp_conv.len()) as u64
-            + self.ctrl.as_ref().map_or(0, |cs| cs.iter().map(c).sum())
+            + self.ctrl.as_ref().map_or(0, |cs| cs.iter().map(c).sum::<u64>())
     }
 }
 
@@ -119,6 +133,31 @@ impl Model {
     /// card when it holds the rings).
     pub(crate) fn forward_depth(&mut self, tokens: &[u32], experts: &mut dyn crate::expert::ExpertSource, opts: ForwardOpts) -> ForwardOut {
         let n = tokens.len();
+        // Decode on the card when it can hold the step.
+        if n == 1 && !opts.no_head && !opts.all_logits && crate::devdec::enabled() {
+            let parts = crate::devdec::Parts {
+                cfg: &self.cfg,
+                layers: &self.layers,
+                embed: &self.embed,
+                head: &self.lm_head,
+                norm: &self.norm,
+                cache: &mut self.cache,
+                streams: None,
+                depth: self.depth.as_deref(),
+            };
+            if let Some(last) = self.dev.step(parts, tokens[0], experts) {
+                return ForwardOut { rows: vec![last.clone()], last, exit: None, hidden: Vec::new() };
+            }
+        }
+        // The host path reads the convolution histories.
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        // A prompt on the card, layer-major.
+        if n > 1 && !opts.no_head && crate::depth_dev::usable(self, experts) {
+            let rows = self.prefill_depth_dev(tokens, experts, opts.all_logits);
+            let last = rows.last().cloned().unwrap_or_default();
+            return ForwardOut { last, rows, exit: None, hidden: Vec::new() };
+        }
         let net = self.depth.as_deref().expect("a depth-mixture model");
         let d = self.cfg.hidden;
         let w = net.conv_width;
@@ -238,7 +277,7 @@ impl Model {
     }
 
     /// The softcapped logits of `rows` of a finished state.
-    fn depth_head(&self, state: &Depth, rows: &[usize]) -> Vec<Vec<f32>> {
+    pub(crate) fn depth_head(&self, state: &Depth, rows: &[usize]) -> Vec<Vec<f32>> {
         let net = self.depth.as_deref().expect("depth");
         let (d, vocab) = (self.cfg.hidden, self.cfg.vocab);
         let m = rows.len();
@@ -263,5 +302,90 @@ impl Model {
                 l
             })
             .collect()
+    }
+}
+
+/// A cheap rewind point: each application's ring position and histories. KV
+/// rows are not copied; rows past the point are ignored and overwritten as
+/// the state grows again (a window ring keeps `ATTN_ROWS` of slack for this).
+pub struct DepthMark {
+    apps: Vec<(usize, usize, [Vec<f32>; 4])>,
+}
+
+impl Model {
+    /// Where the state is now, to come back to with [`Model::depth_rewind`].
+    pub fn depth_mark(&mut self) -> DepthMark {
+        self.dev.sync_host(&mut self.cache);
+        DepthMark {
+            apps: self
+                .cache
+                .layers
+                .iter()
+                .map(|l| {
+                    let r = l.ring.as_ref().expect("ring");
+                    (r.pushed, r.k.len(), l.hists.clone())
+                })
+                .collect(),
+        }
+    }
+
+    pub fn depth_rewind(&mut self, m: &DepthMark) {
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        for (l, (pushed, klen, hists)) in self.cache.layers.iter_mut().zip(&m.apps) {
+            let r = l.ring.as_mut().expect("ring");
+            r.pushed = *pushed;
+            r.k.truncate(*klen);
+            r.v.truncate(*klen);
+            l.hists.clone_from(hists);
+            l.len = *pushed;
+        }
+    }
+
+    /// Allocate every application's ring on the card now (a server's warm-up),
+    /// so the first request does not pay for it. False if the card refused one.
+    pub fn depth_prepare(&mut self) -> bool {
+        self.cache.layers.iter_mut().filter_map(|l| l.ring.as_mut()).all(|r| r.device(r.width))
+    }
+
+    /// Positions the state covers.
+    pub fn depth_pos(&self) -> usize {
+        self.cache.layers.iter().filter_map(|l| l.ring.as_ref()).map(|r| r.pushed).max().unwrap_or(0)
+    }
+
+    /// A full copy of the state (KV rows included), in the looped engine's
+    /// snapshot format so a system prefix cached on disk stays valid.
+    pub(crate) fn depth_snapshot(&mut self) -> Result<crate::loopedtrans::LoopSnapshot, String> {
+        self.dev.sync_host(&mut self.cache);
+        let pos = self.depth_pos();
+        let mut apps = Vec::with_capacity(self.cache.layers.len());
+        for l in &self.cache.layers {
+            let r = l.ring.as_ref().ok_or("no ring")?;
+            apps.push(crate::loopedtrans::AppSnapshot { ring: r.save(r.width)?, hists: l.hists.clone() });
+        }
+        Ok(crate::loopedtrans::LoopSnapshot { pos, apps })
+    }
+
+    /// Put a [`Model::depth_snapshot`] back; false (state unusable, reset it)
+    /// when it does not fit this model.
+    pub(crate) fn depth_restore(&mut self, s: &crate::loopedtrans::LoopSnapshot) -> bool {
+        self.dev.sync_host(&mut self.cache);
+        self.dev.invalidate();
+        if s.apps.len() != self.cache.layers.len() {
+            return false;
+        }
+        for (l, p) in self.cache.layers.iter_mut().zip(&s.apps) {
+            if p.hists.iter().zip(&l.hists).any(|(a, b)| a.len() != b.len()) {
+                return false;
+            }
+            let Some(r) = l.ring.as_mut() else { return false };
+            let w = r.width;
+            if !r.load(&p.ring, w) {
+                return false;
+            }
+            l.hists.clone_from(&p.hists);
+            l.len = s.pos;
+        }
+        true
     }
 }

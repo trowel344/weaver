@@ -54,7 +54,7 @@ mod native_tests;
 pub use config::{LoopCfg, LoopConfig};
 pub use experts::e4m3_to_f32;
 pub use kv::{AppState, LoopState};
-pub(crate) use kv::LoopSnapshot;
+pub(crate) use kv::{AppSnapshot, LoopSnapshot};
 pub use layer::{Conv, Controller, ExpertFmt, Experts, Lin, NativeSpec};
 pub use spec::{spec_env, SpecDecoder, SpecStats};
 
@@ -73,7 +73,7 @@ pub(crate) fn rewind(st: &mut LoopState, mark: &LoopMark) {
 pub use model::{prefill_chunk, LoopLayer, LoopModel};
 
 pub(crate) use cache::{nat_store, q3_autoload, q3_store, read_blob, slot_layout, GpuExperts, Prefetch};
-pub(crate) use experts::expert_forward;
+pub(crate) use experts::{expert_forward, expert_forward_caps};
 pub(crate) use kv::{
     KvRing, DevHist, kv_row_bytes, l2clip, mix, mix_rows, par_rows, rms, rms_rows, Depth,
 };

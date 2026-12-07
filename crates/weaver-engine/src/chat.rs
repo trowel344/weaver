@@ -35,7 +35,7 @@ use crate::cfg::AttnKind;
 use crate::expert::{ExpertSource, NoExperts, PagingStats, Q4Paged};
 use crate::gen::{resume_prefix, sample, GenConfig, Rng};
 use crate::gpu;
-use crate::loopedtrans::{LoopConfig, LoopMark, LoopModel, LoopSnapshot, LoopState};
+use crate::loopedtrans::{LoopConfig, LoopModel, LoopSnapshot};
 use crate::model::Model;
 use crate::mtpdec::{MtpDecoder, SpecFeed};
 use crate::tokenizer::Tokenizer;
@@ -403,8 +403,10 @@ struct Session {
 /// A depth-mixed checkpoint's decoder plus the exact ids its state covers.
 /// The state only ever grows: each turn feeds what the history added since.
 struct InkChat {
-    model: LoopModel,
-    state: LoopState,
+    /// The checkpoint on the general engine (`crate::depth`); its cache is the
+    /// conversation's state.
+    model: crate::model::Model,
+    experts: crate::expert::native::NativeExperts,
     fed: Vec<u32>,
     /// Length of the last request's prompt (the state does not cover the
     /// reply). A harness re-sends the reply as text, which does not tokenize
@@ -412,7 +414,7 @@ struct InkChat {
     /// here; rewinding to this point re-reads only the reply and what follows.
     prompt_len: usize,
     /// The state at `prompt_len`, for that rewind.
-    mark: Option<LoopMark>,
+    mark: Option<crate::depth::DepthMark>,
     /// The decoded state at the end of the leading system turn, keyed by its
     /// ids. A harness starts every conversation with the same multi-thousand-
     /// token system prompt; restoring this skips that prefill.
@@ -1096,14 +1098,14 @@ impl Session {
                 eprintln!("  /help for commands; /quit or Ctrl-D to exit");
             }
         }
-        let mut state = model.new_state(opts.ctx);
+        // The general engine runs it from here on: the same weights and pager,
+        // its layers as relative-attention blocks over a depth mixture.
+        let (mut model, experts) = model.into_general(opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
         // A server warm-up pays for the device KV rings once; do it now rather
         // than inside the first request. The rings are also what a restored
         // system prefix is copied into.
-        if use_gpu && opts.serving {
-            if let Err(e) = model.prepare_device_state(&mut state) {
-                eprintln!("  ink: device KV not preallocated: {e}");
-            }
+        if use_gpu && opts.serving && !model.depth_prepare() {
+            eprintln!("  ink: device KV not preallocated");
         }
         // One snapshot per checkpoint, named by its canonical path: a harness
         // sends the same multi-thousand-token system turn every run, so a
@@ -1117,7 +1119,7 @@ impl Session {
             model: None,
             ink: Some(InkChat {
                 model,
-                state,
+                experts,
                 fed: Vec::new(),
                 prompt_len: 0,
                 mark: None,
@@ -1156,7 +1158,7 @@ impl Session {
             d.reset();
         }
         if let Some(ink) = self.ink.as_mut() {
-            ink.state = ink.model.new_state(self.max_ctx);
+            ink.model.reset();
             ink.fed.clear();
         }
     }
@@ -1452,7 +1454,7 @@ impl Session {
         self.cancel.store(false, Ordering::Relaxed);
         let ink = self.ink.as_mut().expect("ink session");
         if !ids.starts_with(&ink.fed) {
-            ink.state = ink.model.new_state(self.max_ctx);
+            ink.model.reset();
             ink.fed.clear();
         }
         let resumed = ink.fed.len();
@@ -1461,10 +1463,7 @@ impl Session {
         // The new part of the prompt in batched chunks: every layer sees a
         // chunk's rows together; only the last row is scored.
         if resumed < ids.len() {
-            let mut rows = ink.model.forward(&mut ink.state, &ids[resumed..], false).map_err(|e| e.to_string())?;
-            if let Some(l) = rows.pop() {
-                scores = l;
-            }
+            scores = ink.model.forward(&ids[resumed..], &mut ink.experts);
             ink.fed.extend_from_slice(&ids[resumed..]);
         }
         if scores.is_empty() {
@@ -1505,7 +1504,7 @@ impl Session {
             if step + 1 == max_new {
                 break;
             }
-            scores = ink.model.step(&mut ink.state, tok, true).map_err(|e| e.to_string())?.expect("scores");
+            scores = ink.model.forward(&[tok], &mut ink.experts);
             ink.fed.push(tok);
         }
         let decode_s = t_first.elapsed().as_secs_f64();

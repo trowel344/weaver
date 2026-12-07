@@ -63,13 +63,14 @@ impl Drop for LoopState {
 /// A full copy of a [`LoopState`] at one position, for reusing a decoded
 /// system prefix across conversations (see `LoopState::snapshot`).
 pub(crate) struct LoopSnapshot {
-    pos: usize,
-    apps: Vec<AppSnapshot>,
+    pub(crate) pos: usize,
+    pub(crate) apps: Vec<AppSnapshot>,
 }
 
-struct AppSnapshot {
-    ring: RingRows,
-    hists: [Vec<f32>; 4],
+pub(crate) struct AppSnapshot {
+    pub(crate) ring: RingRows,
+    /// K, V, attention output, MoE output.
+    pub(crate) hists: [Vec<f32>; 4],
 }
 
 impl LoopState {

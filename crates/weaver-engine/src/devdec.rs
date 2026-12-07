@@ -157,6 +157,8 @@ pub struct Parts<'a> {
     /// A hyper-connection model's streams: the head's reduce, the n-gram block
     /// and its state. `None` for a plain residual.
     pub streams: Option<&'a mut crate::model::Streams>,
+    /// A depth-mixture model's residual, loop and head (`crate::depth`).
+    pub depth: Option<&'a crate::depth::DepthNet>,
 }
 
 /// The device-resident decode's state for one `Model`.
@@ -176,6 +178,11 @@ pub struct DevDecode {
     /// The multi-row verifier's buffers (speculative decoding), built on first use.
     #[cfg(cuda)]
     ver: Option<imp::verify::Verify>,
+    /// A depth-mixture model's step (`imp::depth`), and whether building it failed.
+    #[cfg(cuda)]
+    deng: Option<imp::depth::DepthStep>,
+    #[cfg(cuda)]
+    dfailed: bool,
 }
 
 impl Default for DevDecode {
@@ -190,6 +197,10 @@ impl Default for DevDecode {
             failed: None,
             #[cfg(cuda)]
             ver: None,
+            #[cfg(cuda)]
+            deng: None,
+            #[cfg(cuda)]
+            dfailed: false,
         }
     }
 }
@@ -208,8 +219,12 @@ impl DevDecode {
         }
         #[cfg(cuda)]
         {
-            let eng = self.eng.as_ref().expect("device state without an engine");
-            assert!(eng.download_states(cache), "device GatedDeltaNet state could not be read back");
+            if let Some(d) = &self.deng {
+                assert!(d.download(cache), "device convolution histories could not be read back");
+            } else {
+                let eng = self.eng.as_ref().expect("device state without an engine");
+                assert!(eng.download_states(cache), "device GatedDeltaNet state could not be read back");
+            }
         }
         #[cfg(not(cuda))]
         let _ = cache;
@@ -305,6 +320,9 @@ impl DevDecode {
         }
         #[cfg(cuda)]
         {
+            if let Some(net) = parts.depth {
+                return self.step_depth(net, parts, token, experts);
+            }
             if !self.ensure(&mut parts) {
                 return None;
             }
@@ -336,6 +354,43 @@ impl DevDecode {
                 }
             }
         }
+    }
+}
+
+impl DevDecode {
+    /// [`Self::step`] for a depth-mixture model.
+    #[cfg(cuda)]
+    fn step_depth(&mut self, net: &crate::depth::DepthNet, parts: Parts<'_>, token: u32, experts: &mut dyn ExpertSource) -> Option<Vec<f32>> {
+        if !enabled() || self.dfailed || !crate::gpu::init() {
+            return None;
+        }
+        if self.deng.is_none() {
+            self.deng = imp::depth::DepthStep::build(net, parts.layers, parts.head, parts.norm, parts.cfg.vocab, parts.cfg.hidden, parts.cache);
+            if self.deng.is_none() {
+                self.dfailed = true;
+                if std::env::var_os("WEAVER_TUI").is_none() {
+                    eprintln!("  devdec: device decode unavailable for this depth-mixture model; decoding on the host path");
+                }
+                return None;
+            }
+        }
+        let d = self.deng.as_mut().expect("depth step");
+        if !self.dev_valid {
+            debug_assert!(self.host_valid);
+            if !d.upload(parts.cache) {
+                return None;
+            }
+            self.dev_valid = true;
+        }
+        let t0 = std::time::Instant::now();
+        let out = d.step(net, parts.layers, parts.cache, parts.cfg.vocab, parts.cfg.hidden, token, experts);
+        use std::sync::atomic::Ordering::Relaxed;
+        STEP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        if out.is_some() {
+            STEPS.fetch_add(1, Relaxed);
+            self.host_valid = false;
+        }
+        out
     }
 }
 
@@ -478,6 +533,7 @@ impl DevDecode {
 
 #[cfg(cuda)]
 mod imp {
+    pub(crate) mod depth;
     pub(super) mod verify;
     use super::{Parts, FAST, GPU_NS, PAGER_NS, SYNC_NS};
     use crate::attn::{Attn, KvCache};
@@ -1391,7 +1447,7 @@ mod imp {
             token: u32,
             experts: &mut dyn ExpertSource,
         ) -> Option<Vec<f32>> {
-            let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache, mut streams } = parts;
+            let Parts { cfg, layers: mlayers, embed, head: _, norm: _, cache, mut streams, depth: _ } = parts;
             let Engine {
                 layers,
                 head,

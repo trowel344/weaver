@@ -34,6 +34,7 @@ pub mod calib_seq;
 pub mod cfg;
 pub mod defer;
 pub mod depth;
+mod depth_dev;
 pub mod describe;
 pub mod expert;
 pub mod gen;

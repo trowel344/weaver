@@ -1013,6 +1013,17 @@ pub fn moe_block(
         if let Some(y) = moe_on_source(&routes, x, n, hidden, layer, p.top_k, experts) {
             return y;
         }
+        // The card declined: the source's own host path, row by row.
+        let mut y = Vec::with_capacity(n * hidden);
+        for (r, (sel, w)) in routes.iter().enumerate() {
+            match experts.host_moe(layer, sel, w, &x[r * hidden..(r + 1) * hidden]) {
+                Some(o) => y.extend(o),
+                None => break,
+            }
+        }
+        if y.len() == n * hidden {
+            return y;
+        }
     }
     // `WEAVER_ROUTE_TRACE=<path>`: one `layer id:weight ...` line per routed
     // row, for studying router skew (dynamic top-k). Gated to single-row calls

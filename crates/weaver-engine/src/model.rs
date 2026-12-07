@@ -162,7 +162,7 @@ pub struct Model {
     /// [`Model::cache_mut`], [`Model::take_cache`] or [`Model::set_cache`],
     /// which bring it home first.
     pub(crate) cache: KvCache,
-    dev: crate::devdec::DevDecode,
+    pub(crate) dev: crate::devdec::DevDecode,
     /// The last [`Model::verify_rows`] ran on the device, so its rollback is
     /// the device's (no recurrent state crosses the bus).
     vdev: bool,
@@ -1528,6 +1528,7 @@ impl Model {
             norm: &self.norm,
             cache: &mut self.cache,
             streams: self.streams.as_deref_mut(),
+            depth: self.depth.as_deref(),
         };
         self.dev.prepare(parts)
     }
@@ -1593,7 +1594,8 @@ impl Model {
     /// difference between ~1 GiB and ~15 GiB of host memory. Within a chunk each
     /// expert a layer needs is read once and runs over all of its rows.
     pub fn forward(&mut self, tokens: &[u32], experts: &mut dyn ExpertSource) -> Vec<f32> {
-        let chunk = prefill_chunk();
+        // A depth-mixture model groups its own prompt (layer-major on the card).
+        let chunk = if self.depth.is_some() { usize::MAX } else { prefill_chunk() };
         let last = if tokens.len() <= chunk {
             self.forward_impl(tokens, experts, None).last
         } else {
@@ -1754,6 +1756,7 @@ impl Model {
                 norm: &self.norm,
                 cache: &mut self.cache,
                 streams: self.streams.as_deref_mut(),
+                depth: self.depth.as_deref(),
             };
             if let Some(last) = self.dev.step(parts, tokens[0], experts) {
                 return ForwardOut { rows: vec![last.clone()], last, exit: None, hidden: Vec::new() };
@@ -2055,6 +2058,7 @@ impl Model {
                     norm: &self.norm,
                     cache: &mut self.cache,
                     streams: self.streams.as_deref_mut(),
+                    depth: self.depth.as_deref(),
                 };
                 match self.dev.step(parts, t, experts) {
                     Some(l) => {
@@ -2424,6 +2428,7 @@ impl Model {
                 norm: &self.norm,
                 cache: &mut self.cache,
                 streams: self.streams.as_deref_mut(),
+                depth: self.depth.as_deref(),
             };
             if let Some((rows, hidden)) =
                 self.dev.verify_rows(parts, crate::devdec::VerifyInput::Tokens(tokens), true, experts)
@@ -2460,6 +2465,7 @@ impl Model {
             norm: &self.norm,
             cache: &mut self.cache,
             streams: self.streams.as_deref_mut(),
+            depth: self.depth.as_deref(),
         };
         self.dev.verify_rows(parts, crate::devdec::VerifyInput::Vecs(x), want_logits, experts)
     }
@@ -2486,6 +2492,7 @@ impl Model {
             norm: &self.norm,
             cache: &mut self.cache,
             streams: self.streams.as_deref_mut(),
+            depth: self.depth.as_deref(),
         };
         self.dev.verify_rows(parts, crate::devdec::VerifyInput::Cat { cat, fc }, want_logits, experts)
     }
@@ -2502,6 +2509,7 @@ impl Model {
             norm: &self.norm,
             cache: &mut self.cache,
             streams: self.streams.as_deref_mut(),
+            depth: self.depth.as_deref(),
         };
         self.dev.prepare_with_verify(parts)
     }
@@ -2852,6 +2860,14 @@ impl Drop for Model {
             }
         }
         let mut f = |p: usize, n: usize| crate::gpu::forget(p, n);
+        for d in self.layers.iter().filter_map(|l| l.depth.as_deref()) {
+            f(d.router.as_ptr() as usize, d.router.len());
+            for c in d.ctrl.iter().flat_map(|cs| cs.iter()) {
+                for t in [&c.down, &c.gain, &c.forget] {
+                    w(t, &mut f);
+                }
+            }
+        }
         w(&self.embed, &mut f);
         w(&self.lm_head, &mut f);
         v(&self.norm, &mut f);
@@ -2870,6 +2886,11 @@ impl Drop for Model {
                 Attn::Rel(r) => {
                     for t in [&r.wq, &r.wk, &r.wv, &r.wr, &r.wg, &r.ws, &r.wo] {
                         w(t, &mut f);
+                    }
+                    for c in [&r.kconv, &r.vconv] {
+                        if let Some((p, _)) = &c.dynamic {
+                            w(p, &mut f);
+                        }
                     }
                 }
                 Attn::Mla(m) => {

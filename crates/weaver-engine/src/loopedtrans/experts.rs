@@ -147,12 +147,18 @@ pub(crate) fn native_gemv_host(ty: u32, data: &[u8], rows: usize, cols: usize, o
 }
 
 pub(crate) fn expert_forward(st: &SafeTensors, ex: &Experts, e: usize, weight: f32, x: &[f32], c: &LoopConfig) -> io::Result<Vec<f32>> {
+    expert_forward_caps(st, ex, e, weight, x, c.gate_cap, c.up_cap)
+}
+
+/// One expert on the host: the capped SwiGLU `gc tanh(g/gc) sigmoid(g) * uc
+/// tanh(u/uc)` (caps of 1e6 are plain SwiGLU), times `weight`.
+pub(crate) fn expert_forward_caps(st: &SafeTensors, ex: &Experts, e: usize, weight: f32, x: &[f32], gate_cap: f32, up_cap: f32) -> io::Result<Vec<f32>> {
     if let Some(n) = ex.nat {
         let b = read_blob(st, ex, e)?;
         let hdr = super::gguf::NAT_HDR;
         let mut gu = vec![0.0f32; ex.rows13];
-        native_gemv_host(n.ty13, &b[hdr..n.off2], ex.rows13, ex.cols13, ex.outer13[e], x, &mut gu)?;
-        let (gc, uc) = (c.gate_cap, c.up_cap);
+        native_gemv_host(n.ty13, &b[hdr..n.off2], ex.rows13, ex.cols13, ex.outer13.get(e).copied().unwrap_or(1.0), x, &mut gu)?;
+        let (gc, uc) = (gate_cap, up_cap);
         let act: Vec<f32> = (0..ex.rows13 / 2)
             .map(|j| {
                 let (g, u) = (gu[2 * j], gu[2 * j + 1]);
@@ -160,14 +166,14 @@ pub(crate) fn expert_forward(st: &SafeTensors, ex: &Experts, e: usize, weight: f
             })
             .collect();
         let mut y = vec![0.0f32; ex.rows2];
-        native_gemv_host(n.ty2, &b[n.off2..], ex.rows2, ex.cols2, ex.outer2[e], &act, &mut y)?;
+        native_gemv_host(n.ty2, &b[n.off2..], ex.rows2, ex.cols2, ex.outer2.get(e).copied().unwrap_or(1.0), &act, &mut y)?;
         return Ok(y);
     }
     let (p13, s13) = read_expert(st, ex, &ex.w13, e, ex.rows13, ex.cols13)?;
     let o13 = if ex.fmt == ExpertFmt::Nvfp4 { ex.outer13[e] } else { 1.0 };
     let mut gu = vec![0.0f32; ex.rows13];
     packed_gemv(ex.fmt, &p13, &s13, ex.rows13, ex.cols13, o13, x, &mut gu);
-    let (gc, uc) = (c.gate_cap, c.up_cap);
+    let (gc, uc) = (gate_cap, up_cap);
     let act: Vec<f32> = (0..ex.rows13 / 2)
         .map(|j| {
             // Rows are interleaved: even = gate, odd = up.

@@ -89,12 +89,30 @@ pub(crate) fn arch_of(c: &LoopConfig) -> ArchConfig {
 }
 
 impl LoopModel {
+    /// [`into_general`](Self::into_general), continuing from `st` (a prefill the
+    /// looped engine ran): its rings and histories become the cache's.
+    pub fn into_general_from(self, ctx: usize, mut st: LoopState) -> io::Result<(Model, NativeExperts)> {
+        #[cfg(cuda)]
+        devstep::hists_to_host(&mut st);
+        let (mut m, ex) = self.into_general(ctx)?;
+        if st.apps.len() != m.cache.layers.len() {
+            return Err(bad("the state belongs to another schedule"));
+        }
+        for (lc, a) in m.cache.layers.iter_mut().zip(st.apps.iter_mut()) {
+            let ring = std::mem::replace(&mut a.ring, KvRing::new(1, 1, 0, false));
+            lc.ring = Some(ring);
+            lc.hists = [std::mem::take(&mut a.k_hist), std::mem::take(&mut a.v_hist), std::mem::take(&mut a.attn_hist), std::mem::take(&mut a.mlp_hist)];
+            lc.len = st.pos;
+        }
+        Ok((m, ex))
+    }
+
     /// This model as a general [`Model`] with a context of `ctx`, and the
-    /// expert source over its pager. `None` when its experts are not paged on
-    /// the card (the shared source needs the pager).
+    /// expert source over its pager (without a card, the source runs the
+    /// experts on the host).
     pub fn into_general(mut self, ctx: usize) -> io::Result<(Model, NativeExperts)> {
         let c = self.cfg.clone();
-        let gx = self.gpu_experts.take().ok_or_else(|| bad("the general engine needs the experts paged on the card"))?;
+        let gx = self.gpu_experts.take();
         // The full descriptors (with each expert's outer scales), not `spec()`.
         let specs: Vec<Experts> = self.layers.iter_mut().map(|l| { let s = l.experts.spec(); std::mem::replace(&mut l.experts, s) }).collect();
         let experts = NativeExperts::from_parts(gx, self.filler.take(), self.prefetch.take(), c.expert_geom(), specs, self.st.clone());
@@ -130,7 +148,8 @@ impl LoopModel {
                 eps: c.eps,
                 table_dev: std::sync::atomic::AtomicU64::new(table_dev),
             };
-            let router = std::mem::take(&mut l.router.w).into_iter().map(crate::math::bf16_to_f32).collect();
+            let router_bf16 = std::mem::take(&mut l.router.w);
+            let router = router_bf16.iter().map(|&v| crate::math::bf16_to_f32(v)).collect();
             let mlp = Mlp::Moe(MoEParams {
                 gate: router,
                 gate_bias: None,
@@ -161,6 +180,7 @@ impl LoopModel {
                 attn_conv: static_taps(&mut l.attn_conv),
                 mlp_conv: static_taps(&mut l.mlp_conv),
                 ctrl,
+                router: router_bf16,
             };
             layers.push(Layer { input_norm: Vec::new(), post_norm: Vec::new(), attn: Attn::Rel(Box::new(attn)), mlp, hyper: None, ple: None, depth: Some(Box::new(depth)) });
         }
@@ -182,6 +202,7 @@ impl LoopModel {
             looped: c.looped.as_ref().map(|l| Loop { start: l.start, end: l.end, passes: l.passes }),
             msg_q: std::mem::take(&mut self.msg_q),
             msg_kv_q: std::mem::take(&mut self.msg_kv_q),
+            consts: Default::default(),
         };
         let mut m = Model::from_layers(arch_of(&c), layers, std::mem::take(&mut self.norm), KvWidth::F32);
         m.lm_head = take(&mut self.unembed);
@@ -203,5 +224,78 @@ impl LoopModel {
         // card copies when it drops.
         self.on_gpu = false;
         Ok((m, experts))
+    }
+}
+
+#[cfg(all(test, cuda))]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Option<std::path::PathBuf> {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        [here.join("../../target/hf"), here.join("../../../../../target/hf"), here.join("../../../../target/hf")]
+            .into_iter()
+            .map(|d| d.join(name))
+            .find(|d| d.join("config.json").is_file())
+    }
+
+    fn worst(a: &[f32], b: &[f32]) -> f32 {
+        let scale = b.iter().fold(0.0f32, |m, x| if x.is_finite() { m.max(x.abs()) } else { m }).max(1e-3);
+        a.iter().zip(b).fold(0.0f32, |w, (x, y)| if x.is_finite() || y.is_finite() { w.max((x - y).abs() / scale) } else { w })
+    }
+
+    /// The general engine against the looped engine on the same checkpoint:
+    /// a prefill on the card, then decode steps on the card, logits compared.
+    /// Stops at the first token where they part by more than fp32 reordering
+    /// can (a router near-tie), having compared at least eight.
+    fn parity(family: &str) {
+        let Some(dir) = fixture(family) else {
+            eprintln!("SKIP {family}: no fixture");
+            return;
+        };
+        std::env::set_var("WEAVER_LOOP_EXPERT_MIB", "96");
+        let ids: Vec<u32> = include_str!("../../tests/inkling_ids.txt").trim().split(',').map(|s| s.parse().unwrap()).collect();
+        let (pre, rest) = ids.split_at(8);
+        let looped = LoopModel::load_opts(&dir, true).expect("load");
+        if !looped.has_devstep() {
+            eprintln!("{family}: no device step; skipped");
+            return;
+        }
+        // Token by token: the device step on both sides. (A prompt through the
+        // host path is not compared: when the GEMM declines a few-row batch, the
+        // looped engine's projections fall back to bf16 on the host and the
+        // general engine's to the card's 4-bit copies, which on these random
+        // tiny weights differ by far more than rounding.)
+        let _ = (pre, rest);
+        let mut st = looped.new_state(256);
+        let want: Vec<Vec<f32>> = ids.iter().map(|&id| looped.step(&mut st, id, true).unwrap().unwrap()).collect();
+        drop((st, looped));
+        let (mut g, mut ex) = LoopModel::load_opts(&dir, true).expect("load").into_general(256).expect("general");
+        let got: Vec<Vec<f32>> = ids.iter().map(|&id| g.forward(&[id], &mut ex)).collect();
+        let mut compared = 0;
+        for (t, (a, b)) in want.iter().zip(&got).enumerate() {
+            let w = worst(b, a);
+            if w > 1e-3 {
+                eprintln!("{family}: parted at token {t} by {w:.2e}");
+                break;
+            }
+            compared += 1;
+        }
+        eprintln!("{family}: {compared} of {} tokens agree", want.len());
+        assert!(compared >= 8, "{family}: the general engine diverged from the looped one after {compared} tokens");
+        // The host path continues from the device's state (histories come home).
+        g.set_device_decode(false);
+        let h = g.forward(&[ids[0]], &mut ex);
+        assert!(h.iter().all(|v| v.is_finite() || *v == f32::NEG_INFINITY), "{family}: host continuation produced NaN");
+    }
+
+    #[test]
+    fn general_engine_matches_looped_flat() {
+        parity("tiny-inkling2");
+    }
+
+    #[test]
+    fn general_engine_matches_looped_loop() {
+        parity("tiny-inkling2-loop");
     }
 }

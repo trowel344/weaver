@@ -148,6 +148,13 @@ pub trait ExpertSource {
         false
     }
 
+    /// One row's routed experts on the host, for a source that runs its own
+    /// MoE ([`Self::runs_moe`]) when its card path declines: the weighted sum,
+    /// or `None` (the caller's generic per-expert path).
+    fn host_moe(&mut self, _layer: usize, _ids: &[u32], _weights: &[f32], _x: &[f32]) -> Option<Vec<f32>> {
+        None
+    }
+
     fn moe_dev(&mut self, _layer: usize, _ids: &[u32], _weights: &[f32], _x_dev: u64, _out_dev: u64, _n: usize) -> Option<bool> {
         None
     }

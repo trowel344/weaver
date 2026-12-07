@@ -1802,18 +1802,15 @@ fn finish_ink_part(
 /// Read `ids` into a depth-mixed state in slices of `chunk` tokens, appending
 /// what was read to `fed`, and return the last row's scores.
 fn ink_prefill(
-    model: &crate::loopedtrans::LoopModel,
-    state: &mut crate::loopedtrans::LoopState,
+    model: &mut crate::model::Model,
+    experts: &mut crate::expert::native::NativeExperts,
     fed: &mut Vec<u32>,
     ids: &[u32],
     chunk: usize,
 ) -> Result<Vec<f32>, String> {
     let mut scores = Vec::new();
     for part in ids.chunks(chunk) {
-        let mut rows = model.forward(state, part, false).map_err(|e| e.to_string())?;
-        if let Some(l) = rows.pop() {
-            scores = l;
-        }
+        scores = model.forward(part, experts);
         fed.extend_from_slice(part);
     }
     Ok(scores)
@@ -1828,7 +1825,6 @@ fn generate_ink(
     emit: &mut dyn FnMut(&str) -> bool,
     think: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Outcome, String> {
-    let max_ctx = sess.max_ctx;
     let (ink, tk) = {
         let Session { ink, tk, .. } = sess;
         (ink.as_mut().expect("ink session"), &*tk)
@@ -1847,7 +1843,7 @@ fn generate_ink(
             && ink.mark.is_some();
         if reuse {
             if let Some(m) = ink.mark.as_ref() {
-                crate::loopedtrans::rewind(&mut ink.state, m);
+                ink.model.depth_rewind(m);
             }
             ink.fed.truncate(at);
         } else if let Some(sys) = params.sys_ids.as_deref() {
@@ -1857,14 +1853,14 @@ fn generate_ink(
             if ids.starts_with(sys) && sys.len() >= 128 && sys.len() < ids.len() {
                 let cached = ink.sys_snap.as_ref().is_some_and(|c| c.ids == sys);
                 let mut restored =
-                    cached && ink.state.restore(&ink.sys_snap.as_ref().unwrap().snap);
+                    cached && ink.model.depth_restore(&ink.sys_snap.as_ref().unwrap().snap);
                 if !restored {
                     // A fresh process has not seen the prompt yet; the snapshot
                     // an earlier run wrote is still on disk.
                     let tr = Instant::now();
                     match crate::loopedtrans::LoopSnapshot::load(&ink.sys_cache, ink.sys_key, sys) {
                         Ok(Some(snap)) => {
-                            if ink.state.restore(&snap) {
+                            if ink.model.depth_restore(&snap) {
                                 eprintln!(
                                     "  ink: system prefix restored from disk ({} tokens, {:.0} ms)",
                                     sys.len(),
@@ -1884,15 +1880,15 @@ fn generate_ink(
                     ink.fed.clear();
                     ink.fed.extend_from_slice(sys);
                 } else {
-                    ink.state = ink.model.new_state(max_ctx);
+                    ink.model.reset();
                     ink.fed.clear();
                 }
             } else {
-                ink.state = ink.model.new_state(max_ctx);
+                ink.model.reset();
                 ink.fed.clear();
             }
         } else {
-            ink.state = ink.model.new_state(max_ctx);
+            ink.model.reset();
             ink.fed.clear();
         }
     }
@@ -1925,8 +1921,8 @@ fn generate_ink(
         // Read the system turn as its own group so its end state can be kept.
         if resumed < sys_len {
             match ink_prefill(
-                &ink.model,
-                &mut ink.state,
+                &mut ink.model,
+                &mut ink.experts,
                 &mut ink.fed,
                 &ids[resumed..sys_len],
                 chunk,
@@ -1934,7 +1930,7 @@ fn generate_ink(
                 Ok(s) => {
                     scores = s;
                     resumed = sys_len;
-                    match ink.state.snapshot(ink.model.conv_width()) {
+                    match ink.model.depth_snapshot() {
                         Ok(snap) => {
                             // Keep it across restarts: a harness sends the same
                             // system turn every run, so the first request after
@@ -1954,7 +1950,7 @@ fn generate_ink(
                     eprintln!(
                         "  ink: {chunk}-token prefill group failed ({e}); reading in 128-token slices"
                     );
-                    ink.state = ink.model.new_state(max_ctx);
+                    ink.model.reset();
                     ink.fed.clear();
                     resumed = 0;
                     hit = 0;
@@ -1965,8 +1961,8 @@ fn generate_ink(
         }
         if resumed < ids.len() {
             scores = match ink_prefill(
-                &ink.model,
-                &mut ink.state,
+                &mut ink.model,
+                &mut ink.experts,
                 &mut ink.fed,
                 &ids[resumed..],
                 chunk,
@@ -1976,12 +1972,12 @@ fn generate_ink(
                     eprintln!(
                         "  ink: {chunk}-token prefill group failed ({e}); reading in 128-token slices"
                     );
-                    ink.state = ink.model.new_state(max_ctx);
+                    ink.model.reset();
                     ink.fed.clear();
                     resumed = 0;
                     hit = 0;
                     chunk = 128;
-                    ink_prefill(&ink.model, &mut ink.state, &mut ink.fed, ids, chunk)
+                    ink_prefill(&mut ink.model, &mut ink.experts, &mut ink.fed, ids, chunk)
                         .map_err(|e| e.to_string())?
                 }
                 Err(e) => return Err(e),
@@ -1995,7 +1991,7 @@ fn generate_ink(
     // Keep the state at the end of this prompt: the next request's rendering
     // of the reply may not match the generated tokens, and this is where the
     // next prompt is known to share its prefix.
-    ink.mark = Some(crate::loopedtrans::mark(&mut ink.state));
+    ink.mark = Some(ink.model.depth_mark());
     ink.prompt_len = ids.len();
     let cfg = GenConfig {
         max_new: params.max_new,
@@ -2117,11 +2113,7 @@ fn generate_ink(
             finish = "length";
             break;
         }
-        scores = ink
-            .model
-            .step(&mut ink.state, tok, true)
-            .map_err(|e| e.to_string())?
-            .expect("scores");
+        scores = ink.model.forward(&[tok], &mut ink.experts);
         ink.fed.push(tok);
     }
     if alive {
@@ -2135,23 +2127,10 @@ fn generate_ink(
             "  ink ttft: prefill {:.0} ms, first text {:.0} ms",
             prefill_ms, first_ms
         );
-        if let Some((slots, hits, misses, bytes)) = ink.model.expert_cache_stats() {
-            eprintln!(
-                "  ink experts: {slots} slots, {hits} hits, {misses} misses, {:.0} MiB copied",
-                bytes as f64 / 1048576.0
-            );
-        }
-        if let Some((held, cap, hits, saves, min_avail)) = ink.model.ram_tier_stats() {
-            eprintln!(
-                "  ink ram tier: {:.0}/{:.0} MiB held, {hits} hits, {saves} saved, min avail {:.0} MiB",
-                held as f64 / 1048576.0,
-                cap as f64 / 1048576.0,
-                min_avail as f64 / 1048576.0
-            );
-        }
-        if let Some((issued, used, dropped)) = ink.model.prefetch_stats() {
-            eprintln!("  ink prefetch: {issued} issued, {used} used, {dropped} dropped");
-        }
+        let (hits, misses) = ink.experts.hits();
+        eprintln!("  ink experts: {} slots, {hits} hits, {misses} misses", ink.experts.slots());
+        let (held, rh, saves) = ink.experts.ram_stats();
+        eprintln!("  ink ram tier: {:.0} MiB held, {rh} hits, {saves} saved", held as f64 / 1048576.0);
         let (a, m, l) = crate::loopedtrans::prof();
         let (ld, rd, cp) = crate::loopedtrans::prof_load();
         eprintln!(

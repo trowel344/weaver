@@ -80,15 +80,32 @@ fn main() {
     // engine's text.
     if flag(&args, "--unified") {
         let (eos, u) = (m.cfg.eos.clone(), m.cfg.unpadded_vocab.min(m.cfg.vocab));
-        let (mut g, mut ex) = m.into_general(ctx).expect("into the general engine");
-        let chunk: usize = arg(&args, "--chunk").map_or(512, |v| v.parse().unwrap());
+        // `--looped-prefill`: the looped engine prefills (on the card) and the
+        // general engine continues from its state; the general engine's own
+        // prefill is still the host path.
         let t = Instant::now();
-        let mut last = Vec::new();
-        for part in ids.chunks(chunk) {
-            last = g.forward(part, &mut ex);
-        }
+        let (mut g, mut ex, mut last) = if flag(&args, "--looped-prefill") {
+            let mut st = m.new_state(ctx);
+            let last = m.forward(&mut st, &ids, false).expect("prefill").pop().expect("scores");
+            let (g, ex) = m.into_general_from(ctx, st).expect("into the general engine");
+            (g, ex, last)
+        } else {
+            let (mut g, mut ex) = m.into_general(ctx).expect("into the general engine");
+            let chunk: usize = arg(&args, "--chunk").map_or(usize::MAX, |v| v.parse().unwrap());
+            let mut last = Vec::new();
+            for part in ids.chunks(chunk) {
+                last = g.forward(part, &mut ex);
+            }
+            (g, ex, last)
+        };
         let pt = t.elapsed().as_secs_f64();
         println!("unified prefill {} tokens in {pt:.2}s ({:.1} tok/s)", ids.len(), ids.len() as f64 / pt);
+        let _ = &mut last;
+        let hwm = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.to_string())).unwrap_or_default();
+        println!("after prefill: {hwm}, rss now {:.0} MiB", rss_mib());
+        let (cap, filled, min_avail) = ex.ram_detail();
+        println!("after prefill: ram tier cap {:.0} MiB, {filled} filled in the background, min MemAvailable {:.2} GiB", cap as f64 / 1048576.0, min_avail as f64 / 1073741824.0);
+        let (h0, m0) = ex.hits();
         let t = Instant::now();
         let mut out = Vec::new();
         let mut next = argmax(&last[..u]) as u32;
@@ -102,6 +119,9 @@ fn main() {
         }
         let dt = t.elapsed().as_secs_f64();
         println!("unified decode {} tokens in {dt:.2}s ({:.2} tok/s)", out.len(), out.len() as f64 / dt);
+        let (h1, m1) = ex.hits();
+        let (held, rh, saves) = ex.ram_stats();
+        println!("unified decode cache: {:.1} misses/token (hit {:.3}); {} card slots; ram tier {:.0} MiB, {rh} hits, {saves} saved", (m1 - m0) as f64 / out.len().max(1) as f64, (h1 - h0) as f64 / (h1 - h0 + m1 - m0).max(1) as f64, ex.slots(), held as f64 / 1048576.0);
         if let Some(tk) = &tk {
             let text = tk.decode(&out);
             println!("gen text {:?}", if text.len() > 400 { &text[..text.char_indices().nth(400).map_or(text.len(), |c| c.0)] } else { &text });
