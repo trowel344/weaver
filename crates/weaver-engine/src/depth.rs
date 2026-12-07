@@ -16,6 +16,7 @@
 use crate::blocks::depth::{mix, mix_rows, Depth};
 use crate::blocks::relattn::mm;
 use crate::math::{rms, rms_rows, W};
+use crate::attn::ring::RingRows;
 use crate::model::{ForwardOpts, ForwardOut, Model};
 
 /// The loop: layers `start..end` run `passes` times.
@@ -46,6 +47,9 @@ pub struct DepthNet {
     /// controllers read them (attn and MoE from `msg_q`, K and V from `msg_kv_q`).
     pub msg_q: Vec<f32>,
     pub msg_kv_q: Vec<f32>,
+    /// Loaded for the card: attention rings, the device step and the device
+    /// prefill may run there. False keeps everything on the host.
+    pub on_card: bool,
     /// The device prefill's constants (norms, queries, scales, taps) on the
     /// card, by host address.
     pub(crate) consts: std::sync::Mutex<std::collections::HashMap<(usize, usize), u64>>,
@@ -128,13 +132,21 @@ impl LayerDepth {
     }
 }
 
+/// Load a depth-mixture checkpoint (Inkling 2, safetensors or GGUF) onto the
+/// general engine with a context of `ctx`: the model and its expert source.
+/// `gpu` false keeps everything on the host.
+pub fn load(dir: &std::path::Path, gpu: bool, ctx: usize) -> std::io::Result<(Model, crate::expert::native::NativeExperts)> {
+    crate::loopedtrans::LoopModel::load_with(dir, gpu, ctx)?.into_general(ctx)
+}
+
 impl Model {
     /// The forward pass of a depth-mixture model, on the host (attention on the
     /// card when it holds the rings).
     pub(crate) fn forward_depth(&mut self, tokens: &[u32], experts: &mut dyn crate::expert::ExpertSource, opts: ForwardOpts) -> ForwardOut {
         let n = tokens.len();
         // Decode on the card when it can hold the step.
-        if n == 1 && !opts.no_head && !opts.all_logits && crate::devdec::enabled() {
+        let on_card = self.depth.as_ref().is_some_and(|d| d.on_card);
+        if on_card && n == 1 && !opts.no_head && !opts.all_logits && crate::devdec::enabled() {
             let parts = crate::devdec::Parts {
                 cfg: &self.cfg,
                 layers: &self.layers,
@@ -153,7 +165,7 @@ impl Model {
         self.dev.sync_host(&mut self.cache);
         self.dev.invalidate();
         // A prompt on the card, layer-major.
-        if n > 1 && !opts.no_head && crate::depth_dev::usable(self, experts) {
+        if on_card && n > 1 && !opts.no_head && crate::depth_dev::usable(self, experts) {
             let rows = self.prefill_depth_dev(tokens, experts, opts.all_logits);
             let last = rows.last().cloned().unwrap_or_default();
             return ForwardOut { last, rows, exit: None, hidden: Vec::new() };
@@ -168,7 +180,7 @@ impl Model {
             x.extend(rms(&row, Some(&net.embed_norm), net.eps));
         }
         let mut state = Depth { blocks: Vec::new(), partial: x };
-        let card = crate::gpu::init();
+        let card = net.on_card && crate::gpu::init();
         // One application: the layer `i`, its cache `app`, and on a pass after
         // the first the message bank and the core offset of the layer.
         let mut run = |model: &mut Model, state: &mut Depth, i: usize, app: usize, bank: Option<(&Depth, usize)>| {
@@ -305,6 +317,183 @@ impl Model {
     }
 }
 
+/// A full copy of a depth model's state at one position (KV rows included),
+/// for reusing a decoded system prefix across conversations and restarts.
+pub(crate) struct DepthSnapshot {
+    pub(crate) pos: usize,
+    pub(crate) apps: Vec<AppSnap>,
+}
+
+pub(crate) struct AppSnap {
+    pub(crate) ring: RingRows,
+    /// K, V, attention output, MoE output.
+    pub(crate) hists: [Vec<f32>; 4],
+}
+
+impl DepthSnapshot {
+    /// Write this snapshot for reuse after a restart, tagged with `sig` (the
+    /// checkpoint it belongs to) and the exact `ids` it covers. Written to a
+    /// sibling `.tmp` and renamed, so an interrupted write cannot corrupt the
+    /// previous snapshot.
+    pub(crate) fn save(&self, path: &std::path::Path, sig: u64, ids: &[u32]) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        w.write_all(b"WSYS")?;
+        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&sig.to_le_bytes())?;
+        w.write_all(&(ids.len() as u32).to_le_bytes())?;
+        for id in ids {
+            w.write_all(&id.to_le_bytes())?;
+        }
+        w.write_all(&(self.pos as u64).to_le_bytes())?;
+        w.write_all(&(self.apps.len() as u32).to_le_bytes())?;
+        for a in &self.apps {
+            let r = &a.ring;
+            w.write_all(&(r.pushed as u64).to_le_bytes())?;
+            w.write_all(&[r.kvq, r.f16 as u8, r.host.is_some() as u8])?;
+            w.write_all(&(r.k.len() as u64).to_le_bytes())?;
+            w.write_all(&r.k)?;
+            w.write_all(&(r.v.len() as u64).to_le_bytes())?;
+            w.write_all(&r.v)?;
+            for h in &a.hists {
+                w.write_all(&(h.len() as u32).to_le_bytes())?;
+                write_f32s(&mut w, h)?;
+            }
+            if let Some((k, v)) = &a.ring.host {
+                w.write_all(&(k.len() as u32).to_le_bytes())?;
+                write_f32s(&mut w, k)?;
+                w.write_all(&(v.len() as u32).to_le_bytes())?;
+                write_f32s(&mut w, v)?;
+            }
+        }
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path)
+    }
+
+    /// [`save`](Self::save)'s inverse. `Ok(None)` when the file is absent or
+    /// belongs to another checkpoint or another prompt; a corrupt file is an
+    /// error the caller can ignore and re-prefill past.
+    pub(crate) fn load(path: &std::path::Path, sig: u64, ids: &[u32]) -> std::io::Result<Option<DepthSnapshot>> {
+        use std::io::Read;
+        let f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut r = std::io::BufReader::with_capacity(1 << 20, f);
+        let dbg = std::env::var_os("WEAVER_SERVE_STATS").is_some();
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != b"WSYS" {
+            if dbg {
+                eprintln!("  ink: cache magic {magic:?}");
+            }
+            return Ok(None);
+        }
+        let ver = rd_u32(&mut r)?;
+        if ver != 1 {
+            if dbg {
+                eprintln!("  ink: cache version {ver}");
+            }
+            return Ok(None);
+        }
+        let stored = rd_u64(&mut r)?;
+        if stored != sig {
+            if dbg {
+                eprintln!("  ink: cache sig {stored:016x} != {sig:016x}");
+            }
+            return Ok(None);
+        }
+        let n = rd_u32(&mut r)? as usize;
+        if n != ids.len() || n > (1 << 20) {
+            if std::env::var_os("WEAVER_SERVE_STATS").is_some() {
+                eprintln!("  ink: cached prefix has {n} tokens, this prompt's is {}", ids.len());
+            }
+            return Ok(None);
+        }
+        for (i, &want) in ids.iter().enumerate() {
+            let got = rd_u32(&mut r)?;
+            if got != want {
+                if std::env::var_os("WEAVER_SERVE_STATS").is_some() {
+                    eprintln!("  ink: cached prefix differs at token {i}: stored {got}, prompt has {want}");
+                }
+                return Ok(None);
+            }
+        }
+        let pos = rd_u64(&mut r)? as usize;
+        let na = rd_u32(&mut r)? as usize;
+        if na == 0 || na > 1024 {
+            return Ok(None);
+        }
+        let mut apps = Vec::with_capacity(na);
+        for _ in 0..na {
+            let pushed = rd_u64(&mut r)? as usize;
+            let mut h = [0u8; 3];
+            r.read_exact(&mut h)?;
+            let (kvq, f16, host) = (h[0], h[1] != 0, h[2] != 0);
+            let klen = rd_u64(&mut r)? as usize;
+            if klen > (4 << 30) {
+                return Ok(None);
+            }
+            let mut k = vec![0u8; klen];
+            r.read_exact(&mut k)?;
+            let vlen = rd_u64(&mut r)? as usize;
+            if vlen > (4 << 30) {
+                return Ok(None);
+            }
+            let mut v = vec![0u8; vlen];
+            r.read_exact(&mut v)?;
+            let mut hists = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let n = rd_u32(&mut r)? as usize;
+                hists.push(read_f32s(&mut r, n)?);
+            }
+            let host = if host {
+                let kn = rd_u32(&mut r)? as usize;
+                let k = read_f32s(&mut r, kn)?;
+                let vn = rd_u32(&mut r)? as usize;
+                let v = read_f32s(&mut r, vn)?;
+                Some((k, v))
+            } else {
+                None
+            };
+            apps.push(AppSnap { ring: RingRows { pushed, kvq, f16, k, v, host }, hists: hists.try_into().expect("four histories") });
+        }
+        Ok(Some(DepthSnapshot { pos, apps }))
+    }
+}
+
+fn rd_u32(r: &mut impl std::io::Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn rd_u64(r: &mut impl std::io::Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+/// The engine's state arrays are native little-endian f32 (x86-64, aarch64).
+fn write_f32s(w: &mut impl std::io::Write, v: &[f32]) -> std::io::Result<()> {
+    let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+    w.write_all(b)
+}
+
+fn read_f32s(r: &mut impl std::io::Read, n: usize) -> std::io::Result<Vec<f32>> {
+    let mut v = vec![0.0f32; n];
+    let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+    r.read_exact(b)?;
+    Ok(v)
+}
+
+
 /// A cheap rewind point: each application's ring position and histories. KV
 /// rows are not copied; rows past the point are ignored and overwritten as
 /// the state grows again (a window ring keeps `ATTN_ROWS` of slack for this).
@@ -355,20 +544,20 @@ impl Model {
 
     /// A full copy of the state (KV rows included), in the looped engine's
     /// snapshot format so a system prefix cached on disk stays valid.
-    pub(crate) fn depth_snapshot(&mut self) -> Result<crate::loopedtrans::LoopSnapshot, String> {
+    pub(crate) fn depth_snapshot(&mut self) -> Result<DepthSnapshot, String> {
         self.dev.sync_host(&mut self.cache);
         let pos = self.depth_pos();
         let mut apps = Vec::with_capacity(self.cache.layers.len());
         for l in &self.cache.layers {
             let r = l.ring.as_ref().ok_or("no ring")?;
-            apps.push(crate::loopedtrans::AppSnapshot { ring: r.save(r.width)?, hists: l.hists.clone() });
+            apps.push(AppSnap { ring: r.save(r.width)?, hists: l.hists.clone() });
         }
-        Ok(crate::loopedtrans::LoopSnapshot { pos, apps })
+        Ok(DepthSnapshot { pos, apps })
     }
 
     /// Put a [`Model::depth_snapshot`] back; false (state unusable, reset it)
     /// when it does not fit this model.
-    pub(crate) fn depth_restore(&mut self, s: &crate::loopedtrans::LoopSnapshot) -> bool {
+    pub(crate) fn depth_restore(&mut self, s: &DepthSnapshot) -> bool {
         self.dev.sync_host(&mut self.cache);
         self.dev.invalidate();
         if s.apps.len() != self.cache.layers.len() {

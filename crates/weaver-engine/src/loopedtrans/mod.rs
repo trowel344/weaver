@@ -28,16 +28,15 @@
 //! Everything is read from `config.json`; the family is recognised by its
 //! fields, not by a name. The semantics are transcribed from NVIDIA NeMo
 //! Automodel's eager reference; `bench/ref_inkling2.py` is an independent f32
-//! transcription the tests compare against.
+//! transcription the tests (`tests/loopedtrans.rs`) compare against.
 //!
-//! Decode is incremental: per (layer, pass) the engine keeps the attention KV
-//! (a ring of `window` rows on local layers) and three rows of convolution
-//! history for each of the four convolutions. The depth mixture is per token,
-//! so it needs no cross-token state.
-//!
-//! Decode is incremental: per (layer, pass) the engine keeps the attention KV
-//! (a ring of `window` rows on local layers) and three rows of convolution
-//! history for each of the four convolutions. The depth mixture is per token,
+//! This module is the family's **loader** (safetensors and GGUF, the card
+//! uploads, the dense half at 4 bits) and the **expert pager** every native
+//! expert source uses (`cache`: the card's slot pools, the pinned RAM tier, the
+//! read-ahead). It runs nothing: [`LoopModel::into_general`] hands the loaded
+//! parts to the general engine (`crate::depth`), whose blocks, device step
+//! and device prefill execute it.
+
 use std::io;
 
 pub(crate) mod cache;
@@ -47,36 +46,18 @@ pub mod gguf;
 mod kv;
 mod layer;
 mod model;
-mod spec;
 #[cfg(test)]
 mod native_tests;
 
 pub use config::{LoopCfg, LoopConfig};
 pub use experts::e4m3_to_f32;
-pub use kv::{AppState, LoopState};
-pub(crate) use kv::{AppSnapshot, LoopSnapshot};
 pub use layer::{Conv, Controller, ExpertFmt, Experts, Lin, NativeSpec};
-pub use spec::{spec_env, SpecDecoder, SpecStats};
 
-/// A cheap rewind point in a depth-mixed state: the position and the tail each
-/// layer application must undo. KV rows are not copied; rows past the point are
-/// ignored and overwritten as the state grows again.
-pub(crate) struct LoopMark(spec::Snap);
-
-pub(crate) fn mark(st: &mut LoopState) -> LoopMark {
-    LoopMark(spec::snapshot(st))
-}
-
-pub(crate) fn rewind(st: &mut LoopState, mark: &LoopMark) {
-    spec::restore(st, &mark.0)
-}
 pub use model::{prefill_chunk, LoopLayer, LoopModel};
 
 pub(crate) use cache::{nat_store, q3_autoload, q3_store, read_blob, slot_layout, GpuExperts, Prefetch};
-pub(crate) use experts::{expert_forward, expert_forward_caps};
-pub(crate) use kv::{
-    KvRing, DevHist, kv_row_bytes, l2clip, mix, mix_rows, par_rows, rms, rms_rows, Depth,
-};
+pub(crate) use experts::expert_forward_caps;
+pub(crate) use kv::{kv_row_bytes, KvRing};
 pub(crate) use model::{cores, ATTN_ROWS, GEMM_ROWS, MOE_ROWS};
 
 // Only the module's own tests reach across files for these.
@@ -88,6 +69,7 @@ pub(crate) use kv::{kv_q4_pack, kv_q8_pack};
 pub(crate) use kv::{kv_q4_row_bytes, kv_q4_unpack, kv_q8_unpack};
 #[cfg(test)]
 pub(crate) use layer::bf16_matmul_host;
+#[cfg(test)]
 pub(crate) use crate::blocks::relattn::attend_host;
 
 /// Wall time per stage, nanoseconds: attention, routed MoE, everything else
@@ -163,11 +145,4 @@ pub fn fine_on() -> bool {
 }
 pub fn fine() -> Vec<(&'static str, f64)> {
     FINE_NAMES.iter().zip(&FINE).map(|(n, a)| (*n, a.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)).collect()
-}
-pub(crate) fn fine_add(i: usize, t: &mut std::time::Instant) {
-    if fine_on() {
-        crate::gpu::pf_sync();
-        FINE[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-    *t = std::time::Instant::now();
 }

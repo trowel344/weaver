@@ -35,7 +35,7 @@ use crate::cfg::AttnKind;
 use crate::expert::{ExpertSource, NoExperts, PagingStats, Q4Paged};
 use crate::gen::{resume_prefix, sample, GenConfig, Rng};
 use crate::gpu;
-use crate::loopedtrans::{LoopConfig, LoopModel, LoopSnapshot};
+use crate::loopedtrans::LoopConfig;
 use crate::model::Model;
 use crate::mtpdec::{MtpDecoder, SpecFeed};
 use crate::tokenizer::Tokenizer;
@@ -427,7 +427,7 @@ struct InkChat {
 
 struct InkSysSnap {
     ids: Vec<u32>,
-    snap: LoopSnapshot,
+    snap: crate::depth::DepthSnapshot,
 }
 
 struct TurnReport {
@@ -1071,7 +1071,7 @@ impl Session {
         if !opts.quiet {
             eprintln!("loading {}…", dir.display());
         }
-        let model = LoopModel::load_with(dir, use_gpu, opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
+        let (mut model, experts) = crate::depth::load(dir, use_gpu, opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
         let tk = Tokenizer::open(opts.tokenizer.as_deref().unwrap_or(dir)).map_err(|e| format!("tokenizer: {e}"))?;
         for want in ["<|message_user|>", "<|content_text|>", "<|end_message|>"] {
             if tk.special_id(want).is_none() {
@@ -1079,31 +1079,22 @@ impl Session {
             }
         }
         let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("model").to_string();
-        let on_gpu = model.on_gpu();
         if !opts.quiet {
-            let c = &model.cfg;
+            let looped = model.depth.as_ref().and_then(|d| d.looped.clone());
+            let slots = experts.slots();
             eprintln!("weaver {} · {} · {} parameters", env!("CARGO_PKG_VERSION"), name, human_params(model.n_params()));
             eprintln!(
                 "  depth-mixed · {} layers{} · ctx {} · {}{}",
-                c.n_layers,
-                c.looped.as_ref().map_or(String::new(), |l| format!(" ({}..{} x{})", l.start, l.end, l.passes)),
+                model.cfg.n_layers,
+                looped.as_ref().map_or(String::new(), |l| format!(" ({}..{} x{})", l.start, l.end, l.passes)),
                 opts.ctx,
-                match model.expert_cache_stats() {
-                    Some((slots, ..)) => format!("experts: {slots} VRAM slots, rest read from disk"),
-                    None => "experts on host".to_string(),
-                },
-                if on_gpu { " · dense on GPU" } else { " · CPU" }
+                if slots > 0 { format!("experts: {slots} VRAM slots, rest read from disk") } else { "experts on host".to_string() },
+                if use_gpu && crate::gpu::init() { " · dense on GPU" } else { " · CPU" }
             );
             if opts.prompt.is_none() && !opts.serving {
                 eprintln!("  /help for commands; /quit or Ctrl-D to exit");
             }
         }
-        // The general engine runs it from here on: the same weights and pager,
-        // its layers as relative-attention blocks over a depth mixture.
-        let (mut model, experts) = model.into_general(opts.ctx).map_err(|e| format!("load {}: {e}", dir.display()))?;
-        // A server warm-up pays for the device KV rings once; do it now rather
-        // than inside the first request. The rings are also what a restored
-        // system prefix is copied into.
         if use_gpu && opts.serving && !model.depth_prepare() {
             eprintln!("  ink: device KV not preallocated");
         }

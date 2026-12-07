@@ -146,9 +146,6 @@ pub(crate) fn native_gemv_host(ty: u32, data: &[u8], rows: usize, cols: usize, o
     Ok(())
 }
 
-pub(crate) fn expert_forward(st: &SafeTensors, ex: &Experts, e: usize, weight: f32, x: &[f32], c: &LoopConfig) -> io::Result<Vec<f32>> {
-    expert_forward_caps(st, ex, e, weight, x, c.gate_cap, c.up_cap)
-}
 
 /// One expert on the host: the capped SwiGLU `gc tanh(g/gc) sigmoid(g) * uc
 /// tanh(u/uc)` (caps of 1e6 are plain SwiGLU), times `weight`.

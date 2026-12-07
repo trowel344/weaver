@@ -7,6 +7,37 @@ what actually passes.
 
 ## [Unreleased]
 
+### Changed
+
+- **Inkling runs on the shared engine; the looped engine is gone.** Inkling 2's layers
+  are now blocks of the general engine: relative-bias attention with sinks over a
+  quantized KV ring (`Attn::Rel`, `attn::ring`), the depth mixture and the loop as a
+  residual topology (`crate::depth`), short convolutions (`blocks::conv`), and the
+  general MoE with a selection-only router bias. Its decode step and its layer-major
+  prefill run in the shared executor; the expert pager was shared already. The
+  looped engine's own step, prefill, host forward and state (about 3,500 lines) are
+  deleted; its loader stays. Same text; speed interleaved against the deleted engine on an
+  RTX 4060 8 GB with the 4-bit KV ring: 4k decode 48.9-50.0 tok/s (before 48.1-50.4),
+  prefill 7.7-7.9 s (7.5-7.7 s); 98k decode 37.5-37.8 tok/s (37.9-38.3), prefill
+  220-226 s on both. Chat and serve sessions keep their rewind and
+  their system-prefix cache (the on-disk format is unchanged).
+- The shared native expert source reads ahead on the executor's router hints and
+  copies the next layers' guesses up from the RAM tier (`WEAVER_NATIVE_PF=0` turns it
+  off). Neutral on Qwen4 (18.3 -> 18.4 tok/s); it is what Inkling's speed relies on.
+- `WEAVER_DEVDEC=0` now also turns off Inkling's device step (`WEAVER_LOOP_DEVSTEP` is
+  gone).
+
+### Removed
+
+- Loop self-speculation (`WEAVER_LOOP_SPEC`, `loopedtrans_probe --spec`): measured
+  slower than plain decode in every configuration (GOALS.md, 2026-12-02) and off by
+  default.
+
+### Fixed
+
+- DeepSeek-V3-style routers: `e_score_correction_bias` chose experts *and* weighted
+  them; it now only chooses them, as the reference does.
+
 ## [0.4.0] — 2026-12-07
 
 ### Added

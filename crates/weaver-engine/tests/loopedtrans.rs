@@ -12,7 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use weaver_engine::loopedtrans::{self, LoopConfig, LoopModel};
+use weaver_engine::expert::native::NativeExperts;
+use weaver_engine::loopedtrans::LoopConfig;
+use weaver_engine::model::{ForwardOpts, Model};
 
 fn read_ref(path: &Path) -> Option<(usize, usize, Vec<f32>)> {
     let b = std::fs::read(path).ok()?;
@@ -42,8 +44,8 @@ fn fixture(family: &str) -> Option<(PathBuf, usize, usize, Vec<f32>)> {
 /// Compare every position; `tol` is relative to the row's largest logit.
 /// Returns the worst relative error and the number of argmax disagreements
 /// that are not near-ties.
-fn compare(family: &str, how: &str, m: &LoopModel, got: &[Vec<f32>], want: &[f32], v: usize, tol: f32) -> f32 {
-    let u = m.cfg.unpadded_vocab;
+fn compare(family: &str, how: &str, m: &Model, got: &[Vec<f32>], want: &[f32], v: usize, tol: f32) -> f32 {
+    let u = m.depth.as_ref().expect("depth model").unpadded_vocab;
     let mut worst = 0.0f32;
     for (p, g) in got.iter().enumerate() {
         let row = &want[p * v..(p + 1) * v];
@@ -63,14 +65,22 @@ fn compare(family: &str, how: &str, m: &LoopModel, got: &[Vec<f32>], want: &[f32
     worst
 }
 
-fn decode(m: &LoopModel, ids: &[u32]) -> Vec<Vec<f32>> {
-    let mut st = m.new_state(256);
-    ids.iter().map(|&id| m.step(&mut st, id, true).expect("step").expect("scores")).collect()
+fn load(dir: &Path, gpu: bool) -> (Model, NativeExperts) {
+    weaver_engine::depth::load(dir, gpu, 256).expect("load")
 }
 
-fn prefill(m: &LoopModel, ids: &[u32], chunk: usize) -> Vec<Vec<f32>> {
-    let mut st = m.new_state(256);
-    m.forward_chunked(&mut st, ids, true, chunk).expect("forward")
+fn decode(m: &mut Model, ex: &mut NativeExperts, ids: &[u32]) -> Vec<Vec<f32>> {
+    m.reset();
+    ids.iter().map(|&id| m.forward(&[id], ex)).collect()
+}
+
+fn rows(m: &mut Model, ex: &mut NativeExperts, ids: &[u32]) -> Vec<Vec<f32>> {
+    m.forward_opts(ids, ex, ForwardOpts { all_logits: true, ..Default::default() }).rows
+}
+
+fn prefill(m: &mut Model, ex: &mut NativeExperts, ids: &[u32], chunk: usize) -> Vec<Vec<f32>> {
+    m.reset();
+    ids.chunks(chunk).flat_map(|c| rows(m, ex, c)).collect()
 }
 
 fn check(family: &str) {
@@ -78,42 +88,44 @@ fn check(family: &str) {
     let ids = ids();
     assert_eq!(t, ids.len(), "{family}: reference covers a different sequence");
     // The host path is f32 throughout: tight.
-    let host = LoopModel::load_opts(&dir, false).expect("load");
-    compare(family, "host decode", &host, &decode(&host, &ids), &want, v, 2e-3);
-    compare(family, "host prefill, chunks of 13", &host, &prefill(&host, &ids, 13), &want, v, 2e-3);
+    let (mut host, mut ex) = load(&dir, false);
+    let got = decode(&mut host, &mut ex, &ids);
+    compare(family, "host decode", &host, &got, &want, v, 2e-3);
+    let got = prefill(&mut host, &mut ex, &ids, 13);
+    compare(family, "host prefill, chunks of 13", &host, &got, &want, v, 2e-3);
     // Decode after a prefill: the prefill's state must be the decode's state.
-    let mut st = host.new_state(256);
-    let mut got = host.forward_chunked(&mut st, &ids[..30], true, 7).expect("forward");
+    host.reset();
+    let mut got: Vec<Vec<f32>> = ids[..30].chunks(7).flat_map(|c| rows(&mut host, &mut ex, c)).collect();
     for &id in &ids[30..] {
-        got.push(host.step(&mut st, id, true).expect("step").expect("scores"));
+        got.push(host.forward(&[id], &mut ex));
     }
     compare(family, "host prefill 30 then decode", &host, &got, &want, v, 2e-3);
-    drop(host);
+    drop((host, ex));
     // The card stores K and V at f16 and runs batched projections as the
     // tensor-core GEMM (fp16 activations). Each kernel is checked for exactness
-    // directly against the host on synthetic data (`loopedtrans::tests`:
-    // attention to 4e-7, every projection shape); here the whole model on the
-    // card is checked against the f32 reference with a bound for that storage
-    // (on this random-weight fixture f16 KV alone moves the scores ~2%, and
-    // tiny summation-order differences amplify to ~1%; on the real checkpoint
-    // the same paths give PPL within 0.2% of decode).
+    // directly against the host on synthetic data (`loopedtrans::tests`); here
+    // the whole model on the card is checked against the f32 reference with a
+    // bound for that storage (on this random-weight fixture f16 KV alone moves
+    // the scores ~2%, and summation-order differences amplify to ~1%).
     if std::env::var_os("WEAVER_LOOP_EXPERT_MIB").is_none() {
         std::env::set_var("WEAVER_LOOP_EXPERT_MIB", "96");
     }
-    // These are exactness checks: the bf16 dense half, not the default 4-bit
-    // one (whose cost is measured on the real checkpoint, +1.55% PPL).
+    // Exactness checks: the bf16 dense half, not the default 4-bit one.
     std::env::set_var("WEAVER_LOOP_DENSE_Q4", "0");
-    let gpu = LoopModel::load_opts(&dir, true).expect("load");
-    if !gpu.on_gpu() {
+    let (mut gpu, mut ex) = load(&dir, true);
+    if ex.slots() == 0 {
         eprintln!("{family}: no GPU; card checks skipped");
         return;
     }
-    compare(family, "gpu decode", &gpu, &decode(&gpu, &ids), &want, v, 5e-2);
-    compare(family, "gpu prefill, chunks of 13", &gpu, &prefill(&gpu, &ids, 13), &want, v, 5e-2);
-    compare(family, "gpu prefill, one chunk", &gpu, &prefill(&gpu, &ids, 64), &want, v, 5e-2);
-    let (slots, hits, misses, _) = gpu.expert_cache_stats().expect("the card holds experts");
-    assert!(slots > 0 && hits + misses > 0, "{family}: VRAM expert cache never used");
-    eprintln!("{family}: VRAM experts {slots} slots, {hits} hits, {misses} misses");
+    let got = decode(&mut gpu, &mut ex, &ids);
+    compare(family, "gpu decode", &gpu, &got, &want, v, 5e-2);
+    let got = prefill(&mut gpu, &mut ex, &ids, 13);
+    compare(family, "gpu prefill, chunks of 13", &gpu, &got, &want, v, 5e-2);
+    let got = prefill(&mut gpu, &mut ex, &ids, 64);
+    compare(family, "gpu prefill, one chunk", &gpu, &got, &want, v, 5e-2);
+    let (hits, misses) = ex.hits();
+    assert!(hits + misses > 0, "{family}: VRAM expert cache never used");
+    eprintln!("{family}: VRAM experts {} slots, {hits} hits, {misses} misses", ex.slots());
 }
 
 #[test]
@@ -124,41 +136,6 @@ fn depth_mixed_matches_reference() {
 #[test]
 fn looped_depth_mixed_matches_reference() {
     check("tiny-inkling2-loop");
-}
-
-/// Loop self-speculation (draft with fewer passes, verify at full depth) must
-/// emit exactly the tokens plain greedy decode does. Host path: the verifier's
-/// batched forward and the one-row step are the same code, so the match is exact.
-#[test]
-fn loop_spec_is_token_identical_to_greedy_host() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/hf/tiny-inkling2-loop");
-    if !dir.join("config.json").is_file() {
-        eprintln!("SKIP: no tiny-inkling2-loop fixture");
-        return;
-    }
-    let m = LoopModel::load_opts(&dir, false).expect("load");
-    let u = m.cfg.unpadded_vocab;
-    let argmax = |l: &[f32]| l[..u].iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
-    let prompt: Vec<u32> = ids().into_iter().take(9).collect();
-    let n = 96;
-    let ctx = prompt.len() + n + 16;
-    let mut st = m.new_state(ctx);
-    let mut last = m.forward(&mut st, &prompt, false).expect("prefill").pop().expect("scores");
-    let mut plain = Vec::new();
-    for _ in 0..n {
-        let t = argmax(&last);
-        plain.push(t);
-        last = m.step(&mut st, t, true).expect("step").expect("scores");
-    }
-    for (k, passes) in [(1, 1), (2, 1), (3, 2), (4, 1), (7, 2)] {
-        let mut st = m.new_state(ctx);
-        let last = m.forward(&mut st, &prompt, false).expect("prefill").pop().expect("scores");
-        let mut sd = loopedtrans::SpecDecoder::new(&m, &last, k, passes);
-        let got: Vec<u32> = (0..n).map(|_| sd.pull(&m, &mut st).expect("spec")).collect();
-        assert_eq!(got, plain, "k={k} draft passes={passes}: speculative stream differs from greedy");
-        assert!(sd.stats.rounds > 0 && sd.stats.drafted > 0);
-        eprintln!("spec k={k} passes={passes}: accept {:.2}, {:.2} tokens/round, {} replays", sd.stats.accept_rate(), sd.stats.per_round(), sd.stats.replays);
-    }
 }
 
 #[test]

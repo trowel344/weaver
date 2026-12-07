@@ -33,11 +33,6 @@ impl Lin {
         bf16_matvec(&self.w, self.rows, self.cols, x, &mut out[..self.rows]);
     }
 
-    pub fn apply(&self, x: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0; self.rows];
-        self.mv(x, &mut out);
-        out
-    }
 
     /// `n` rows at once: `out[t * rows + r] = W[r] . x_t`. On the card this is
     /// the tensor-core GEMM (activations rounded to fp16 once, bounded at
@@ -198,74 +193,11 @@ pub enum Conv {
     Dynamic { static_w: Vec<f32>, proj: Lin, channels: usize, heads: usize },
 }
 
-impl Conv {
-    /// `n` rows in order, advancing the history row by row. Dynamic taps are
-    /// generated for all rows in one GEMM of `dynamic` (`n x hidden`).
-    pub(crate) fn step_rows(&self, x: &[f32], hist: &mut [f32], width: usize, dynamic: Option<&[f32]>, n: usize) -> Vec<f32> {
-        let gen = match self {
-            Conv::Dynamic { proj, .. } => Some(proj.mm(dynamic.expect("dynamic taps need their input"), n)),
-            Conv::Static { .. } => None,
-        };
-        crate::blocks::conv::step_rows(self.taps(), self.channels(), x, hist, width, gen.as_deref(), n)
-    }
-
-    pub(crate) fn taps(&self) -> crate::blocks::conv::Taps<'_> {
-        use crate::blocks::conv::Taps;
-        match self {
-            Conv::Static { w, .. } => Taps::Static(w),
-            Conv::Dynamic { static_w, heads, .. } => Taps::Dynamic { static_w, heads: *heads },
-        }
-    }
-
-    pub(crate) fn channels(&self) -> usize {
-        match self {
-            Conv::Static { channels, .. } | Conv::Dynamic { channels, .. } => *channels,
-        }
-    }
-}
 
 pub struct Controller {
     pub(crate) down: Lin,
     pub(crate) gain: Lin,
     pub(crate) forget: Lin,
-}
-
-impl Controller {
-    pub(crate) fn apply_rows(&self, dest: &[f32], msg: &[f32], n: usize) -> Vec<f32> {
-        if n == 1 {
-            return self.apply(dest, msg);
-        }
-        let d = dest.len() / n;
-        let mut ft = std::time::Instant::now();
-        let mut cat = vec![0.0f32; 2 * n * d];
-        par_rows(&mut cat, 2 * d, |t, o| {
-            o[..d].copy_from_slice(&rms(&dest[t * d..(t + 1) * d], None, 1e-6));
-            o[d..].copy_from_slice(&rms(&msg[t * d..(t + 1) * d], None, 1e-6));
-        });
-        fine_add(14, &mut ft);
-        let h = self.down.mm(&cat, n);
-        let g = self.gain.mm(&h, n);
-        let f = self.forget.mm(&h, n);
-        fine_add(15, &mut ft);
-        let mut r = vec![0.0f32; n * d];
-        par_rows(&mut r, d, |t, o| {
-            for (j, v) in o.iter_mut().enumerate() {
-                let i = t * d + j;
-                *v = (1.0 - f[i].tanh()) * dest[i] + g[i].tanh() * msg[i];
-            }
-        });
-        fine_add(14, &mut ft);
-        r
-    }
-
-    fn apply(&self, dest: &[f32], msg: &[f32]) -> Vec<f32> {
-        let mut cat = rms(dest, None, 1e-6);
-        cat.extend(rms(msg, None, 1e-6));
-        let h = self.down.apply(&cat);
-        let g = self.gain.apply(&h);
-        let f = self.forget.apply(&h);
-        (0..dest.len()).map(|i| (1.0 - f[i].tanh()) * dest[i] + g[i].tanh() * msg[i]).collect()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

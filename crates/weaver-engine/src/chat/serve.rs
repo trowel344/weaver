@@ -1858,7 +1858,7 @@ fn generate_ink(
                     // A fresh process has not seen the prompt yet; the snapshot
                     // an earlier run wrote is still on disk.
                     let tr = Instant::now();
-                    match crate::loopedtrans::LoopSnapshot::load(&ink.sys_cache, ink.sys_key, sys) {
+                    match crate::depth::DepthSnapshot::load(&ink.sys_cache, ink.sys_key, sys) {
                         Ok(Some(snap)) => {
                             if ink.model.depth_restore(&snap) {
                                 eprintln!(
@@ -1894,7 +1894,6 @@ fn generate_ink(
     }
     let mut resumed = ink.fed.len();
     let mut hit = resumed;
-    crate::loopedtrans::prof_reset();
     let t0 = Instant::now();
     let mut first_ms = 0.0f64;
     let mut first_seen = false;
@@ -2131,18 +2130,7 @@ fn generate_ink(
         eprintln!("  ink experts: {} slots, {hits} hits, {misses} misses", ink.experts.slots());
         let (held, rh, saves) = ink.experts.ram_stats();
         eprintln!("  ink ram tier: {:.0} MiB held, {rh} hits, {saves} saved", held as f64 / 1048576.0);
-        let (a, m, l) = crate::loopedtrans::prof();
-        let (ld, rd, cp) = crate::loopedtrans::prof_load();
-        eprintln!(
-            "  ink profile: attention {a:.2}s, moe {m:.2}s, layers {l:.2}s; expert load {ld:.2}s (read {rd:.2}s, copy {cp:.2}s)"
-        );
-        if crate::loopedtrans::fine_on() {
-            for (n, v) in crate::loopedtrans::fine() {
-                if v > 0.0 {
-                    eprintln!("  fine {n}: {v:.2}s");
-                }
-            }
-        }
+
     }
     if let Some(dir) = std::env::var_os("WEAVER_SERVE_TRACE") {
         let dir = std::path::PathBuf::from(dir);

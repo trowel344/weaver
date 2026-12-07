@@ -1181,14 +1181,6 @@ impl GpuExperts {
         Ok(Some(addr))
     }
 
-    /// `n` rows' MoE on the card: the assignments sorted by expert, one group
-    /// per expert, launched in batches of resident experts. When the pool
-    /// cannot hold every expert the chunk needs at once, a batch is flushed
-    /// (the launch synchronises) and the call's slots become evictable again.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_rows(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], n: usize) -> io::Result<Option<Vec<f32>>> {
-        self.run_rows_io(st, c, layer, ex, picked, weights, x, n, None, None)
-    }
 
     /// [`run_rows`](Self::run_rows) with the rows and the result on the card
     /// (`dev` = input and output buffers, `n x d` floats each): `Some(empty)`.
@@ -1312,38 +1304,6 @@ impl GpuExperts {
         Ok(Some(out))
     }
 
-    /// One MoE application on the card; `Ok(None)` sends it to the host path.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run(&mut self, st: &SafeTensors, c: &ExpertGeom, layer: usize, ex: &Experts, picked: &[usize], weights: &[f32], x: &[f32], pf: Option<&Prefetch>) -> io::Result<Option<Vec<f32>>> {
-        self.clock += 1;
-        if !self.grown {
-            self.grow_free();
-        }
-        let tl = std::time::Instant::now();
-        self.load_many(st, layer, ex, picked, pf)?;
-        prof_add(3, tl);
-        let (o_s13, o_p2, o_s2, _) = slot_layout(ex);
-        let mut tab = Vec::with_capacity(picked.len());
-        for (&e, &w) in picked.iter().zip(weights) {
-            let Some(a) = self.fetch(st, layer, ex, e)? else { return Ok(None) };
-            let nv = ex.has_outer();
-            tab.push(crate::gpu::LoopExpertDev {
-                p13: a + p13_offset(ex),
-                s13: a + o_s13 as u64,
-                p2: a + o_p2 as u64,
-                s2: a + o_s2 as u64,
-                o13: if nv { ex.outer13[e] } else { 1.0 },
-                o2: if nv { ex.outer2[e] } else { 1.0 },
-                w,
-            });
-        }
-        let mut out = vec![0.0f32; c.hidden];
-        let fmt = gpu_fmt(ex);
-        if !crate::gpu::loop_moe(fmt, &tab, c.hidden, c.inter, c.gate_cap, c.up_cap, x, &mut out) {
-            return Ok(None);
-        }
-        Ok(Some(out))
-    }
 }
 
 impl GpuExperts {
@@ -1665,14 +1625,8 @@ mod tests {
         let total = 5000usize;
         for &window in &[None, Some(1024usize)] {
             let cap = total;
-            let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
-            let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
+            let mut app = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv };
+            let mut dev = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv };
             assert!(dev.device(kv));
             let k: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed) * 3.0).collect();
             let v: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed)).collect();
@@ -1728,14 +1682,8 @@ mod tests {
         // Both kernels; uneven row counts so a block's last query tile is partial.
         for &(tiled, window, cap, total, n) in &[(false, Some(16usize), 24usize, 40usize, 5usize), (false, None, 64, 50, 7), (true, Some(16), 24 + 19, 60, 19), (true, None, 200, 150, 37), (true, Some(40), 40 + 33, 120, 33)] {
             crate::gpu::loop_set_attn_tiled(tiled);
-            let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
-            let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
+            let mut app = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv };
+            let mut dev = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv };
             assert!(dev.device(kv));
             let table: Vec<f32> = (0..dr * ext).map(|_| rnd(&mut seed)).collect();
             let mut dev_table = Vec::with_capacity(dr * ext);
@@ -1860,19 +1808,10 @@ mod tests {
             crate::gpu::loop_set_attn_tiled(tiled);
             let k: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed) * 3.0).collect();
             let v: Vec<f32> = (0..total * kv).map(|_| rnd(&mut seed)).collect();
-            let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
+            let mut dev = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new(), width: kv };
             assert!(dev.device(kv));
-            let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
-            let mut exact = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
+            let mut app = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv };
+            let mut exact = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv };
             let (mut pk, mut pv) = (vec![0u8; total * row], vec![0u8; total * row]);
             let (mut kd, mut vd) = (vec![0.0f32; total * kv], vec![0.0f32; total * kv]);
             for t in 0..total {
@@ -1951,18 +1890,12 @@ mod tests {
         let kv = kvh * hd;
         let mut seed = 29u64;
         for &(window, cap, total) in &[(None, 100_000usize, 100_000usize), (Some(1024usize), 2048, 100_000), (None, 70_000, 100_000)] {
-            let mut dev = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![0.0; 3 * kv], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
+            let mut dev = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: mode, k: Vec::new(), v: Vec::new(), width: kv };
             if !dev.device(kv) {
                 eprintln!("SKIP device_attention_{name}_long_span: no room for the ring");
                 return;
             }
-            let mut app = AppState {
-                ring: KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv },
-                k_hist: vec![], v_hist: vec![], attn_hist: vec![], mlp_hist: vec![],
-            };
+            let mut app = KvRing { cap, pushed: 0, dev_k: 0, dev_v: 0, dev_tried: false, f16: true, kvq: 0, k: Vec::new(), v: Vec::new(), width: kv };
             let row = kv_row_bytes(mode, kv);
             let chunk = 500usize;
             let (mut pk, mut pv) = (vec![0u8; row], vec![0u8; row]);
@@ -2151,10 +2084,6 @@ impl Prefetch {
         Some(b)
     }
 
-    pub(crate) fn stats(&self) -> (u64, u64, u64) {
-        let g = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
-        (g(&self.shared.issued), g(&self.shared.used), g(&self.shared.dropped))
-    }
 }
 
 impl Drop for Prefetch {

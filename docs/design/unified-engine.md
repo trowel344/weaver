@@ -1,6 +1,6 @@
 # One engine for every model: blocks, not models
 
-Status: steps 1, 2 and 4 done (released in 0.4.0, 2026-12-07); step 3 in progress.
+Status: steps 1, 2 and 4 done (released in 0.4.0, 2026-12-07); step 3 done (Inkling on the shared executor, the looped engine deleted, 2026-12-07); step 5 done for the looped engine, the general engine's own host-first paths remain.
 
 ## The goal
 
@@ -246,9 +246,15 @@ Where the port is (2026-12-07):
   greedy text at 4k and 98k; 4k decode 50.0 / 49.9 / 50.1 tok/s against 49.5 / 49.5 /
   49.3, prefill 7.6 s against 7.5 s; 98k decode 39.9 / 40.0 / 40.0 against 40.1 / 40.0 /
   40.0, prefill 209 s against 208 s.
-- **Next:** load Inkling straight into the general `Model` (today it loads the looped
-  way and converts), then delete `loopedtrans`' engine code (`devstep.rs`,
-  `model/dev.rs`, the host forward, `LoopState`), keeping its loader and pager.
+- **Done since:** `depth::load` is how Inkling loads (the looped engine's loader,
+  then `into_general`); the looped engine's device step, device prefill, host
+  forward, state and self-speculation are deleted. `loopedtrans` keeps the family's
+  loader and the expert pager. The reference tests (`tests/loopedtrans.rs`, against
+  `bench/ref_inkling2.py`) run on the general engine: host 8e-7 / 1.2e-6, card 2e-2.
+  Final gate against the deleted engine (three interleaved pairs, 4-bit ring):
+  identical text; 4k decode 48.9-50.0 tok/s against 48.1-50.4, prefill 7.7-7.9 s
+  against 7.5-7.7 s; 98k decode 37.5-37.8 against 37.9-38.3 (about 1% lower),
+  prefill 220-226 s on both.
 
 ## Risks
 
