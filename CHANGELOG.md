@@ -7,6 +7,8 @@ what actually passes.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-07
+
 ### Added
 
 - **One engine built from blocks; Qwen4 runs on it.** `weaver inspect` prints any model
@@ -22,6 +24,15 @@ what actually passes.
   tok/s with a 2,300-token context, device and host within 0.03% NLL. A 2,000-token prompt
   reads in 16 s. Measured on the way: the hyper-connections' `up` matrix cannot be stored
   at 4 bits (NLL 2.29), so it stays at full width.
+
+- **One expert pager for every model.** Inkling's native pager (slot pools per blob
+  size, a pinned RAM tier with background fill, the card kernels for every llama.cpp
+  type) now serves the general engine too, so a mixture of experts can keep its GGUF's
+  own quantized blocks instead of being re-rounded to Weaver's int4. `weaver import`
+  writes whichever form is smaller, since bytes are what limit decode: an IQ2/IQ3
+  checkpoint's own blocks (smaller and exact), int4 otherwise; `WEAVER_EXPERTS=native|int4`
+  overrides. Measured on Qwen4 Q4_K_M, where its own blocks are the larger form: int4
+  28-30 tok/s at NLL 1.608, native 20 tok/s at NLL 1.522 (full precision: 1.463).
 
 - **`weaver serve` streams the model's reasoning.** A ` thinking` block (Qwen3-family
   templates) or Inkling's thinking part used to be discarded by the scanner; it now
