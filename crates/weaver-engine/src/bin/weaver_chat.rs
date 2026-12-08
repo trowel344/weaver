@@ -155,12 +155,31 @@ fn main() {
     );
     assert_eq!(blobs as usize, c.n_layers * c.n_experts, "container blob count");
 
-    // The cache is whatever VRAM the dense half did not take, minus slack for the
-    // driver: this is the same `auto` the A2 bench uses.
+    // The device decode's buffers and the planned context's KV mirror go on the
+    // card before the expert cache is sized, as in `weaver` and the A2 bench.
+    // Sizing the cache first left 4 MiB free on the 35B: the engine could not
+    // start and every token decoded on the host (3.5 vs 15 tok/s).
+    if gpu::resident() > 0 {
+        if model.prepare_device_decode() {
+            eprintln!("  device decode: engine ready");
+        }
+        let r = model.reserve_kv_mirrors();
+        if r > 0 {
+            eprintln!("  kv mirror reserved: {:.0} MiB", r as f64 / (1u64 << 20) as f64);
+        }
+    }
+    // The cache is whatever VRAM is left, minus the driver slack and what the
+    // engine still needs (`budget::expert_vram_bytes`).
     let slots = slots_flag
         .unwrap_or_else(|| match gpu::mem_info() {
             Some((free, _)) if gpu::resident() > 0 => {
-                ((free as i64 - (256 << 20)).max(0) as usize) / layout.blob_bytes()
+                weaver_engine::budget::expert_vram_bytes(
+                    free as i64,
+                    &c,
+                    gpu::kv_plan_tokens(),
+                    model.cache_width(),
+                    gpu::attn_bytes() as u64,
+                ) / layout.blob_bytes()
             }
             _ => 64,
         })
