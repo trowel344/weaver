@@ -10,11 +10,12 @@ that many tokens:
 
 | context | llama.cpp | Weaver | |
 |---|---|---|---|
-| short prompt | **27.5 tok/s** | 23.7 tok/s | llama.cpp 16% ahead |
-| 32k | 11.7 tok/s | **24.7 tok/s** | **2.1×** |
-| 98k | 8.3 tok/s | **16.8 tok/s** | **2.0×** |
+| short prompt, cold start | **27.5 tok/s** | 24.4 tok/s | llama.cpp 13% ahead |
+| short prompt, warmed up | 27.5 tok/s | **51.7 tok/s** | **1.9×** |
+| 32k | 11.7 tok/s | **28.3 tok/s** | **2.4×** |
+| 98k | 8.3 tok/s | **19.9 tok/s** | **2.4×** |
 
-Reading the 98k-token prompt took Weaver 3.5 minutes; llama.cpp spent roughly half an
+Reading the 98k-token prompt took Weaver 3.6 minutes; llama.cpp spent roughly half an
 hour on its fill (wall clock, so treat it as rough). On a short prompt llama.cpp is
 the faster engine. Once an agent has a real working context, Weaver is.
 
@@ -24,19 +25,21 @@ How it was run, so anyone can check it:
   -d <depth> -p 0 -n 64`, Q4_K_M GGUF, the best of two `-ncmoe` splits at each depth
   (`29` short, `34` at 32k, `37` at 98k; fewer experts on the CPU did not fit).
 - **Weaver**: `bench_a2` with `WEAVER_GPU=1 WEAVER_DENSE_Q4=1 WEAVER_HOST_BF16=1
-  WEAVER_RAM_GIB=auto WEAVER_KV_WIDTH=i8`, the prompt being WikiText-2 (real text,
-  no repeats), 64 tokens generated.
+  WEAVER_RAM_GIB=auto WEAVER_KV_WIDTH=i8` (CPU experts on, the default after 0.5.0),
+  the prompt being WikiText-2 (real text, no repeats), 64 tokens generated. `bench_a2`
+  starts every run with an empty expert cache. The warmed-up row is the same run with a
+  64-token prompt and 1,024 steps, averaging steps 512-1024 (`WEAVER_A2_WINDOW=64`);
+  its context is 576-1,088 tokens. `llama-bench` runs a warm-up pass before it
+  measures, so its numbers are warm in every row.
 - llama.cpp: one run per setting, measured 2026-12-02 and not re-run since (its
-  code did not change; Weaver's did). Weaver: v0.5.0, measured 2026-12-08, the mean
-  of three runs at short and 32k context (22.7-24.3 and 24.5-25.2 tok/s) and of two
-  at 98k (16.4-17.2). Each run in an 11 GiB memory cgroup. Expect ~10% run to run on
-  this box.
-- The short-prompt row is slower than 32k because a 64-token prompt leaves the RAM
-  tier mostly empty (2.4 of 8 GiB filled), so decode reads more experts from the SSD;
-  a long prompt fills it first.
-- The table was measured before CPU experts were on by default (after 0.5.0). With
-  them, the RAM tier's experts are computed on the CPU instead of copied to the card:
-  24 tok/s at 99.6k tokens in `bench_a2` (CHANGELOG 0.5.0).
+  code did not change; Weaver's did). Weaver: measured 2026-12-08 on master after
+  0.5.0, the mean of three runs at short (24.1-24.6 cold, 51.2-52.2 warm) and 32k
+  (27.7-29.3) and of two at 98k (19.9-20.0). Each run in an 11 GiB memory cgroup.
+  Expect ~10% run to run on this box.
+- A cold short prompt is slower than 32k because a 64-token prompt leaves the cache
+  nearly empty, so the first steps read experts from the SSD; a long prompt fills it
+  first. The warm-up curve (steps 0-64 to 960-1024: 23.5, 33, 41, 48, 53 tok/s) and a
+  saved warm start that was measured and dropped are in GOALS.md (2026-12-08).
 
 The llama.cpp model is ~22 GB and memory-mapped, so on a 15 GiB machine the
 desktop stalls while it runs. Weaver reads experts with `O_DIRECT` and its RAM tier

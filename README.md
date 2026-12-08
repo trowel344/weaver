@@ -1,13 +1,14 @@
 <p align="center">
-  <img src="assets/weaver-card.png" alt="Weaver: 2× faster than llama.cpp at 32k context" width="100%">
+  <img src="assets/weaver-card.png" alt="Weaver: 2.4× faster than llama.cpp at 32k context" width="100%">
 </p>
 
 # Weaver
 
 Run mixture-of-experts models that are bigger than your RAM and VRAM. Weaver keeps the
 experts a model actually uses in VRAM, streams the rest from your SSD, and hides the
-streaming behind the compute. A 35B model runs on an 8 GB laptop GPU at 24 tok/s,
-and still at 17 tok/s with 98k tokens in context.
+streaming behind the compute. A 35B model runs on an 8 GB laptop GPU at 24 tok/s
+from a cold start and 50 once its expert cache is warm, and at 20 tok/s with 98k
+tokens in context.
 
 Rust + CUDA, zero dependencies, Linux.
 
@@ -29,11 +30,14 @@ Same laptop (RTX 4060 8 GB, 15 GB RAM), same 35B model, both at 4 bits:
 
 | context | llama.cpp | Weaver | |
 |---|---|---|---|
-| short prompt | **27.5 tok/s** | 23.7 tok/s | llama.cpp 16% ahead |
-| 32k | 11.7 tok/s | **24.7 tok/s** | **2.1×** |
-| 98k | 8.3 tok/s | **16.8 tok/s** | **2.0×** |
+| short prompt, cold start | **27.5 tok/s** | 24.4 tok/s | llama.cpp 13% ahead |
+| short prompt, warmed up | 27.5 tok/s | **51.7 tok/s** | **1.9×** |
+| 32k | 11.7 tok/s | **28.3 tok/s** | **2.4×** |
+| 98k | 8.3 tok/s | **19.9 tok/s** | **2.4×** |
 
-Short chats favour llama.cpp. Agents with a real working context favour Weaver.
+Weaver's first replies are its slowest: the expert cache starts empty and is warm after
+a few hundred tokens, or after any long prompt. llama.cpp's numbers are after its own
+warm-up pass.
 [How it was measured](docs/BENCHMARKS.md)
 
 ## Use it

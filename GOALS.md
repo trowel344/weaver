@@ -2415,3 +2415,34 @@ off run made the same miss on the same file, so it is the model, not the path. O
 reproducibility: two `WEAVER_DETERMINISTIC=1` runs with CPU experts on give identical
 per-step NLL at a fixed `WEAVER_RAM_GIB=4` and different ones under `auto`, as expected from
 the cause above; the documented way to reproduce a run is a fixed tier size.
+
+### 2026-12-08: the short-prompt row is a cold start; a saved warm start does not pay (killed)
+
+The README's short-prompt row (Weaver 23.7 against llama.cpp 27.5 tok/s) is Weaver's first 64
+decode steps from a cold cache; `llama-bench` runs a warm-up pass before it measures. The
+curve, `bench_a2` 64-token prompt, 1,024 teacher-forced steps, `WEAVER_A2_WINDOW=64`, CPU
+experts on:
+
+| steps | 0-64 | 64-128 | 256-320 | 512-576 | 960-1024 |
+|---|---|---|---|---|---|
+| tok/s | 23.5 | 33.2 | 41.2 | 48.1 | 53.4 |
+| no-drive rate | 94.4% | 97.1% | 98.4% | 99.1% | 99.6% |
+
+So the gap is the cache warming, not the engine. Tried: save the cache's hot set (every blob
+in VRAM and RAM, coldest first) and load it back at the next start through the decode path's
+own calls. Seeded on WikiText, measured on a different text (`GOALS.md`), interleaved:
+
+| | first 64 steps | 256 steps | load cost |
+|---|---|---|---|
+| cold | 22.8, 23.4 | 30.5, 31.3 | 0 |
+| warm, full (8,647 blobs) | 35.1, 36.5, 37.9 | 41.3, 42.7, 44.7 | 6.9-8.1 s |
+| warm, VRAM share only (3,810) | 29.4 | 37.4 | 2.8 s |
+
+It works, and it does not pay. In a chat, 7 s at load buys ~2 s on a first reply of a few
+hundred tokens, and the cache warms on its own within ~100-500 tokens. In `weaver serve`,
+where loading before the first request is free, it bought nothing: an agent turn opens with
+a prefill of thousands of tokens that touches nearly every expert, so the first decode is
+warm anyway (`bench/agent_soak.py`, 5 turns to 14k: first-turn decode 18.7 cold, 19.0 warmed
+from 7,022 blobs in 5.7 s). Removed; the patch is not kept in the tree. What would change
+the answer is a warm-up that runs in the background while the user types, which the
+single-threaded pager cannot do without a redesign.
