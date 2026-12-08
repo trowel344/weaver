@@ -92,6 +92,14 @@ pub trait ExpertSource {
     /// Sources that do not page ignore it.
     fn prefetch_layer(&mut self, _layer: usize, _experts: &[u32]) {}
 
+    /// Before a device prefill: give back the VRAM the expert cache took from
+    /// the card after the last prefill (decode grows into prefill's scratch), so
+    /// the prefill's own buffers have the room the cache was first sized to
+    /// leave. Returns the bytes freed; sources that never grow return 0.
+    fn shrink_for_prefill(&mut self) -> usize {
+        0
+    }
+
     /// Whether every expert this source hands out lives in VRAM (a paging
     /// source on the device tier). A prefill chunk keeps its residual stream on
     /// the card only then: its MoE gathers the rows there.

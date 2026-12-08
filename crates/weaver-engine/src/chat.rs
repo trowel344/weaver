@@ -804,6 +804,21 @@ impl Session {
                         _ => 64,
                     })
                     .max(1);
+                // The pager reserves a layer's experts before it computes them,
+                // so a cache smaller than a few tokens' worth has no slot to
+                // evict and panics mid-request. That only happens when something
+                // else holds the card (another model server, a game, a model
+                // this process failed to unload): say so and stop cleanly.
+                let min_slots = 4 * c.top_k.max(1);
+                if use_gpu && opts.slots.is_none() && slots < min_slots {
+                    let free = gpu::mem_info().map_or(0, |m| m.0) as f64 / (1u64 << 30) as f64;
+                    return Err(format!(
+                        "not enough free VRAM for the expert cache: {slots} slots, at least {min_slots} \
+                         needed ({free:.2} GiB free after the dense half). Another program may be \
+                         using the card (nvidia-smi shows it); close it, or use --ctx to plan a \
+                         shorter context."
+                    ));
+                }
                 let cont = Container::open(container, layout.blob_bytes())
                     .map_err(|e| format!("open {}: {e}", container.display()))?;
                 // Host-RAM second tier for experts evicted from VRAM. The pager

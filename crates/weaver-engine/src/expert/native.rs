@@ -348,6 +348,10 @@ impl ExpertSource for NativeExperts {
     }
 
     /// A prefill's next layer: read every expert the card does not hold.
+    fn shrink_for_prefill(&mut self) -> usize {
+        self.gx.as_ref().map_or(0, |g| g.lock().expect("pager").shrink_grown())
+    }
+
     fn prefetch_layer(&mut self, layer: usize, experts: &[u32]) {
         let Some(pf) = &self.pf else { return };
         if layer >= self.layers.len() {

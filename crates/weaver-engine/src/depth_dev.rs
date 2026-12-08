@@ -295,6 +295,9 @@ impl Model {
     /// `tokens` through the stack on the card, layer-major; the softcapped
     /// logits of the last row (every row with `all`).
     pub(crate) fn prefill_depth_dev(&mut self, tokens: &[u32], experts: &mut dyn ExpertSource, all: bool) -> Vec<Vec<f32>> {
+        // The buffers below are allocated as the prefill goes and cannot ask
+        // the expert cache for room, so take back what decode grew into first.
+        experts.shrink_for_prefill();
         // Groups of at most `WEAVER_LOOP_DEV_GROUP` rows: a group's depth state
         // waits in pinned host RAM (about 108 KB a token), and a 98k prompt as
         // one group left the RAM tier so little room that it stopped keeping

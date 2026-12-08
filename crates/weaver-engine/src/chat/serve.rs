@@ -108,7 +108,11 @@ pub(crate) fn run(opts: super::Opts) -> Result<(), String> {
     // Prefer the model the last run served: an agent comes back to the same
     // one, and reloading it before the first request is what keeps that
     // request's time-to-first-token low after a restart.
-    let saved = std::fs::read_to_string(crate::locate::cache_root().join("serve-last-model")).ok();
+    // A model named on the command line wins over the remembered one.
+    let named = server.opts.model.is_some() || server.opts.dense.is_some();
+    let saved = (!named)
+        .then(|| std::fs::read_to_string(crate::locate::cache_root().join("serve-last-model")).ok())
+        .flatten();
     let default = saved
         .as_deref()
         .map(str::trim)
@@ -505,7 +509,19 @@ impl Server {
         // Drop the previous model before opening the next one, or a 30B and a
         // 35B are briefly resident together.
         if let Some(prev) = self.resident.take() {
+            let gib = |b: i64| b as f64 / (1u64 << 30) as f64;
+            let before = crate::gpu::mem_info().map_or(0, |m| m.0);
             self.slots[prev].session = None;
+            let dropped = crate::gpu::mem_info().map_or(0, |m| m.0);
+            crate::gpu::release_all();
+            let after = crate::gpu::mem_info().map_or(0, |m| m.0);
+            eprintln!(
+                "  unloaded {}: vram free {:.2} -> {:.2} (drop) -> {:.2} GiB (release)",
+                self.slots[prev].id,
+                gib(before),
+                gib(dropped),
+                gib(after)
+            );
         }
         let s = session_for(&self.slots[idx], &self.opts)?;
         self.slots[idx].ctx = s.max_ctx;

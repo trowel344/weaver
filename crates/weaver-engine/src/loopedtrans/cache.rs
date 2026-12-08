@@ -55,6 +55,22 @@ impl Pool {
     }
 }
 
+/// The pools outlive the engine that made them: Inkling's shared expert source
+/// holds them behind an `Arc`, and nothing called [`Pool::free_all`] once the
+/// looped engine was gone, so unloading Inkling in `weaver serve` kept ~4.5 GiB
+/// of VRAM and the next model found the card full. A pool now frees its own
+/// arenas; the device is synced first so a copy still in flight cannot land in
+/// memory the allocator has handed to someone else. (`free_all` drains, so an
+/// explicit call before the drop frees nothing twice.)
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if self.arenas.iter().any(|a| a.0 != 0) {
+            crate::gpu::sync();
+            self.free_all();
+        }
+    }
+}
+
 /// Experts resident on the card in their stored encoding, LRU over
 /// `(layer, expert)`. A miss reads the expert's four tensors from the
 /// checkpoint and copies them into a slot; nothing is re-encoded.
@@ -120,6 +136,9 @@ pub struct GpuExperts {
     grown: bool,
     /// Slots the post-prefill top-up added.
     pub(crate) grown_slots: usize,
+    /// Bytes of slots the top-up added since the last prefill, given back by
+    /// [`shrink_grown`](Self::shrink_grown) before the next one.
+    grown_bytes: usize,
 }
 
 /// Which slot a miss takes. `WEAVER_LOOP_EVICT=lru` (recency) or `loop`: the age
@@ -813,7 +832,9 @@ impl GpuExperts {
         }
         let mut pools = Vec::new();
         for k in 0..npools {
-            let mut p = Pool { slot_bytes: slot_by[k], count: count_by[k], ..Default::default() };
+            let mut p = Pool::default();
+            p.slot_bytes = slot_by[k];
+            p.count = count_by[k];
             if slot_by[k] > 0 {
                 let share = (budget as f64 * bytes_by[k] as f64 / total as f64) as usize;
                 let want = (share / slot_by[k]).min(count_by[k]);
@@ -827,7 +848,7 @@ impl GpuExperts {
         if pools.iter().all(|p| p.slots.is_empty()) {
             return None;
         }
-        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTiers::new(npools), heat: Default::default(), inflight: Inflight::default(), pfmark: Default::default(), evict: Evict::from_env(cfg), grown: false, grown_slots: 0, vpf: VramPrefetch { on: std::env::var("WEAVER_LOOP_VRAM_PF").map_or(true, |v| v != "0"), ..Default::default() } })
+        Some(GpuExperts { pools, map: Default::default(), clock: 0, hits: 0, misses: 0, bytes: 0, staging: Vec::new(), ram: RamTiers::new(npools), heat: Default::default(), inflight: Inflight::default(), pfmark: Default::default(), evict: Evict::from_env(cfg), grown: false, grown_slots: 0, grown_bytes: 0, vpf: VramPrefetch { on: std::env::var("WEAVER_LOOP_VRAM_PF").map_or(true, |v| v != "0"), ..Default::default() } })
     }
 
     /// Free least-recently-used slots, from the pool with the most, until about
@@ -901,7 +922,22 @@ impl GpuExperts {
             let before = p.slots.len();
             p.grow(want, 16);
             self.grown_slots += p.slots.len() - before;
+            self.grown_bytes += (p.slots.len() - before) * p.slot_bytes;
         }
+    }
+
+    /// Undo [`grow_free`](Self::grow_free) before a device prefill: its
+    /// activation buffers are allocated as it goes and have no way to ask for
+    /// slots back, so without this the second request's prefill found the card
+    /// full (Inkling in `weaver serve`, 3.9k tokens: "no room for a 11 MiB
+    /// buffer"). Decode grows again afterwards.
+    pub(crate) fn shrink_grown(&mut self) -> usize {
+        self.settle();
+        let want = std::mem::take(&mut self.grown_bytes);
+        if want == 0 {
+            return 0;
+        }
+        self.release(want)
     }
 
     /// Retire the copies [`prefetch_vram`](Self::prefetch_vram) queued: wait for
