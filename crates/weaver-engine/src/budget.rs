@@ -252,7 +252,23 @@ pub const RAM_TIER_HEADROOM: u64 = 3 << 30;
 /// freeze before the OOM killer acted, so an explicit request is now a ceiling,
 /// not a promise. Returns `(granted, requested)`; they differ when clamped.
 pub fn ram_tier_bytes(value: &str, available: u64) -> (u64, u64) {
-    let ceiling = available.saturating_sub(RAM_TIER_HEADROOM);
+    ram_tier_bytes_after(value, available, 0)
+}
+
+/// Host memory the planned context will still allocate: its whole cache, minus
+/// what the cache already holds.
+///
+/// The tier is sized once, before the first prompt, from `MemAvailable`; the
+/// host KV (1 GiB at 100k i8 on the 35B) then grows into the headroom the clamp
+/// thought it had (measured 2026-12-01: a 3 GiB headroom bottomed out at 1.8).
+pub fn pending_host_bytes(cfg: &ArchConfig, ctx: usize, width: CacheWidth, resident_cache: u64) -> u64 {
+    KvGeometry::of(cfg).total_bytes(ctx, width).saturating_sub(resident_cache)
+}
+
+/// [`ram_tier_bytes`] with `pending` bytes of known future host allocation taken
+/// off what is available first.
+pub fn ram_tier_bytes_after(value: &str, available: u64, pending: u64) -> (u64, u64) {
+    let ceiling = available.saturating_sub(pending).saturating_sub(RAM_TIER_HEADROOM);
     let requested = if value == "auto" || value.is_empty() {
         ceiling
     } else {
@@ -752,6 +768,11 @@ mod tests {
         assert_eq!(ram_tier_bytes("auto", 10 * gib).0, 7 * gib);
         // Garbage and negatives are off, not a panic.
         assert_eq!(ram_tier_bytes("lots", 10 * gib).0, 0);
+        // Known future host growth comes off first: 1 GiB of KV still to come
+        // leaves a 6 GiB ask whole at 10 GiB available, but 5 at 9.
+        assert_eq!(ram_tier_bytes_after("6", 10 * gib, gib).0, 6 * gib);
+        assert_eq!(ram_tier_bytes_after("6", 9 * gib, gib), (5 * gib, 6 * gib));
+        assert_eq!(ram_tier_bytes_after("auto", 4 * gib, 2 * gib).0, 0);
         assert_eq!(ram_tier_bytes("-2", 10 * gib).0, 0);
     }
 

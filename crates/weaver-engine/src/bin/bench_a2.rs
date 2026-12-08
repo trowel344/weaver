@@ -134,6 +134,30 @@ fn rss_mib() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// `WEAVER_A2_SMAPS=1`: where the resident set is. Anonymous pages cannot be
+/// reclaimed (no swap to speak of on this box), file-backed ones can.
+fn rss_report(tag: &str) {
+    if std::env::var_os("WEAVER_A2_SMAPS").is_none() {
+        return;
+    }
+    let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let get = |k: &str| {
+        st.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()))
+            .unwrap_or(0.0)
+            / 1024.0
+    };
+    eprintln!(
+        "A2SMAPS {tag}: rss {:.0} MiB = anon {:.0} + file {:.0} + shmem {:.0}; MemAvailable {:.0} MiB",
+        get("VmRSS:"),
+        get("RssAnon:"),
+        get("RssFile:"),
+        get("RssShmem:"),
+        mem_available_mib().unwrap_or(0.0)
+    );
+}
+
 /// The native-expert run: same prompt, same teacher-forced decode and the same
 /// result lines as the int4 pager's, without its pager-specific statistics.
 fn native_bench(dense: &std::path::Path, prompt: usize, decode: usize) {
@@ -249,7 +273,8 @@ fn main() {
 
     // The device decode's own buffers, before the expert cache takes the card:
     // built lazily on the first step, they could find it full.
-    if gpu::resident() > 0 && model.prepare_device_decode() {
+    let dev_ready = gpu::resident() > 0 && model.prepare_device_decode();
+    if dev_ready {
         eprintln!("  device decode: engine ready ({:.0} MiB vram resident)", gpu::resident_bytes() as f64 / MIB);
     }
 
@@ -263,6 +288,25 @@ fn main() {
             gpu::kv_plan_tokens(),
             model.cache_width().name()
         );
+    }
+
+    // As in `chat`: once the card runs the whole token, the dense projections'
+    // host pages are dead (the device map is keyed by the address, so only the
+    // pages go) and the token table can be file-backed. RAM the expert tier can
+    // have. `WEAVER_RELEASE_HOST=0` keeps both.
+    rss_report("before release");
+    if dev_ready && reserved > 0 && std::env::var("WEAVER_RELEASE_HOST").map(|v| v != "0").unwrap_or(true) {
+        let freed = model.release_host_pages();
+        let t = Instant::now();
+        let mapped = model.map_embed_from_cache(&dense);
+        eprintln!(
+            "  host dense pages released: {:.0} MiB; token table file-backed: {:.0} MiB ({:.1} s); rss {:.0} MiB",
+            freed as f64 / MIB,
+            mapped as f64 / MIB,
+            t.elapsed().as_secs_f64(),
+            rss_mib()
+        );
+        rss_report("after release");
     }
 
     // `auto` spends whatever VRAM the dense half did not take, minus slack for
@@ -316,15 +360,22 @@ fn main() {
     let ram_cap = match std::env::var("WEAVER_RAM_GIB") {
         Ok(v) => {
             let avail = mem_available_mib().map(|m| (m * MIB) as u64).unwrap_or(0);
-            let (bytes, asked) = weaver_engine::budget::ram_tier_bytes(&v, avail);
-            if bytes < asked {
-                eprintln!(
-                    "A2RAM clamped {:.1} -> {:.1} GiB ({:.1} GiB available, 3 GiB kept free)",
-                    asked as f64 / (1u64 << 30) as f64,
-                    bytes as f64 / (1u64 << 30) as f64,
-                    avail as f64 / (1u64 << 30) as f64
-                );
-            }
+            // The host KV for this run is allocated by the prefill, after the
+            // tier is sized: it comes off first (see `pending_host_bytes`).
+            let pending = weaver_engine::budget::pending_host_bytes(
+                &c,
+                prompt + decode,
+                model.cache_width(),
+                model.cache().bytes() as u64,
+            );
+            let (bytes, asked) = weaver_engine::budget::ram_tier_bytes_after(&v, avail, pending);
+            eprintln!(
+                "A2RAM sizing: {:.2} GiB available, {:.2} GiB of KV to come, {:.2} GiB granted of {:.2} asked",
+                avail as f64 / (1u64 << 30) as f64,
+                pending as f64 / (1u64 << 30) as f64,
+                bytes as f64 / (1u64 << 30) as f64,
+                asked as f64 / (1u64 << 30) as f64
+            );
             ((bytes as usize) / layout.blob_bytes()).min(total_blobs)
         }
         // Off unless asked for. Measured on this box: a tier that fits in the ~2.9 GB
@@ -480,6 +531,7 @@ fn main() {
         experts.trace_to(&path);
         eprintln!("  expert trace: {path} (decode accesses only)");
     }
+    rss_report("after prefill");
     let rss_probe = std::env::var("WEAVER_A2_RSS").is_ok();
     if rss_probe {
         eprintln!("  rss after prefill: {:.0} MiB", rss_mib());
@@ -720,6 +772,7 @@ fn main() {
             }
         }
     }
+    rss_report("end");
     println!(
         "A2LONG ctx={} kv_width={} kv_host_mib={:.0} kv_mirror_mib={:.0} plan_tokens={} rss_mib={:.0} vram_used_mib={:.0}",
         model.cache_len(),

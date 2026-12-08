@@ -1146,7 +1146,26 @@ impl Model {
                 }
             }
         }
+        // An untied head is a projection like any other: its device copy is
+        // registered and the host never reads it (only the token lookup reads
+        // `embed`). 258 MiB on the 35B at 4 bits. Only a 4-bit head: that
+        // release checks its device copy exists; a wide one's does not.
+        if !self.tied && matches!(self.lm_head, W::Q4(_)) {
+            rel(&self.lm_head);
+        }
         freed
+    }
+
+    /// Make the host token table file-backed (see [`W::map_bf16_from_cache`]):
+    /// the 35B's untied table is 0.95 GiB of anonymous memory read one row per
+    /// token, and as page cache the kernel can take it back. The cache file is
+    /// `embed_bf16.cache` in `dir` (the dense dir). `WEAVER_EMBED_MAP=0` turns it
+    /// off. Returns the bytes that are no longer anonymous.
+    pub fn map_embed_from_cache(&self, dir: &std::path::Path) -> u64 {
+        if self.tied || std::env::var("WEAVER_EMBED_MAP").map(|v| v == "0").unwrap_or(false) {
+            return 0;
+        }
+        self.embed.map_bf16_from_cache(&dir.join("embed_bf16.cache"))
     }
 
     /// Whether the dense half already carries a 4-bit payload.

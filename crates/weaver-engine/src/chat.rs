@@ -722,9 +722,25 @@ impl Session {
                     // address, not its bytes. Once it is registered, the host
                     // pages are dead weight; dropping them here is what lets
                     // WEAVER_RAM_GIB=auto size a real second expert tier.
-                    if env_flag("WEAVER_RELEASE_HOST") {
+                    //
+                    // On by default once the card runs the whole token (decode
+                    // engine ready, KV mirror reserved): nothing reads those pages
+                    // again. Otherwise a host fallback could read them as zeros,
+                    // so there it stays opt-in (`=1`); `=0` always keeps them.
+                    let release = match std::env::var("WEAVER_RELEASE_HOST").as_deref() {
+                        Ok("0") | Ok("false") => false,
+                        Ok(_) => true,
+                        Err(_) => ready && r > 0,
+                    };
+                    if release {
                         let freed = model.release_host_pages();
                         note!("  host dense pages released: {:.0} MiB", freed as f64 / (1u64 << 20) as f64);
+                        // The untied token table is read one row per token; as
+                        // page cache the kernel can take it back. Same bytes.
+                        let mapped = model.map_embed_from_cache(dense);
+                        if mapped > 0 {
+                            note!("  token table file-backed: {:.0} MiB", mapped as f64 / (1u64 << 20) as f64);
+                        }
                     }
                 }
                 // Which form of the experts to page: the GGUF's own blocks
@@ -798,13 +814,24 @@ impl Session {
                 let ram_slots = match std::env::var("WEAVER_RAM_GIB") {
                     Ok(v) if use_gpu => {
                         let avail = crate::budget::mem_available_bytes().unwrap_or(0);
-                        let (bytes, asked) = crate::budget::ram_tier_bytes(&v, avail);
+                        // The host KV grows into the headroom as the prompt
+                        // arrives, so what it will still take comes off first:
+                        // the 3 GiB is then kept at the end of a long prompt,
+                        // not only when the tier is sized.
+                        let pending = crate::budget::pending_host_bytes(
+                            &c,
+                            gpu::kv_plan_tokens(),
+                            model.cache_width(),
+                            model.cache().bytes() as u64,
+                        );
+                        let (bytes, asked) = crate::budget::ram_tier_bytes_after(&v, avail, pending);
                         if bytes < asked {
                             note!(
-                                "  experts: ram tier clamped {:.1} -> {:.1} GiB ({:.1} GiB available, 3 GiB kept free)",
+                                "  experts: ram tier clamped {:.1} -> {:.1} GiB ({:.1} GiB available, {:.1} GiB of KV still to come, 3 GiB kept free)",
                                 asked as f64 / (1u64 << 30) as f64,
                                 bytes as f64 / (1u64 << 30) as f64,
-                                avail as f64 / (1u64 << 30) as f64
+                                avail as f64 / (1u64 << 30) as f64,
+                                pending as f64 / (1u64 << 30) as f64
                             );
                         }
                         ((bytes / layout.blob_bytes() as u64) as usize).min(c.n_layers * c.n_experts)

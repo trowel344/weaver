@@ -2319,3 +2319,30 @@ host-RAM tier another agent is building would take the remaining 686 experts (ab
 blob-size agnostic (it holds `Vec<u8>` blobs), so it needs nothing from this format. The grouped
 kernel's weight decode is repeated for every 32-token tile; caching decoded fp16 tiles would help
 long prefill. The int3 carving above is a free 14% for the int3 path.
+
+### 2026-12-07: host memory back to the expert tier (35B at 99.6k: 16.0 -> 17.3 tok/s)
+
+Salvaged from an unmerged 2026-12-01 commit (f5a591d), re-done on the shared engine. The
+2026-12-01 default run noted the tier stopped at 3.6 GiB because the process's own
+anonymous memory, not the desktop, held the rest. Three changes, default on for a packed
+checkpoint once the card runs the whole token: the dense half's host pages and the untied
+4-bit head are released (968 MiB); the untied bf16 token table is written once to
+`embed_bf16.cache` and mapped over its own pages, so it is page cache the kernel can take
+back (970 MiB; a hash of every word decides whether the file is reused, 0.2 s); and the
+tier is sized net of the host KV the planned context will still allocate (1.07 GiB here).
+
+bench_a2, Ornith 35B, wikitext 99,594 tokens, `WEAVER_CTX=101376`, i8 KV, dense at 4 bits,
+`WEAVER_RAM_GIB=auto`, 256 greedy steps, 12 GiB cgroup cap, interleaved base/new/base/new/base:
+
+| build | decode tok/s | RAM tier filled | drive misses | MiB/token | wait ms/token |
+|---|---|---|---|---|---|
+| before | 16.14, 15.66, 16.30 | 3.60-3.81 GiB | 5,749-5,810 | 35.8-36.2 | 42-44 |
+| after | **16.97, 17.56** | **5.59-5.83 GiB** | 3,654-3,987 | 22.8-24.8 | 38-39 |
+
+Both stop growing the tier at the same ~3.3 GiB MemAvailable floor; the difference is what
+the process itself holds (anonymous 7.1-7.4 GiB after prefill with the change). Greedy text is
+not reproducible run to run on this path (expert results are summed in arrival order; all five
+runs diverge at step 5), so identity was checked under `WEAVER_DETERMINISTIC=1` (8k prompt,
+64 steps): two runs of each build, one token sequence. Unit test
+`a_file_backed_token_table_is_the_same_table` covers the mapping, including a cache file for a
+table that differs in one word.

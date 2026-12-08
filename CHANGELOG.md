@@ -24,6 +24,16 @@ what actually passes.
 - The shared native expert source reads ahead on the executor's router hints and
   copies the next layers' guesses up from the RAM tier (`WEAVER_NATIVE_PF=0` turns it
   off). Neutral on Qwen4 (18.3 -> 18.4 tok/s); it is what Inkling's speed relies on.
+- **More RAM for the expert tier on packed checkpoints.** Once the card runs the whole
+  token, the dense half's host pages and the untied 4-bit head are released by default
+  (`WEAVER_RELEASE_HOST=0` keeps them), and the untied token table becomes file-backed
+  page cache (`embed_bf16.cache` beside the dense half, checked by a hash of every word;
+  `WEAVER_EMBED_MAP=0` turns it off). The RAM tier is also sized net of the KV the
+  planned context will still allocate. On the 35B at 99,594 real tokens with
+  `WEAVER_RAM_GIB=auto`, interleaved: 1.9 GiB less anonymous memory, the tier grows to
+  5.6-5.8 GiB instead of 3.6-3.8, drive misses fall from ~5,800 to 3,700-4,000 per 256
+  steps, decode 15.7-16.3 -> 17.0-17.6 tok/s. Output identical under
+  `WEAVER_DETERMINISTIC=1`. Salvaged from an unmerged 2026-12-01 branch.
 - `WEAVER_DEVDEC=0` now also turns off Inkling's device step (`WEAVER_LOOP_DEVSTEP` is
   gone).
 

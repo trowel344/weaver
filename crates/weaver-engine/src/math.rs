@@ -343,6 +343,133 @@ fn drop_pages(ptr: usize, len: usize) -> u64 {
     0
 }
 
+/// Header of a token-table cache file: magic, word count, content hash, pad.
+/// The pad puts the table's first whole page on a page boundary of the file
+/// (the table's own allocation is not page-aligned), which `mmap` needs.
+const EMBED_MAGIC: &[u8; 8] = b"WVEMB003";
+const EMBED_HDR: usize = 4096;
+
+/// A hash of every word of a bf16 table (FNV-style over 64-bit words). One pass
+/// over 0.95 GiB is ~0.2 s; it is what lets a cache file be trusted without
+/// reading it back, and no sampled fingerprint can say the same.
+fn embed_hash(v: &[u16]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ v.len() as u64;
+    let mut words = v.chunks_exact(4);
+    for c in &mut words {
+        let x = c[0] as u64 | (c[1] as u64) << 16 | (c[2] as u64) << 32 | (c[3] as u64) << 48;
+        h = (h ^ x).wrapping_mul(0x100000001b3);
+    }
+    for &x in words.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+impl W {
+    /// Make a host bf16 table file-backed instead of anonymous: write it once to
+    /// `cache`, then map that file over the table's own pages. The bytes are the
+    /// same, so nothing computed changes; the pages become clean page cache the
+    /// kernel can drop under pressure (and fault back on the next read) instead
+    /// of anonymous memory it can only keep. A token table is read one row per
+    /// token, so almost none of it needs to stay resident. Returns the bytes no
+    /// longer anonymous: 0 when the table is not bf16, is under 64 MiB, or the
+    /// cache cannot be written (a read-only model dir, a full disk).
+    pub fn map_bf16_from_cache(&self, cache: &std::path::Path) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::{Read, Write};
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+                    -> *mut core::ffi::c_void;
+            }
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_FIXED: i32 = 0x10;
+            let page = 4096usize;
+
+            let W::Bf16(v) = self else { return 0 };
+            if v.len() * 2 < (64 << 20) {
+                return 0;
+            }
+            let base = v.as_ptr() as usize;
+            let start = (base + page - 1) & !(page - 1);
+            let end = (base + v.len() * 2) & !(page - 1);
+            if end <= start {
+                return 0;
+            }
+            // Bytes from the table's start to its first whole page; the file's
+            // data starts at HDR + pad, so that page lands on a page multiple.
+            let d = start - base;
+            let pad = (page - d % page) % page;
+            let hash = embed_hash(v);
+            let want_len = (EMBED_HDR + pad + v.len() * 2) as u64;
+            let valid = |mut f: &std::fs::File| -> bool {
+                let mut hdr = [0u8; 32];
+                f.metadata().map(|m| m.len() == want_len).unwrap_or(false)
+                    && f.read_exact(&mut hdr).is_ok()
+                    && &hdr[..8] == EMBED_MAGIC
+                    && u64::from_le_bytes(hdr[8..16].try_into().unwrap()) == v.len() as u64
+                    && u64::from_le_bytes(hdr[16..24].try_into().unwrap()) == hash
+                    && u64::from_le_bytes(hdr[24..32].try_into().unwrap()) == pad as u64
+            };
+            let file = match std::fs::File::open(cache) {
+                Ok(f) if valid(&f) => f,
+                _ => {
+                    // Written under a temporary name and renamed, so a crash
+                    // cannot leave a truncated file that passes for a cache.
+                    let tmp = cache.with_extension("tmp");
+                    let ok = (|| -> std::io::Result<()> {
+                        let mut f = std::fs::File::create(&tmp)?;
+                        let mut hdr = vec![0u8; EMBED_HDR + pad];
+                        hdr[..8].copy_from_slice(EMBED_MAGIC);
+                        hdr[8..16].copy_from_slice(&(v.len() as u64).to_le_bytes());
+                        hdr[16..24].copy_from_slice(&hash.to_le_bytes());
+                        hdr[24..32].copy_from_slice(&(pad as u64).to_le_bytes());
+                        f.write_all(&hdr)?;
+                        // SAFETY: the same allocation viewed as bytes; every
+                        // target this builds for is little endian.
+                        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+                        f.write_all(bytes)?;
+                        f.sync_all()?;
+                        std::fs::rename(&tmp, cache)
+                    })();
+                    if ok.is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                        return 0;
+                    }
+                    match std::fs::File::open(cache) {
+                        Ok(f) => f,
+                        Err(_) => return 0,
+                    }
+                }
+            };
+            let off = (EMBED_HDR + pad + d) as i64;
+            // SAFETY: `start..end` is page-aligned and inside this table's
+            // allocation, which lives as long as `v`. MAP_FIXED replaces exactly
+            // those pages with the same bytes, read from the file; private, so
+            // a write (there is none) would not reach the file. Freeing the
+            // allocation later unmaps the lot.
+            let p = unsafe {
+                mmap(
+                    start as *mut core::ffi::c_void,
+                    end - start,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_FIXED,
+                    file.as_raw_fd(),
+                    off,
+                )
+            };
+            if p as usize == start {
+                return (end - start) as u64;
+            }
+        }
+        let _ = cache;
+        0
+    }
+}
+
 /// The device copy is uploaded once and kept: `gpu::alloc` plus `gpu::copy_in`
 /// are the same two calls the pager makes for an expert blob, and the same
 /// `gpu::q4_gemv` kernel reads it. Nothing here re-quantizes anything — the
@@ -1165,6 +1292,40 @@ fn add_bias(out: &mut [f32], rows: usize, bias: Option<&[f32]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file-backed token table reads back the same words; a cache written for
+    /// a different table of the same size is rewritten, not trusted; the same
+    /// table again reuses the file; small tables are left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_backed_token_table_is_the_same_table() {
+        let n = 40 << 20; // 80 MiB of bf16, over the 64 MiB floor
+        let make = |salt: u16| -> Vec<u16> { (0..n).map(|i| (i as u16).wrapping_mul(31).wrapping_add(salt)).collect() };
+        let dir = std::env::temp_dir().join(format!("weaver-embed-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("embed_bf16.cache");
+        let w = W::Bf16(make(1));
+        assert!(w.map_bf16_from_cache(&cache) > 70 << 20);
+        let W::Bf16(got) = &w else { unreachable!() };
+        assert!(*got == make(1), "mapping changed the table");
+        // Same size, one word different (a sampled fingerprint could miss it).
+        let mut b = make(1);
+        b[n / 3] ^= 1;
+        let want_b = b.clone();
+        let wb = W::Bf16(b);
+        assert!(wb.map_bf16_from_cache(&cache) > 0);
+        let W::Bf16(got_b) = &wb else { unreachable!() };
+        assert!(*got_b == want_b, "a stale cache was used");
+        let wc = W::Bf16(want_b.clone());
+        let mtime = std::fs::metadata(&cache).unwrap().modified().unwrap();
+        assert!(wc.map_bf16_from_cache(&cache) > 0);
+        assert_eq!(std::fs::metadata(&cache).unwrap().modified().unwrap(), mtime, "a valid cache was rewritten");
+        let W::Bf16(got_c) = &wc else { unreachable!() };
+        assert!(*got_c == want_b);
+        assert_eq!(W::Bf16(vec![1u16; 1000]).map_bf16_from_cache(&cache), 0);
+        drop((w, wb, wc));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn matvec_matches_naive() {
