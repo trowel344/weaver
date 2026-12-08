@@ -10,7 +10,7 @@
 # directory is touched.
 #
 # Settings (environment variables):
-#   WEAVER_VERSION   a release tag such as v0.5.0 (default: the latest release)
+#   WEAVER_VERSION   a release tag such as v0.6.0 (default: the latest release)
 #   WEAVER_VARIANT   cuda or cpu (default: detected)
 #   WEAVER_BIN_DIR   where to install (default: ~/.local/bin)
 #   WEAVER_REPO      owner/name on GitHub (default: trowel344/weaver)

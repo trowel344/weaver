@@ -55,7 +55,8 @@ weaver inspect <model>                   # show a model's architecture
 weaver doctor                            # GPU, driver, memory, disks: what will run
 ```
 
-Long context: `--ctx 32768`. Spare RAM as an expert cache: `WEAVER_RAM_GIB=auto`.
+Long context: `--ctx 32768`. Spare RAM is used as an expert cache, always leaving 3 GiB
+free; `WEAVER_RAM_GIB=0` turns that off.
 [All commands and settings](docs/USAGE.md)
 
 ## Requirements

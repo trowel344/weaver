@@ -7,6 +7,8 @@ what actually passes.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-08
+
 ### Added
 
 - `weaver doctor`: the GPU and its compute capability, driver and CUDA versions, free
@@ -19,6 +21,12 @@ what actually passes.
 
 ### Changed
 
+- **The host-RAM expert tier is on by default** for packed checkpoints (`auto`: what
+  `MemAvailable` allows, minus the KV the planned context will take and 3 GiB kept
+  free, handed back when free memory drops under that). `WEAVER_RAM_GIB=N` caps it,
+  `=0` turns it off. Ornith 35B at 99.6k: 12.5 -> 19.5 tok/s. With default settings
+  on the reference box, a one-shot 400-token answer ran at 27.0 tok/s from a cold
+  start with a 7.4 GiB tier, and free memory stayed at or above 4.9 GiB.
 - **Experts on the CPU are on by default** when the RAM tier is on and the CPU has
   AVX2+FMA (`WEAVER_CPU_EXPERTS=0` turns it off). Ornith 35B through `weaver serve`,
   `bench/agent_soak.py` to 60k tokens, two interleaved pairs: mean decode 13.6 / 13.3 ->
@@ -45,6 +53,14 @@ what actually passes.
   back before a prefill. Eight growing requests to 21k tokens: 1,593 s -> 62 s.
 - `weaver serve --model X` warms X, not the model the previous run served.
 - The CPU-only build is warning-free (GPU-only helpers compiled but never called).
+
+### Measured on the reference box
+
+Ornith 35B against llama.cpp with default settings (`docs/BENCHMARKS.md`; llama.cpp's
+numbers from 2026-12-02, after its warm-up pass): short prompt from a cold start 24.4
+tok/s (llama.cpp 27.5), warmed up 51.7 (1.9×), 32k 28.3 (2.4×), 98k 19.9 (2.4×), the 98k
+prompt read in 3.6 minutes. 0.5.0 gave 23.7, -, 24.7 and 16.8 with its defaults plus
+`WEAVER_RAM_GIB=auto`.
 
 ## [0.5.0] — 2026-12-08
 

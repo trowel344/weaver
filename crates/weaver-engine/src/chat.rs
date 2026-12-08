@@ -824,10 +824,14 @@ impl Session {
                 // Host-RAM second tier for experts evicted from VRAM. The pager
                 // reads with O_DIRECT, so without it every miss goes to the SSD
                 // — and an agent's short tool-result prefills touch nearly every
-                // expert, many of them cold. `WEAVER_RAM_GIB=<GiB>|auto`; either
-                // way it leaves 3 GiB of headroom (a fixed 6 GiB froze this box).
-                let ram_slots = match std::env::var("WEAVER_RAM_GIB") {
-                    Ok(v) if use_gpu => {
+                // expert, many of them cold. `auto` by default (35B at 99.6k:
+                // 12.5 -> 19.5 tok/s); `WEAVER_RAM_GIB=<GiB>` caps it and `=0`
+                // turns it off. Either way it leaves 3 GiB of headroom (a fixed
+                // 6 GiB froze this box) and hands slots back when free memory
+                // drops under that.
+                let ram_gib = std::env::var("WEAVER_RAM_GIB").unwrap_or_else(|_| "auto".into());
+                let ram_slots = match ram_gib {
+                    v if use_gpu && v != "0" => {
                         let avail = crate::budget::mem_available_bytes().unwrap_or(0);
                         // The host KV grows into the headroom as the prompt
                         // arrives, so what it will still take comes off first:

@@ -165,7 +165,7 @@ pub fn run() -> Result<(), String> {
     let swap = meminfo("SwapTotal").unwrap_or(0);
     push("memory", format!("{} total, {} available, {} swap", gib(total), gib(avail), gib(swap)), avail < 4 << 30);
     if avail < 4 << 30 {
-        notes.push("Under 4 GiB of RAM available: a large model's RAM expert tier (WEAVER_RAM_GIB=auto) will be small or off.".into());
+        notes.push("Under 4 GiB of RAM available: a large model's RAM expert cache will be small or off.".into());
     }
 
     let p = crate::gpu::probe();
