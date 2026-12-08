@@ -1979,7 +1979,7 @@ mod imp {
                         } else {
                         let resident: Vec<bool> =
                                 wanted.iter().map(|&e| experts.is_resident(i, e as usize) == Some(true)).collect();
-                            // `WEAVER_CPU_EXPERTS=1`: what the RAM tier holds is
+                            // CPU experts (on by default; `WEAVER_CPU_EXPERTS=0`): what the RAM tier holds is
                             // computed on the CPU, not promoted to the card.
                             let host_ids: Vec<u32> = if crate::cpu_experts::enabled() {
                                 experts.begin_layer_host(i, &wanted)

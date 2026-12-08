@@ -7,6 +7,45 @@ what actually passes.
 
 ## [Unreleased]
 
+### Added
+
+- `weaver doctor`: the GPU and its compute capability, driver and CUDA versions, free
+  VRAM and RAM, the disk the models live on, and which path the engine will take, with
+  what is in the way when it is not the GPU. The bug report form asks for it.
+- `bench/agent_soak.py`: replays an agent-shaped session against `weaver serve` (a
+  tool call reading a real source file, then a question with a known answer, turn after
+  turn up to a target context) and reports time to first token, decode speed and
+  answers per turn.
+
+### Changed
+
+- **Experts on the CPU are on by default** when the RAM tier is on and the CPU has
+  AVX2+FMA (`WEAVER_CPU_EXPERTS=0` turns it off). Ornith 35B through `weaver serve`,
+  `bench/agent_soak.py` to 60k tokens, two interleaved pairs: mean decode 13.6 / 13.3 ->
+  16.8 / 17.1 tok/s, no errors; answers right 40/41 off, 37/40 on, every miss the same
+  kind of misread (a type name for the first function), which the off runs make too.
+  Bit-identical runs with it need a fixed `WEAVER_RAM_GIB` (measured: identical per-step
+  NLL at 4 GiB, different under `auto`).
+- When the CUDA runtime cannot reach the card for a reason other than there being none
+  (a driver older than the runtime, a broken install), Weaver now says so and names
+  `weaver doctor` instead of falling back to the CPU without a word.
+
+### Fixed
+
+- `weaver serve` leaked Inkling's VRAM expert cache when it switched to another model
+  (~4.5 GiB on an 8 GiB card): the pools were freed only by the deleted looped engine.
+  The next model got one expert slot and the server panicked on its first request. The
+  pools now free themselves, and a switch also releases the device KV mirror and
+  staging (another 1 GiB after the 35B). Free VRAM after unloading Inkling: 2.9 -> 7.2 GiB.
+- A packed model that finds too little VRAM for its expert cache (another program on
+  the card) stops with a message saying so, instead of panicking mid-request.
+- Inkling in `weaver serve`: from the second request on, the device prefill found the
+  card full (decode grows the expert cache into prefill's scratch), panicked, and fell
+  back to 128-token slices without its resumed prefix. The cache now gives that growth
+  back before a prefill. Eight growing requests to 21k tokens: 1,593 s -> 62 s.
+- `weaver serve --model X` warms X, not the model the previous run served.
+- The CPU-only build is warning-free (GPU-only helpers compiled but never called).
+
 ## [0.5.0] — 2026-12-08
 
 ### Added

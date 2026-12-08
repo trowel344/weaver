@@ -15,6 +15,11 @@ The CUDA build has the CUDA runtime linked in, so it needs only the NVIDIA drive
 for CUDA 12 (525 or newer), not the CUDA toolkit. Prebuilt binaries are Linux x86_64; anywhere
 else, [build from source](#building-from-source).
 
+`weaver doctor` prints what the machine gives Weaver: the GPU and its compute
+capability, the driver and the CUDA version this build expects, free VRAM and RAM,
+the disks the models live on, and which path the engine will take (GPU or CPU) and
+why. When the GPU is not used, it says what is in the way. Paste it into bug reports.
+
 `weaver pull` downloads the files the engine reads into
 `~/.local/share/weaver/models`, resumes if interrupted, and checks each large
 file's SHA-256. A mixture-of-experts model is then packed for the expert pager (it
@@ -212,7 +217,7 @@ Most of these exist because a measurement forced one.
 | `WEAVER_CTX=<n>` | The context length the KV cache is sized for. The width is chosen from it and the memory available. |
 | `WEAVER_KV_WIDTH=f32\|f16\|bf16` | Override the KV cache's width. The automatic choice is right on this box; this is for one that is not. |
 | `WEAVER_RAM_GIB=auto\|N` | Host-RAM tier for experts. Off by default. Exclusive: an expert evicted from VRAM moves into RAM and leaves it when promoted back, so the two tiers hold different experts. Whatever is asked for, it never takes more than available memory minus 3 GiB, and says so when it clamps; it fills lazily, and if free memory later drops under 3 GiB (a long prefill, other programs) it hands slots back to the OS. On the 35B at 99.6k of real text: 6 GiB took decode 12.5 -> 19.5 tok/s (95% of expert requests served without the drive); with a desktop running, the clamp gave 3.6 GiB and 16.2 tok/s. |
-| `WEAVER_CPU_EXPERTS=1` | With the RAM tier on (`WEAVER_RAM_GIB`), compute the experts it holds on the CPU instead of copying them to the card. 35B at 99.6k: 18 -> 24 tok/s; at 8k: 25 -> 41. Uses `WEAVER_CPU_EXPERT_THREADS` workers (default 6) plus the decode thread. Quality within run-to-run noise; not bit-reproducible. |
+| `WEAVER_CPU_EXPERTS=0` | With the RAM tier on (`WEAVER_RAM_GIB`), the experts it holds are computed on the CPU instead of copied to the card; on by default where the CPU has AVX2+FMA, `=0` turns it off. 35B at 99.6k: 18 -> 24 tok/s; at 8k: 25 -> 41; an agent session through `weaver serve` to 60k tokens: 13.5 -> 17.0 tok/s. Uses `WEAVER_CPU_EXPERT_THREADS` workers (default 6) plus the decode thread. Quality within run-to-run noise. Which experts run on the CPU follows what the RAM tier holds, so with `WEAVER_RAM_GIB=auto` two runs can differ in the last bits; for bit-identical runs under `WEAVER_DETERMINISTIC=1`, give the tier a fixed size (`WEAVER_RAM_GIB=4`) or set this to 0. |
 | `WEAVER_RELEASE_HOST=0` | Keep the dense half's host pages. By default a packed checkpoint drops them once the card runs the whole token (nothing reads them again), which is RAM the expert tier gets: about 1 GiB on the 35B. |
 | `WEAVER_FA_SPLIT=0` | Prefill attention with the old four-warp kernel. The default splits each key tile across two warps (4% faster at 96k; logits move by rounding only). `WEAVER_FA_DEQ=0` also restores the old int8 widening (the new one is bit-identical). |
 | `WEAVER_EMBED_MAP=0` | Keep the untied token table as ordinary memory. By default a packed checkpoint writes it once to `embed_bf16.cache` beside the dense half and maps it, so the kernel can reclaim the 0.95 GiB a row-per-token lookup barely touches. A read-only model folder simply skips it. |

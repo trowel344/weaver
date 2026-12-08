@@ -2397,3 +2397,21 @@ count, and on the small hybrid fixture the CPU path's distance from the f32 host
 the card path's (~1e-6). Not bit-reproducible on the 35B even with `WEAVER_DETERMINISTIC=1`:
 which experts run on the CPU follows the RAM tier, which grows and shrinks with free memory.
 Opt-in until that is settled and it has an agent-loop (serve) measurement.
+
+**Settled 2026-12-08, on by default** (where the CPU has AVX2+FMA; `WEAVER_CPU_EXPERTS=0`
+turns it off). The agent-loop measurement: `bench/agent_soak.py` through `weaver serve`,
+35B, `WEAVER_RAM_GIB=auto`, ~20 turns each adding a real source file as a tool result and
+asking for its first function plus a two-sentence summary, to 60k tokens. Two pairs, the
+second in reverse order:
+
+| run | mean decode tok/s | answers right | total s |
+|---|---|---|---|
+| on, off | **16.76**, 13.63 | 19/20, 20/20 | 250, 251 |
+| off, on | 13.34, **17.14** | 20/21, 18/20 | 250, 239 |
+
+No errors in any server log; 172k experts ran on the CPU in the first on run (0.23 ms a
+layer). Every wrong answer named a type or constant instead of the first function, and an
+off run made the same miss on the same file, so it is the model, not the path. On
+reproducibility: two `WEAVER_DETERMINISTIC=1` runs with CPU experts on give identical
+per-step NLL at a fixed `WEAVER_RAM_GIB=4` and different ones under `auto`, as expected from
+the cause above; the documented way to reproduce a run is a fixed tier size.

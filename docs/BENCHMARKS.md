@@ -34,9 +34,9 @@ How it was run, so anyone can check it:
 - The short-prompt row is slower than 32k because a 64-token prompt leaves the RAM
   tier mostly empty (2.4 of 8 GiB filled), so decode reads more experts from the SSD;
   a long prompt fills it first.
-- With `WEAVER_CPU_EXPERTS=1` (opt-in, not in the table) the RAM tier's experts are
-  computed on the CPU instead of copied to the card: 24 tok/s at 99.6k tokens
-  (CHANGELOG 0.5.0).
+- The table was measured before CPU experts were on by default (after 0.5.0). With
+  them, the RAM tier's experts are computed on the CPU instead of copied to the card:
+  24 tok/s at 99.6k tokens in `bench_a2` (CHANGELOG 0.5.0).
 
 The llama.cpp model is ~22 GB and memory-mapped, so on a 15 GiB machine the
 desktop stalls while it runs. Weaver reads experts with `O_DIRECT` and its RAM tier

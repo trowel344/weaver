@@ -24,15 +24,23 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use weaver_pager::q4::{self, Layout};
 
-/// `WEAVER_CPU_EXPERTS=1`: experts resident in the host-RAM tier are computed on
-/// the CPU instead of being promoted to the card.
+/// Experts resident in the host-RAM tier are computed on the CPU instead of
+/// being promoted to the card. On by default where the CPU has AVX2+FMA (the
+/// scalar fallback is too slow to beat a copy); `WEAVER_CPU_EXPERTS=0` turns it
+/// off, `=1` forces it on. Without a RAM tier there is nothing for it to do.
+///
+/// Measured on the 35B through `weaver serve`, an agent-shaped session to 60k
+/// tokens: 13.6 -> 16.8 tok/s mean decode, every request answered.
 pub fn enabled() -> bool {
     match FORCE.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
         _ => {
             static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| std::env::var("WEAVER_CPU_EXPERTS").map(|v| v != "0" && !v.is_empty()).unwrap_or(false))
+            *ON.get_or_init(|| match std::env::var("WEAVER_CPU_EXPERTS") {
+                Ok(v) if !v.is_empty() => v != "0",
+                _ => avx2(),
+            })
         }
     }
 }
