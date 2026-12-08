@@ -7,6 +7,29 @@ what actually passes.
 
 ## [Unreleased]
 
+### Changed
+
+- **A new start screen.** The terminal opens on the whole model library, one line per
+  model: its name as the family and the variant (`Ornith 1.5  35B-A3B`), its size,
+  where it will run (`card`, `card · RAM`, `card · RAM · SSD`) and how fast it ran here
+  last time. Chat models, base models (completion only) and files still to import are
+  grouped, and a chat model is selected by default; a base model used to be, and looped
+  in a chat. Beside the list, the selected model's memory plan: what goes on the card
+  (weights and hot experts, KV), what the RAM cache holds, what is read from the SSD.
+  The header names the GPU, RAM and free disk.
+- **One settings sheet** (`s`) instead of two half-empty tabs: replies (thinking,
+  temperature, top-p, reply limit, system prompt), memory (context, RAM cache, CPU
+  experts) and run (device, seed), each with a one-line explanation.
+- **Loading shows its steps**: weights to the card, 4-bit payload, decode engine, KV
+  cache, host copy released, RAM cache sized, expert cache, each with its size and time,
+  and the card's memory as it fills.
+- **The chat** names the model properly, shows the context used, puts tokens, speed and
+  time to first token under each reply, and on the right of the bottom line shows the
+  last reply's speed and where its experts came from (card, RAM, SSD).
+- A model counts as a chat model when its name says so or its chat template handles
+  reasoning; Ornith 1.5 35B-A3B was listed as a base model. Inkling's listed size now
+  includes its expert file.
+
 ## [0.6.0] — 2026-12-08
 
 ### Added

@@ -65,7 +65,7 @@ fn avx2() -> bool {
 }
 
 /// Free bytes for an unprivileged user on the filesystem holding `p`.
-fn free_bytes(p: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(p: &Path) -> Option<u64> {
     #[repr(C)]
     struct StatVfs {
         f_bsize: u64,
@@ -99,7 +99,7 @@ fn free_bytes(p: &Path) -> Option<u64> {
 
 /// "SSD", "spinning disk" or `None` when sysfs does not say, for the block
 /// device under `p`. A partition's `queue` lives on its parent disk.
-fn media(p: &Path) -> Option<&'static str> {
+pub(crate) fn media(p: &Path) -> Option<&'static str> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(p).ok()?.dev();
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);

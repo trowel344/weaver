@@ -9,17 +9,13 @@ pub(crate) const RESET: &str = "\x1b[0m";
 // Truecolor throughout; a terminal without it falls back to its default
 // foreground, which leaves the layout readable.
 pub(crate) const BACKDROP_RGB: Rgb = (10, 10, 12);
-pub(crate) const PANEL_RGB: Rgb = (17, 18, 20);
 pub(crate) const RAISED_RGB: Rgb = (30, 31, 35);
 pub(crate) const BACKDROP: &str = "\x1b[48;2;10;10;12m";
 pub(crate) const PANEL: &str = "\x1b[48;2;17;18;20m";
-pub(crate) const PANEL_SOFT: &str = "\x1b[48;2;14;15;17m";
 pub(crate) const BORDER: &str = "\x1b[38;2;44;46;50m";
 pub(crate) const BORDER_LIT: &str = "\x1b[38;2;84;87;94m";
 pub(crate) const ACCENT: &str = "\x1b[38;2;206;209;214m";
 pub(crate) const ACCENT_BOLD: &str = "\x1b[1m\x1b[38;2;244;245;247m";
-pub(crate) const TEAL: &str = "\x1b[38;2;176;180;186m";
-pub(crate) const GREEN: &str = "\x1b[38;2;196;199;204m";
 pub(crate) const RED: &str = "\x1b[38;2;204;128;120m";
 pub(crate) const GRAY: &str = "\x1b[38;2;150;154;160m";
 pub(crate) const FAINT: &str = "\x1b[38;2;92;95;102m";
@@ -54,11 +50,6 @@ pub(crate) const MIN_COLS: usize = 72;
 pub(crate) const MIN_ROWS: usize = 22;
 /// The conversation window's width: a reading column with room around it.
 pub(crate) const CHAT_W: usize = 100;
-/// The setup window keeps one fixed, comfortable column width.
-pub(crate) const MAIN_W: usize = 55;
-/// The profile beside it takes the rest of the row, up to this. It stays
-/// narrower than the setup window so it reads as a companion, not a peer.
-pub(crate) const PROFILE_MAX: usize = 48;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {

@@ -35,6 +35,7 @@ mod chat;
 mod markdown;
 mod motion;
 mod present;
+mod home;
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +50,7 @@ use profile::*;
 use chat::*;
 use markdown::*;
 use motion::*;
+use home::*;
 
 /// Run the terminal screens through setup, loading, and chat. The alternate
 /// screen is entered once, so selecting a model does not flash back to the
@@ -69,8 +71,14 @@ pub fn run(opts: Opts) -> Result<(), String> {
     std::env::set_var("WEAVER_TUI", "1");
 
     let (w, h) = Terminal::size();
-    draw_loading(w, h, &opts)?;
-    let mut session = Session::load(&opts)?;
+    set_current_run(run_key(&opts));
+    begin_loading(&opts, w, h);
+    let loaded = Session::load(&opts);
+    end_loading();
+    let mut session = loaded?;
+    if let Some(label) = &opts.label {
+        session.name = label.clone();
+    }
     // Loading is the longest stretch with the engine in charge; start the chat
     // from a clean, fully painted screen.
     present::invalidate();

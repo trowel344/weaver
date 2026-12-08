@@ -318,31 +318,24 @@ fn chat_wrap_keeps_code_tables_and_list_indent() {
 }
 
 #[test]
-fn profile_window_opens_beside_the_setup_window() {
-    for (w, h) in [(80, 24), (100, 30), (120, 40), (160, 48)] {
-        let (main, profile) = split_rects(w, h, 0.0);
-        assert_eq!(main.w, MAIN_W, "{w}x{h}: setup holds its width at rest");
-        assert_eq!(profile.w, 0, "{w}x{h}: profile closed at rest");
-        assert_eq!(main.x, (w - main.w) / 2, "{w}x{h}: setup centred at rest");
+fn model_names_read_as_family_and_variant() {
+    assert_eq!(pretty_name("Ornith-1.5-35B-A3B"), ("Ornith 1.5".into(), "35B-A3B".into()));
+    assert_eq!(pretty_name("ornith-ai/Ornith-1.5-9B"), ("Ornith 1.5".into(), "9B".into()));
+    assert_eq!(pretty_name("Inkling-2-Mini-UD-IQ2_XXS"), ("Inkling 2 Mini".into(), "UD-IQ2_XXS".into()));
+    assert_eq!(pretty_name("Qwen2.5-0.5B"), ("Qwen2.5".into(), "0.5B".into()));
+    assert_eq!(pretty_name("SmolLM2-135M"), ("SmolLM2".into(), "135M".into()));
+    assert_eq!(pretty_name("Ornith-1.5-35B-A3B · IQ4_XS"), ("Ornith 1.5".into(), "35B-A3B · IQ4_XS".into()));
+    assert_eq!(pretty_name("inkling2mini"), ("inkling2mini".into(), String::new()));
+    assert_eq!(display_name("Qwen3-30B-A3B"), "Qwen3 · 30B-A3B");
+    assert_eq!(pretty_name("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002"), ("Qwen4".into(), "35B-A3B-GSQ-RCO-IQ3_XXS".into()));
+}
 
-        let mut prev = (main.w, 0);
-        for step in 0..=10 {
-            let (main, profile) = split_rects(w, h, step as f64 / 10.0);
-            assert_eq!(main.w, MAIN_W, "{w}x{h}: setup width fixed at step {step}");
-            assert!(main.x + main.w <= w, "{w}x{h}: setup {main:?} off screen");
-            assert!(profile.x + profile.w <= w, "{w}x{h}: profile {profile:?} off screen");
-            assert!(main.y + main.h <= h && profile.y + profile.h <= h);
-            assert!(profile.w >= prev.1, "profile shrank at step {step}");
-            assert!(main.x + main.w <= profile.x, "{w}x{h}: windows overlap at step {step}");
-            assert!(profile.w <= PROFILE_MAX, "{w}x{h}: profile too wide");
-            prev = (main.w, profile.w);
-        }
-        let (main, profile) = split_rects(w, h, 1.0);
-        assert!(profile.w > 0 && main.w > 0, "{w}x{h}: both windows visible");
-        assert_eq!(main.y, profile.y);
-        assert_eq!(main.h, profile.h);
-        assert_eq!(main.x, (w - (profile.x + profile.w - main.x)) / 2, "group centred");
-    }
+#[test]
+fn loader_reports_become_steps() {
+    assert_eq!(step_of("  kv mirror reserved: 1038 MiB"), Some(("KV cache on the card".into(), "1038 MiB".into())));
+    assert_eq!(step_of("  experts: 3729 cache slots"), Some(("expert cache on the card".into(), "3,729 slots".into())));
+    assert_eq!(step_of("  experts: + 4741 ram slots (7.4 GiB)").map(|s| s.0), Some("RAM expert cache sized".into()));
+    assert_eq!(step_of("loading target/ornith35b/dense…"), None);
 }
 
 #[test]
@@ -455,7 +448,7 @@ fn ollama_models_are_listed_until_they_are_imported() {
     assert_eq!(out.len(), 1);
     let e = &out[0];
     assert_eq!(e.name, "smol:135m (Ollama)");
-    assert_eq!(e.tag().0, "Ollama");
+    assert_eq!(group_of(&e), Group::Import);
     assert_eq!(e.import_name.as_deref(), Some("smol:135m"));
     assert!(e.gguf);
     let why = e.info.as_ref().err().expect("not imported yet");
@@ -519,7 +512,7 @@ fn a_gguf_download_is_listed_and_explains_itself() {
     assert_eq!(out.len(), 1, "the GGUF file is listed, not skipped");
     let e = &out[0];
     assert_eq!(e.name, "Inkling-2-Mini · UD-IQ2_XXS");
-    assert!(e.gguf && e.tag().0 == "GGUF");
+    assert!(e.gguf && group_of(&e) == Group::Import);
     let why = e.info.as_ref().err().expect("a GGUF entry cannot load");
     assert!(why.contains("weaver import") && why.contains("Inkling-2-Mini-UD-IQ2_XXS.gguf"), "{why}");
     // Once imported, the runnable copy is what the list shows.

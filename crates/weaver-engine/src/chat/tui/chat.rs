@@ -89,6 +89,9 @@ pub(crate) struct Chat {
     pub(crate) streaming_since: Option<Instant>,
     /// When each transcript row first appeared, for the fade-in.
     pub(crate) fade: Vec<Instant>,
+    /// The last reply's numbers, for the header and the status line:
+    /// `(tok/s, context, expert reads served by card, RAM, SSD)`.
+    pub(crate) last: Option<(f64, usize, [u64; 3])>,
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +164,7 @@ impl Chat {
             show_thinking: true,
             streaming_since: None,
             fade: Vec::new(),
+            last: None,
         }
     }
 
@@ -383,6 +387,9 @@ impl Chat {
                     thinking,
                     detail: Some(report.brief()),
                 });
+                let s = report.stats;
+                self.last = Some((report.tok_per_s, report.context, [s.hits, s.ram_hits, s.misses]));
+                record_current_run(report.tok_per_s, report.context);
             }
             Ok(None) => {}
             Err(e) => {
@@ -601,7 +608,11 @@ impl Chat {
         // the left, context and build on the right, over the window's edges.
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         let scroll_chip = if scroll > 0 { format!("↑{scroll}  ·  ") } else { String::new() };
-        let tail = format!("{scroll_chip}ctx {}  ·  {version}", with_commas(meta.ctx));
+        let ctx = match self.last.map(|l| l.1) {
+            Some(used) => format!("ctx {} / {}", with_commas(used), with_commas(meta.ctx)),
+            None => format!("ctx {}", with_commas(meta.ctx)),
+        };
+        let tail = format!("{scroll_chip}{ctx}  ·  {version}");
         let win = layout.win;
         let text_x = win.x + 4;
         {
@@ -780,6 +791,27 @@ impl Chat {
         {
             let mut row = PaneRow::at(&mut c, layout.footer_y, text_x, BACKDROP);
             row.t(FAINT, &fit(hint, win.w));
+            // On the right, where the last reply's experts came from: the
+            // engine's tiers, as shares of the reads it made.
+            if let (false, Some((tps, _, [card, ram, ssd]))) = (self.streaming, self.last) {
+                let total = (card + ram + ssd).max(1) as f64;
+                let pct = |n: u64| format!("{:.0}%", n as f64 * 100.0 / total);
+                let mut segs: Vec<(&str, String)> = vec![(TEXT, format!("{tps:.1}")), (FAINT, " tok/s".into())];
+                if card + ram + ssd > 0 {
+                    for (label, n) in [("card", card), ("RAM", ram), ("SSD", ssd)] {
+                        segs.push((FAINT, format!("    {label} ")));
+                        segs.push((GRAY, pct(n)));
+                    }
+                }
+                let wtot: usize = segs.iter().map(|s| width(&s.1)).sum();
+                let x = (text_x + layout.page_w).saturating_sub(wtot);
+                if x > row.width() + 3 {
+                    row.pad(x);
+                    for (ink, t) in &segs {
+                        row.t(ink, t);
+                    }
+                }
+            }
         }
 
         Ok(c)

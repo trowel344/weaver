@@ -3,182 +3,12 @@ use super::*;
 
 mod render;
 
-pub(crate) fn draw_loading(w: usize, h: usize, opts: &Opts) -> Result<(), String> {
-    let pal = Palette::new();
-    let mut c = Canvas::new(w, h, pal);
-
-    if w < 54 || h < 14 {
-        c.center(h / 2 - 1, "Loading model…", TEXT);
-        c.center(h / 2 + 1, "preparing weights and KV cache", FAINT);
-        return c.render();
-    }
-
-    let pw = w.saturating_sub(6).min(68);
-    let ph = 8.min(h.saturating_sub(4));
-    let card = Rect {
-        x: (w - pw) / 2,
-        y: (h - ph) / 2,
-        w: pw,
-        h: ph,
-    };
-
-    pane_row(&mut c, card, card.y + 1, PANEL, BORDER_LIT, |row| {
-        row.t(TEXT_BOLD, "Preparing checkpoint");
-    });
-    let path = opts
-        .model
-        .as_deref()
-        .or(opts.dense.as_deref())
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
-    pane_row(&mut c, card, card.y + 2, PANEL, BORDER_LIT, |row| {
-        row.t(ACCENT, &fit(path, card.inner_w()));
-    });
-    pane_row(&mut c, card, card.y + 4, PANEL, BORDER_LIT, |row| {
-        row.t(FAINT, "weights, tokenizer, and KV cache");
-    });
-    let device = if gpu::device_count() > 0 { "CUDA" } else { "CPU" };
-    pane_row(&mut c, card, card.y + 5, PANEL, BORDER_LIT, |row| {
-        row.t(TEAL, device);
-        row.t(FAINT, "  ·  this can take a moment");
-    });
-    fill_body(&mut c, card, PANEL, BORDER_LIT);
-    c.render()
-}
-
-// ---------------------------------------------------------------------------
-// Setup screen
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
+    /// The start screen: the model list and the selected model's plan.
     Models,
+    /// The settings sheet.
     Settings,
-    Advanced,
-}
-
-/// The setup screen's windows on a dark backdrop: the active pane (model
-/// picker or settings) and, beside it, the selected checkpoint's profile.
-#[derive(Clone, Copy)]
-pub(crate) struct Page {
-    pub(crate) h: usize,
-    pub(crate) main: Rect,
-    pub(crate) profile: Rect,
-    pub(crate) header_y: usize,
-    pub(crate) footer_y: usize,
-}
-
-impl Page {
-    /// `t` runs from 0 (one centred setup window) to 1 (setup on the left,
-    /// profile beside it on the right). The two share a single centred group,
-    /// so the setup pane yields width as the profile takes it and the windows
-    /// never overlap.
-    pub(crate) fn with_profile(w: usize, h: usize, t: f64) -> Page {
-        let (main, profile) = split_rects(w, h, t);
-        Page {
-            h,
-            main,
-            profile,
-            header_y: 1,
-            footer_y: h.saturating_sub(2),
-        }
-    }
-
-    /// The outer right edge of the window group.
-    pub(crate) fn right(&self) -> usize {
-        if self.profile.w > 0 {
-            self.profile.x + self.profile.w
-        } else {
-            self.main.x + self.main.w
-        }
-    }
-
-    pub(crate) fn content_top(&self) -> usize {
-        self.main.y + 2
-    }
-
-    pub(crate) fn footer_hint_y(&self) -> usize {
-        self.footer_y
-    }
-}
-
-/// One gutter cell between the setup window and the profile beside it.
-pub(crate) const SPLIT_GAP: usize = 3;
-
-/// Lay out the setup window and the profile side by side. The setup window
-/// holds its fixed width; at `t` 0 the profile has none and that single window
-/// sits centred, and at 1 the profile fills the room beside it. Only the
-/// profile eases in, so the setup column never reflows mid-animation.
-pub(crate) fn split_rects(w: usize, h: usize, t: f64) -> (Rect, Rect) {
-    let t = t.clamp(0.0, 1.0);
-    let ease = 1.0 - (1.0 - t).powi(3);
-    let top = 3;
-    let height = h.saturating_sub(4).saturating_sub(top) + 1;
-    let main_w = MAIN_W.min(w.saturating_sub(4));
-    let room = w.saturating_sub(4).saturating_sub(main_w);
-    let open_profile = room.saturating_sub(SPLIT_GAP).min(PROFILE_MAX);
-    let gap = (SPLIT_GAP as f64 * ease).round() as usize;
-    let profile_w = (open_profile as f64 * ease).round() as usize;
-    let total = main_w + gap + profile_w;
-    let x = w.saturating_sub(total) / 2;
-    (
-        Rect {
-            x,
-            y: top,
-            w: main_w,
-            h: height,
-        },
-        Rect {
-            x: x + main_w + gap,
-            y: top,
-            w: profile_w,
-            h: height,
-        },
-    )
-}
-
-pub(crate) fn row_step(page: Page) -> usize {
-    match page.h {
-        0..=31 => 1,
-        32..=43 => 2,
-        _ => 2,
-    }
-}
-
-impl Tab {
-    pub(crate) fn next(self) -> Tab {
-        match self {
-            Tab::Models => Tab::Settings,
-            Tab::Settings => Tab::Advanced,
-            Tab::Advanced => Tab::Models,
-        }
-    }
-
-    pub(crate) fn prev(self) -> Tab {
-        match self {
-            Tab::Models => Tab::Advanced,
-            Tab::Settings => Tab::Models,
-            Tab::Advanced => Tab::Settings,
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Tab::Models => "Models",
-            Tab::Settings => "Settings",
-            Tab::Advanced => "Advanced",
-        }
-    }
-
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Tab::Models => 1,
-            Tab::Settings => 2,
-            Tab::Advanced => 3,
-        }
-    }
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,38 +31,31 @@ pub(crate) struct Setup {
     pub(crate) models: Vec<ModelEntry>,
     pub(crate) model_sel: usize,
     pub(crate) settings_sel: usize,
-    pub(crate) advanced_sel: usize,
     pub(crate) device: DeviceChoice,
     pub(crate) cuda: bool,
     pub(crate) edit: Option<EditKind>,
     pub(crate) input: Vec<char>,
     pub(crate) cursor: usize,
     pub(crate) status: Option<(String, bool)>,
-    /// The model profile window is open, and how far its reveal animation has
-    /// run (0 closed, 1 fully open). While it is open the selector still
-    /// moves, so the profile keeps following the highlighted checkpoint.
-    pub(crate) profile_open: bool,
-    pub(crate) profile_t: f64,
-    pub(crate) frame_clock: Instant,
+    /// Each checkpoint's last measured speed here (`home::record_run`).
+    pub(crate) runs: std::collections::HashMap<PathBuf, (f64, usize)>,
+    /// The RAM expert tier and CPU experts, as the settings sheet has them;
+    /// applied to the environment when a model starts.
+    pub(crate) ram_cache: bool,
+    pub(crate) cpu_experts: bool,
+    /// The seed was set by hand; otherwise each start draws a new one.
+    pub(crate) seed_fixed: bool,
     /// Haptics: the selection thumps bright and settles (`thump`), the row it
     /// left fades out behind it (`trail`, at `trail_from`), Enter flashes the
-    /// row (`press`), a changed value nudges (`nudge`), a new tab pulses (`tab_pulse`).
+    /// row (`press`), a changed value nudges (`nudge`), a new screen pulses.
     pub(crate) thump: Pulse,
     pub(crate) trail: Pulse,
     pub(crate) trail_from: Option<usize>,
     pub(crate) press: Pulse,
     pub(crate) nudge: Pulse,
     pub(crate) tab_pulse: Pulse,
-    /// The lit segment on the window's edge that springs to the selection.
-    pub(crate) rail: std::cell::Cell<Glide>,
-    /// The tab highlight's left edge and width, springing between tabs.
-    pub(crate) tab_x: std::cell::Cell<Glide>,
-    pub(crate) tab_w: std::cell::Cell<Glide>,
-    /// When the profile last changed checkpoint: its bars spring up from it.
+    /// When the panel last changed checkpoint: its bars spring up from it.
     pub(crate) bars_at: std::cell::Cell<(usize, Instant)>,
-    /// The loader's own decision for the selected checkpoint (does it load at
-    /// 4 bits, layer by layer?), cached per selection: it inspects the files.
-    pub(crate) sheds: std::cell::Cell<(usize, bool)>,
     /// A GGUF being imported from the picker: its name, when it started, and
     /// the result once the worker thread is done.
     pub(crate) importing: Option<Importing>,
@@ -263,39 +86,40 @@ pub(crate) fn import_progress() -> String {
 impl Setup {
     pub(crate) fn new(opts: Opts, models: Vec<ModelEntry>, cuda: bool) -> Setup {
         probe_machine();
-        let model_sel = selected_model(&opts, &models);
-        let device = if opts.no_gpu {
-            DeviceChoice::Cpu
-        } else {
-            DeviceChoice::Auto
-        };
+        let mut model_sel = selected_model(&opts, &models);
+        // Nothing asked for by name: start on a chat model, not a base one
+        // (a base model loops in a chat), the first in the list's order.
+        let named = opts.model.is_some() || opts.dense.is_some();
+        if !named && models.get(model_sel).map(group_of) != Some(Group::Chat) {
+            if let Some(&i) = display_order(&models).iter().find(|&&i| group_of(&models[i]) == Group::Chat) {
+                model_sel = i;
+            }
+        }
+        let device = if opts.no_gpu { DeviceChoice::Cpu } else { DeviceChoice::Auto };
+        let off = |k: &str| std::env::var(k).is_ok_and(|v| v == "0");
         Setup {
             opts,
             tab: Tab::Models,
             models,
             model_sel,
             settings_sel: 0,
-            advanced_sel: 0,
             device,
             cuda,
             edit: None,
             input: Vec::new(),
             cursor: 0,
             status: None,
-            profile_open: false,
-            profile_t: 0.0,
-            frame_clock: Instant::now(),
+            runs: last_runs(),
+            ram_cache: !off("WEAVER_RAM_GIB"),
+            cpu_experts: !off("WEAVER_CPU_EXPERTS"),
+            seed_fixed: false,
             thump: Pulse::new(380),
             trail: Pulse::new(320),
             trail_from: None,
             press: Pulse::new(260),
             nudge: Pulse::new(280),
             tab_pulse: Pulse::new(300),
-            rail: std::cell::Cell::new(Glide::new()),
-            tab_x: std::cell::Cell::new(Glide::new()),
-            tab_w: std::cell::Cell::new(Glide::new()),
             bars_at: std::cell::Cell::new((usize::MAX, Instant::now())),
-            sheds: std::cell::Cell::new((usize::MAX, false)),
             importing: None,
         }
     }
@@ -305,9 +129,7 @@ impl Setup {
         self.render(size.0, size.1)?;
 
         loop {
-            // A quiet setup screen polls slowly; while the profile window is
-            // opening or closing it repaints every frame.
-            let timeout = if self.animating() || self.pulsing() || self.gliding() {
+            let timeout = if self.pulsing() || self.gliding() {
                 TICK_FAST
             } else if motion::enabled() {
                 TICK
@@ -326,10 +148,9 @@ impl Setup {
                 self.render(size.0, size.1)?;
                 continue;
             }
-            let animated = self.tick_profile();
             let Some(key) = key else {
                 let now = Terminal::size();
-                if now != size || animated || motion::enabled() {
+                if now != size || motion::enabled() || self.gliding() {
                     size = now;
                     self.render(size.0, size.1)?;
                 }
@@ -344,31 +165,29 @@ impl Setup {
             }
 
             let before = (self.tab, self.current_sel());
-            match key {
-                Key::CtrlC | Key::CtrlD => return Ok(None),
-                Key::Char('q') | Key::Char('Q') => return Ok(None),
-                Key::Tab => {
-                    self.tab = self.tab.next();
+            match (self.tab, key) {
+                (_, Key::CtrlC) | (_, Key::CtrlD) => return Ok(None),
+                (_, Key::Char('q')) | (_, Key::Char('Q')) => return Ok(None),
+                (Tab::Models, Key::Esc) => return Ok(None),
+                (Tab::Models, Key::Char('s')) | (Tab::Models, Key::Char('S')) | (Tab::Models, Key::Tab) => {
+                    self.tab = Tab::Settings;
                     self.status = None;
                 }
-                Key::BackTab => {
-                    self.tab = self.tab.prev();
+                (Tab::Settings, Key::Esc) | (Tab::Settings, Key::Char('s')) | (Tab::Settings, Key::Tab) | (Tab::Settings, Key::BackTab) => {
+                    self.tab = Tab::Models;
                     self.status = None;
                 }
-                Key::Char('1') => self.tab = Tab::Models,
-                Key::Char('2') => self.tab = Tab::Settings,
-                Key::Char('3') => self.tab = Tab::Advanced,
-                Key::Up => self.move_up(),
-                Key::Down => self.move_down(),
-                Key::Left => {
+                (_, Key::Up) => self.move_by(-1),
+                (_, Key::Down) => self.move_by(1),
+                (Tab::Settings, Key::Left) => {
                     self.adjust(-1);
                     self.nudge.fire();
                 }
-                Key::Right => {
+                (Tab::Settings, Key::Right) => {
                     self.adjust(1);
                     self.nudge.fire();
                 }
-                Key::Enter => {
+                (_, Key::Enter) => {
                     // A press you can feel: the row flashes before it acts.
                     self.press.fire();
                     self.play(input, Duration::from_millis(140))?;
@@ -376,33 +195,10 @@ impl Setup {
                         return Ok(Some(opts));
                     }
                 }
-                Key::Char('s') | Key::Char('S') => {
-                    if let Some(opts) = self.start()? {
-                        return Ok(Some(opts));
-                    }
-                }
-                Key::Char('p') | Key::Char('/') => {
-                    self.tab = Tab::Models;
+                (Tab::Models, Key::Char('o')) | (Tab::Models, Key::Char('/')) | (Tab::Models, Key::Char('p')) => {
                     self.begin_edit(EditKind::CustomPath);
                 }
-                // The profile stays open while the selector moves, so it can
-                // be left up to compare checkpoints; the same key closes it.
-                Key::Char('i') | Key::Char('I') | Key::Char('b') | Key::Char('B') => {
-                    self.profile_open = !self.profile_open;
-                    self.frame_clock = Instant::now();
-                    self.status = None;
-                }
-                Key::Char('r') | Key::Char('R') => self.rescan(),
-                Key::Esc => {
-                    if self.profile_open {
-                        self.profile_open = false;
-                    } else if self.tab == Tab::Models {
-                        return Ok(None);
-                    } else {
-                        self.tab = Tab::Models;
-                    }
-                    self.status = None;
-                }
+                (Tab::Models, Key::Char('r')) | (Tab::Models, Key::Char('R')) => self.rescan(),
                 _ => {}
             }
 
@@ -421,78 +217,17 @@ impl Setup {
         }
     }
 
-    /// The selected row's index in the current tab.
+    /// The selected row's index on the current screen.
     pub(crate) fn current_sel(&self) -> usize {
         match self.tab {
             Tab::Models => self.model_sel,
             Tab::Settings => self.settings_sel,
-            Tab::Advanced => self.advanced_sel,
         }
     }
 
+    /// The panel's bars are still growing in.
     pub(crate) fn gliding(&self) -> bool {
-        self.rail.get().moving()
-            || self.tab_x.get().moving()
-            || self.bars_at.get().1.elapsed() < Duration::from_millis(900)
-    }
-
-    /// Where the selected row sits on screen, `(row, height in rows)`, so the
-    /// rail's mark can be placed before any row is drawn.
-    pub(crate) fn sel_span(&self, page: Page) -> Option<(usize, usize)> {
-        let r = page.main;
-        let top = page.content_top();
-        match self.tab {
-            Tab::Models => {
-                let custom = self.models.get(self.model_sel).is_some_and(|m| m.custom);
-                if matches!(self.edit, Some(EditKind::CustomPath)) || custom {
-                    return None;
-                }
-                let (list_top, stride, start, per) = self.model_geometry(page)?;
-                let off = self.model_sel.checked_sub(start)?;
-                if off >= per {
-                    return None;
-                }
-                let _ = r;
-                Some((list_top + off * stride, if stride > 1 { 2 } else { 1 }))
-            }
-            Tab::Settings | Tab::Advanced => {
-                let step = row_step(page);
-                let row_y = |i: usize| top + 1 + i * step;
-                let (sel, split) = match self.tab {
-                    Tab::Settings => (self.settings_sel, 4),
-                    _ => (self.advanced_sel, 3),
-                };
-                let y = if sel < split { row_y(sel) } else { row_y(split - 1) + step + 1 };
-                Some((y, 1))
-            }
-        }
-    }
-
-    /// The checkpoint list's geometry: `(first row, rows per entry, first
-    /// entry shown, entries shown)`. Shared by drawing and the rail's mark.
-    pub(crate) fn model_geometry(&self, page: Page) -> Option<(usize, usize, usize, usize)> {
-        let r = page.main;
-        let top = page.content_top();
-        let bottom = r.last_row().saturating_sub(1);
-        if bottom <= top + 2 {
-            return None;
-        }
-        let list_top = top + 2;
-        let stride = if r.h >= 40 { 3 } else if r.h >= 24 { 2 } else { 1 };
-        let show_path = stride == 1;
-        let list_bottom = if show_path { bottom.saturating_sub(1) } else { bottom + 1 };
-        let rows = list_bottom.saturating_sub(list_top);
-        if rows == 0 {
-            return None;
-        }
-        let per = (rows / stride).max(1);
-        let max_start = self.models.len().saturating_sub(per);
-        let start = if self.model_sel >= per {
-            (self.model_sel + 1 - per).min(max_start)
-        } else {
-            0
-        };
-        Some((list_top, stride, start, per))
+        self.bars_at.get().1.elapsed() < Duration::from_millis(900)
     }
 
     pub(crate) fn pulsing(&self) -> bool {
@@ -515,138 +250,76 @@ impl Setup {
         Ok(())
     }
 
-    /// The background of list row `index`: the selection thumps and settles,
-    /// a press flashes it, and the row just left fades out behind it.
-    pub(crate) fn row_bg(&self, index: usize) -> String {
-        if index == self.current_sel() {
-            let lit = mix(RAISED_RGB, (74, 77, 84), self.thump.level());
-            motion::bg(mix(lit, (92, 95, 102), self.press.level()))
-        } else if self.trail_from == Some(index) && self.trail.active() {
-            motion::bg(mix(PANEL_RGB, RAISED_RGB, self.trail.level()))
-        } else {
-            PANEL.to_string()
-        }
-    }
-
     /// The selection marker's ink: brighter for a moment after it lands.
     pub(crate) fn marker_ink(&self) -> String {
         tint(ACCENT, (255, 255, 255), self.thump.level().max(self.press.level()))
     }
 
-    pub(crate) fn animating(&self) -> bool {
-        let target = if self.profile_open { 1.0 } else { 0.0 };
-        (self.profile_t - target).abs() > 0.001
-    }
-
-    /// Advance the profile-window reveal. Returns true when the frame changed.
-    pub(crate) fn tick_profile(&mut self) -> bool {
-        let now = Instant::now();
-        let dt = now.duration_since(self.frame_clock).as_secs_f64().min(0.1);
-        self.frame_clock = now;
-        if !self.animating() {
-            return false;
-        }
-        let target = if self.profile_open { 1.0 } else { 0.0 };
-        // Opening is a touch slower than closing so the table has time to
-        // register; both ease out through the last few cells.
-        let rate = if self.profile_open { 1.0 / 0.24 } else { 1.0 / 0.15 };
-        let step = rate * dt;
-        self.profile_t = if self.profile_t < target {
-            (self.profile_t + step).min(target)
-        } else {
-            (self.profile_t - step).max(target)
-        };
-        true
-    }
-
-    pub(crate) fn move_up(&mut self) {
+    /// Move the selection: through the list in the order it is shown, or
+    /// through the settings sheet's rows.
+    pub(crate) fn move_by(&mut self, d: i32) {
         match self.tab {
             Tab::Models => {
-                self.model_sel = self.model_sel.saturating_sub(1);
+                let order = display_order(&self.models);
+                let Some(at) = order.iter().position(|&i| i == self.model_sel) else {
+                    self.model_sel = order.first().copied().unwrap_or(0);
+                    return;
+                };
+                let next = (at as i64 + d as i64).clamp(0, order.len().saturating_sub(1) as i64) as usize;
+                self.model_sel = order[next];
             }
             Tab::Settings => {
-                self.settings_sel = self.settings_sel.saturating_sub(1);
-            }
-            Tab::Advanced => {
-                self.advanced_sel = self.advanced_sel.saturating_sub(1);
+                let next = (self.settings_sel as i64 + d as i64).clamp(0, SHEET_ROWS as i64 - 1);
+                self.settings_sel = next as usize;
             }
         }
     }
 
-    pub(crate) fn move_down(&mut self) {
-        match self.tab {
-            Tab::Models => {
-                if self.model_sel + 1 < self.models.len() {
-                    self.model_sel += 1;
-                }
-            }
-            Tab::Settings => {
-                if self.settings_sel < 4 {
-                    self.settings_sel += 1;
-                }
-            }
-            Tab::Advanced => {
-                if self.advanced_sel < 3 {
-                    self.advanced_sel += 1;
-                }
-            }
-        }
-    }
-
+    /// Change the selected setting one step (`direction` is -1 or 1). Rows
+    /// are numbered as [`Setup::sheet_rows`] lists them.
     pub(crate) fn adjust(&mut self, direction: i32) {
-        match self.tab {
-            Tab::Models => {}
-            Tab::Settings => match self.settings_sel {
-                0 => {
-                    self.opts.temperature =
-                        (self.opts.temperature + 0.05 * direction as f32).clamp(0.0, 2.0);
-                    self.opts.temperature = (self.opts.temperature * 100.0).round() / 100.0;
-                }
-                1 => {
-                    self.opts.top_p =
-                        (self.opts.top_p + 0.05 * direction as f32).clamp(0.05, 1.0);
-                    self.opts.top_p = (self.opts.top_p * 100.0).round() / 100.0;
-                }
-                2 => {
-                    // Doubling steps: 32 tokens a press made 512 -> 8k a hundred
-                    // and fifty presses.
-                    self.opts.max_new = step_doubling(self.opts.max_new, direction, 64, 32768);
-                }
-                3 => {
-                    self.opts.ctx = step_doubling(self.opts.ctx, direction, 1024, 131072);
-                    self.opts.ctx_set = true;
-                }
-                _ => {}
-            },
-            Tab::Advanced => match self.advanced_sel {
-                0 => {
-                    self.device = match (self.device, direction.signum()) {
-                        (DeviceChoice::Auto, 1) => DeviceChoice::Gpu,
-                        (DeviceChoice::Gpu, 1) => DeviceChoice::Cpu,
-                        (DeviceChoice::Cpu, 1) => DeviceChoice::Auto,
-                        (DeviceChoice::Auto, -1) => DeviceChoice::Cpu,
-                        (DeviceChoice::Cpu, -1) => DeviceChoice::Gpu,
-                        (DeviceChoice::Gpu, -1) => DeviceChoice::Auto,
-                        _ => self.device,
-                    };
-                }
-                2 => {
-                    self.opts.slots = match (self.opts.slots, direction) {
-                        (None, 1) => Some(32),
-                        (Some(32), 1) => Some(64),
-                        (Some(64), 1) => Some(128),
-                        (Some(128), 1) => Some(256),
-                        (Some(256), 1) => None,
-                        (Some(n), 1) => Some(n.saturating_add(32)),
-                        (None, -1) => Some(256),
-                        (Some(32), -1) => None,
-                        (Some(n), -1) => Some(n.saturating_sub(32).max(1)),
-                        _ => self.opts.slots,
-                    };
-                }
-                3 => self.opts.no_think = !self.opts.no_think,
-                _ => {}
-            },
+        if self.tab != Tab::Settings {
+            return;
+        }
+        match self.settings_sel {
+            0 => self.opts.no_think = !self.opts.no_think,
+            1 => {
+                self.opts.temperature = (self.opts.temperature + 0.05 * direction as f32).clamp(0.0, 2.0);
+                self.opts.temperature = (self.opts.temperature * 100.0).round() / 100.0;
+            }
+            2 => {
+                self.opts.top_p = (self.opts.top_p + 0.05 * direction as f32).clamp(0.05, 1.0);
+                self.opts.top_p = (self.opts.top_p * 100.0).round() / 100.0;
+            }
+            // Doubling steps: 32 tokens a press made 512 -> 8k a hundred
+            // and fifty presses.
+            3 => self.opts.max_new = step_doubling(self.opts.max_new, direction, 64, 32768),
+            5 => {
+                let max = self
+                    .models
+                    .get(self.model_sel)
+                    .and_then(|m| m.info.as_ref().ok())
+                    .and_then(|i| i.max_ctx)
+                    .unwrap_or(131072)
+                    .max(1024);
+                self.opts.ctx = step_doubling(self.opts.ctx, direction, 1024, max);
+                self.opts.ctx_set = true;
+            }
+            6 => self.ram_cache = !self.ram_cache,
+            7 => self.cpu_experts = !self.cpu_experts,
+            8 => {
+                self.device = match (self.device, direction.signum()) {
+                    (DeviceChoice::Auto, 1) => DeviceChoice::Gpu,
+                    (DeviceChoice::Gpu, 1) => DeviceChoice::Cpu,
+                    (DeviceChoice::Cpu, 1) => DeviceChoice::Auto,
+                    (DeviceChoice::Auto, -1) => DeviceChoice::Cpu,
+                    (DeviceChoice::Cpu, -1) => DeviceChoice::Gpu,
+                    (DeviceChoice::Gpu, -1) => DeviceChoice::Auto,
+                    _ => self.device,
+                };
+            }
+            9 => self.seed_fixed = !self.seed_fixed,
+            _ => {}
         }
     }
 
@@ -660,32 +333,14 @@ impl Setup {
                     self.start()
                 }
             }
-            Tab::Settings => match self.settings_sel {
-                4 => {
-                    self.begin_edit(EditKind::System);
-                    Ok(None)
+            Tab::Settings => {
+                match self.settings_sel {
+                    4 => self.begin_edit(EditKind::System),
+                    9 => self.begin_edit(EditKind::Seed),
+                    _ => self.adjust(1),
                 }
-                _ => Ok(None),
-            },
-            Tab::Advanced => match self.advanced_sel {
-                0 => {
-                    self.adjust(1);
-                    Ok(None)
-                }
-                1 => {
-                    self.begin_edit(EditKind::Seed);
-                    Ok(None)
-                }
-                2 => {
-                    self.adjust(1);
-                    Ok(None)
-                }
-                3 => {
-                    self.opts.no_think = !self.opts.no_think;
-                    Ok(None)
-                }
-                _ => Ok(None),
-            },
+                Ok(None)
+            }
         }
     }
 
@@ -717,6 +372,24 @@ impl Setup {
             self.opts.experts = None;
         }
         self.opts.no_gpu = self.device == DeviceChoice::Cpu;
+        self.opts.label = Some(display_name(&model.name));
+        // The sheet's memory switches reach the loader through the
+        // environment it already reads.
+        std::env::set_var("WEAVER_RAM_GIB", if self.ram_cache { std::env::var("WEAVER_RAM_GIB").ok().filter(|v| v != "0").unwrap_or_else(|| "auto".into()) } else { "0".into() });
+        if self.cpu_experts {
+            // Weaver's own default: on where the CPU has AVX2.
+            if std::env::var("WEAVER_CPU_EXPERTS").is_ok_and(|v| v == "0") {
+                std::env::remove_var("WEAVER_CPU_EXPERTS");
+            }
+        } else {
+            std::env::set_var("WEAVER_CPU_EXPERTS", "0");
+        }
+        if !self.seed_fixed {
+            self.opts.seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(self.opts.seed);
+        }
         Ok(Some(self.opts.clone()))
     }
 
@@ -759,8 +432,7 @@ impl Setup {
                     m.info = Err(format!("Import failed: {e}"));
                     m.gguf = false;
                 }
-                self.profile_open = true;
-                self.status = Some(("import failed; the reason is in the profile (i)".into(), true));
+                self.status = Some(("import failed; the reason is beside the list".into(), true));
             }
         }
     }
@@ -807,6 +479,7 @@ impl Setup {
                     EditKind::Seed => match text.trim().parse::<u64>() {
                         Ok(seed) => {
                             self.opts.seed = seed;
+                            self.seed_fixed = true;
                             self.edit = None;
                             self.status = Some(("seed updated".into(), false));
                         }

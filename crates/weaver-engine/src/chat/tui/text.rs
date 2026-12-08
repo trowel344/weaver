@@ -178,25 +178,6 @@ pub(crate) fn fit(text: &str, max: usize) -> String {
     out
 }
 
-pub(crate) fn short_path(path: &Path, max: usize) -> String {
-    let text = path.display().to_string();
-    if width(&text) <= max {
-        return text;
-    }
-    let budget = max.saturating_sub(1);
-    let mut tail = String::new();
-    let mut used = 0;
-    for ch in text.chars().rev() {
-        let w = char_width(ch);
-        if used + w > budget {
-            break;
-        }
-        tail.push(ch);
-        used += w;
-    }
-    let tail: String = tail.chars().rev().collect();
-    format!("…{tail}")
-}
 
 pub(crate) fn human_bytes(n: u64) -> String {
     let (value, unit) = if n >= 1 << 30 || n >= 1000 << 20 {

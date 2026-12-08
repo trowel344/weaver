@@ -79,6 +79,30 @@ struct Opts {
     /// `--ctx` (or `WEAVER_CTX`) was given, so the context is fixed rather than
     /// sized per checkpoint by `serve`.
     ctx_set: bool,
+    /// The model's name as the start screen showed it, for the loading screen
+    /// and the chat header.
+    label: Option<String>,
+}
+
+thread_local! {
+    /// Where the loader's reports go while the terminal screens own the
+    /// display (`set_progress`): the loading screen turns them into steps.
+    static PROGRESS: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn set_progress(f: Option<Box<dyn FnMut(&str)>>) {
+    PROGRESS.with(|p| *p.borrow_mut() = f);
+}
+
+/// Hand a loader report to the loading screen, if one is listening.
+pub(crate) fn progress(msg: &str) {
+    PROGRESS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(f) = p.as_mut() {
+                f(msg);
+            }
+        }
+    });
 }
 
 fn usage() -> String {
@@ -211,6 +235,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         port: 8080,
         serving: false,
         ctx_set: env_ctx.is_some(),
+        label: None,
     };
 
     let mut positional = Vec::new();
@@ -556,11 +581,11 @@ impl TurnReport {
     /// glance while writing, not the full log line.
     fn brief(&self) -> String {
         format!(
-            "{:.1} tok/s · {} tok · ttft {:.1}s{}",
-            self.tok_per_s,
+            "{} tokens  ·  {:.1} tok/s  ·  first token {:.1} s{}",
             self.n,
+            self.tok_per_s,
             self.ttft_ms / 1000.0,
-            if self.stopped { " · stopped" } else { "" }
+            if self.stopped { "  ·  stopped" } else { "" }
         )
     }
 
@@ -612,11 +637,13 @@ impl Session {
             std::env::set_var("WEAVER_PREFILL_CHUNK", "32768");
         }
         macro_rules! note {
-            ($($arg:tt)*) => {
+            ($($arg:tt)*) => {{
+                let line = format!($($arg)*);
+                progress(&line);
                 if !opts.quiet {
-                    eprintln!($($arg)*);
+                    eprintln!("{line}");
                 }
-            };
+            }};
         }
 
         let use_gpu = !opts.no_gpu

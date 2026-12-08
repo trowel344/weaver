@@ -37,31 +37,6 @@ pub(crate) struct ModelEntry {
     pub(crate) partial: bool,
 }
 
-impl ModelEntry {
-    pub(crate) fn tag(&self) -> (&'static str, &'static str) {
-        if self.custom {
-            return ("Custom", GRAY);
-        }
-        if self.import_name.is_some() {
-            return ("Ollama", GRAY);
-        }
-        if self.partial {
-            return ("Incomplete", ACCENT);
-        }
-        if self.gguf {
-            return ("GGUF", GRAY);
-        }
-        if self.packed.is_some() {
-            return ("Packed", TEAL);
-        }
-        match &self.info {
-            Err(_) => ("Error", RED),
-            Ok(info) if info.instruct => ("Chat", GREEN),
-            Ok(info) if info.arch.starts_with("MoE") => ("MoE", TEAL),
-            Ok(_) => ("Base", ACCENT),
-        }
-    }
-}
 
 pub(crate) fn discover(opts: &Opts) -> Vec<ModelEntry> {
     let mut out = Vec::new();
@@ -404,7 +379,8 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
             kv_heads: c.kv_heads,
             head_dim: c.head_dim,
             max_ctx: Some(c.max_ctx),
-            bytes: dir_bytes(dir).saturating_add(extra_bytes),
+            // The experts live in `<dir>-nat.bin` beside the checkpoint.
+            bytes: dir_bytes(dir).saturating_add(extra_bytes).saturating_add(beside(dir, "-nat.bin")),
             params: params / 1e9,
             instruct: true,
         });
@@ -433,7 +409,8 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
     let name = format!("{} {source}", dir.display()).to_ascii_lowercase();
     let instruct = ["instruct", "chat", "assistant"]
         .iter()
-        .any(|needle| name.contains(needle));
+        .any(|needle| name.contains(needle))
+        || reasoning_template(dir);
     let attention = match cfg.kind {
         AttnKind::Gqa => "GQA",
         AttnKind::Mla => "MLA",
@@ -475,6 +452,25 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
         params: params / 1e9,
         instruct,
     })
+}
+
+/// The size of `<dir><suffix>`, a file kept next to a checkpoint directory.
+fn beside(dir: &Path, suffix: &str) -> u64 {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { return 0 };
+    fs::metadata(dir.with_file_name(format!("{name}{suffix}"))).map(|m| m.len()).unwrap_or(0)
+}
+
+/// A chat template that handles reasoning (`<think>`): a model trained to
+/// chat. Base checkpoints often ship a plain template too (Qwen2.5-0.5B does),
+/// so a template alone does not say it. A packed model keeps its tokenizer
+/// files in the directory above `dense/`.
+pub(crate) fn reasoning_template(dir: &Path) -> bool {
+    let has = |d: &Path| {
+        let jinja = fs::read_to_string(d.join("chat_template.jinja")).unwrap_or_default();
+        let cfg = fs::read_to_string(d.join("tokenizer_config.json")).unwrap_or_default();
+        jinja.contains("think") || (cfg.contains("chat_template") && cfg.contains("think"))
+    };
+    has(dir) || dir.parent().is_some_and(has)
 }
 
 pub(crate) fn dir_bytes(dir: &Path) -> u64 {
