@@ -61,6 +61,23 @@ pub trait ExpertSource {
     /// what turns N sequential stalls into one overlapped batch. Default: no-op.
     fn begin_layer(&mut self, _layer: usize, _experts: &[u32]) {}
 
+    /// [`Self::begin_layer`] for a caller that can compute an expert on the CPU
+    /// from a 4-bit blob in host memory (`WEAVER_CPU_EXPERTS`). The experts the
+    /// source chose to serve from host RAM instead of a device slot are
+    /// returned; the caller reads them with [`Self::host_blob`] and must not ask
+    /// [`Self::expert`]/[`Self::next_ready`] for them. Default: plain
+    /// `begin_layer`, nothing served on the host.
+    fn begin_layer_host(&mut self, layer: usize, experts: &[u32]) -> Vec<u32> {
+        self.begin_layer(layer, experts);
+        Vec::new()
+    }
+
+    /// The host blob of an expert [`Self::begin_layer_host`] returned for the
+    /// current layer, with its layout. Valid until the next `begin_layer*`.
+    fn host_blob(&self, _layer: usize, _expert: u32) -> Option<(&[u8], weaver_pager::q4::Layout)> {
+        None
+    }
+
     /// Hand back the next expert whose weights are ready, blocking only when none
     /// are.
     ///

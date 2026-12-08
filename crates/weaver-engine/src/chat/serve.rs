@@ -2689,6 +2689,14 @@ fn log_turn(o: &Outcome) {
                 s.wait_ns as f64 / 1e6
             );
         }
+        if crate::cpu_experts::enabled() {
+            let (n, calls, ns) = crate::cpu_experts::counts();
+            eprintln!(
+                "  cpu experts (process total): {n} experts in {calls} layer calls, {:.0} ms ({:.3} ms/call)",
+                ns as f64 / 1e6,
+                ns as f64 / 1e6 / calls.max(1) as f64
+            );
+        }
     }
 }
 

@@ -649,6 +649,9 @@ fn main() {
         writeln!(f, "step ms misses mb wait_ms hits unix_ms").ok();
         f
     });
+    let mut logits_all = std::env::var("WEAVER_A2_LOGITS_ALL")
+        .ok()
+        .map(|p| std::io::BufWriter::new(std::fs::File::create(&p).expect("create WEAVER_A2_LOGITS_ALL")));
     for i in 0..decode {
         let ts = Instant::now();
         let ps = experts.stats();
@@ -680,6 +683,16 @@ fn main() {
                     .unwrap_or(0)
             )
             .ok();
+        }
+        // `WEAVER_A2_LOGITS_ALL=<path>`: every decode step's full logits (f32 LE),
+        // appended, for comparing two expert paths value for value.
+        if let Some(f) = logits_all.as_mut() {
+            use std::io::Write;
+            let mut b = Vec::with_capacity(l.len() * 4);
+            for v in &l {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            f.write_all(&b).expect("write WEAVER_A2_LOGITS_ALL");
         }
         next = argmax(&l);
         tops.push(next);
@@ -861,6 +874,19 @@ fn main() {
     let disk_gbs = d.bytes_read as f64 / dt / 1e9;
     let vram = gpu::mem_info().map(|(f, t)| (t - f) as f64 / MIB).unwrap_or(0.0);
 
+    if weaver_engine::cpu_experts::enabled() {
+        let (n, calls, ns) = weaver_engine::cpu_experts::counts();
+        println!(
+            "A2CPU experts={} bg_promotes={} map_hits={} layer_calls={} ms_total={:.0} ms_per_call={:.3} ms_per_expert={:.3} (whole run, prefill included)",
+            n,
+            experts.bg_promotes,
+            experts.map_hits,
+            calls,
+            ns as f64 / 1e6,
+            ns as f64 / 1e6 / calls.max(1) as f64,
+            ns as f64 / 1e6 / n.max(1) as f64
+        );
+    }
     println!(
         "A2TTFT ms={:.0} prompt={} experts_read={}",
         ttft,

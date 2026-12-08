@@ -840,6 +840,103 @@ fn wide_hybrid_fast_paths_match_host() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `WEAVER_CPU_EXPERTS`: experts the host-RAM tier holds are computed on the CPU
+/// beside the card's grouped launch instead of being promoted. Same logits as the
+/// host path to the device tolerance, the same as the promote path, and the same
+/// bits on a second run (the CPU sum has a fixed order at any thread count).
+#[test]
+fn ram_tier_experts_computed_on_the_cpu_match_and_reproduce() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    let dir = hybrid_wide();
+    // (device, vram slots, ram slots, cpu experts, WEAVER_CPU_PROMOTE): the host
+    // reference, the promote path, the CPU path twice (promoting in the
+    // background), and the CPU path that never promotes. 9 VRAM slots for 4
+    // layers x 8 experts at top-2 (9, not fewer: the 5-row device prefill
+    // announces a whole layer at once): most decode requests miss the card and
+    // hit the RAM tier, and background promotions compete for the slots.
+    //
+    // Policy "1" runs the tier inclusive: in exclusive mode (the default) a
+    // promotion is a swap that would overwrite the RAM slot the CPU is reading,
+    // so there the CPU-served experts are never promoted; the last case checks
+    // that mode.
+    let cases = [
+        (false, 64usize, 0usize, false, "1"),
+        (true, 9, 32, false, "1"),
+        (true, 9, 32, true, "1"),
+        (true, 9, 32, true, "1"),
+        (true, 9, 32, true, "0"),
+        (true, 9, 32, true, "x"),
+    ];
+    let t = toks(40, 64, 9);
+    let mut outs: Vec<Vec<Vec<f32>>> = Vec::new();
+    let mut files = Vec::new();
+    let mut cpu_ran = Vec::new();
+    for (k, &(device, slots, ram, cpu, policy)) in cases.iter().enumerate() {
+        let exclusive = policy == "x";
+        std::env::set_var("WEAVER_CPU_PROMOTE", if exclusive { "1" } else { policy });
+        std::env::set_var("WEAVER_RAM_MODE", if exclusive { "exclusive" } else { "inclusive" });
+        let l = Model::load(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+        let mut m = l.model;
+        assert!(m.upload_to_gpu() > 0);
+        m.shed_dense_to_q4();
+        m.set_device_decode(device);
+        let c = m.cfg.clone();
+        let res = l.experts.expect("experts");
+        let mut path = std::env::temp_dir();
+        path.push(format!("weaver-devdec-cpuex-{}-{k}.bin", std::process::id()));
+        let cont = write_q4_container(&path, &res, 32).expect("container");
+        let mut q = Q4Paged::new(cont, Layout::new(c.hidden, c.moe_intermediate, 32), c.n_experts, slots, true)
+            .with_ram(ram);
+        files.push(path);
+        weaver_engine::cpu_experts::set_enabled(Some(cpu));
+        let n0 = weaver_engine::cpu_experts::counts().0;
+        let mut o = vec![m.forward(&t[..5], &mut q)];
+        for i in 5..t.len() {
+            o.push(m.forward(&t[i..i + 1], &mut q));
+        }
+        weaver_engine::cpu_experts::set_enabled(None);
+        std::env::remove_var("WEAVER_CPU_PROMOTE");
+        std::env::remove_var("WEAVER_RAM_MODE");
+        if cpu && policy == "1" {
+            assert!(q.bg_promotes > 0, "no background promotion was issued");
+        }
+        if exclusive {
+            assert_eq!(q.bg_promotes, 0, "exclusive mode promoted a blob the CPU was reading");
+        }
+        cpu_ran.push(weaver_engine::cpu_experts::counts().0 - n0);
+        outs.push(o);
+    }
+    for k in 1..outs.len() {
+        let errs: Vec<String> = outs[0]
+            .iter()
+            .zip(&outs[k])
+            .map(|(a, b)| format!("{:.1e}", a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)))
+            .collect();
+        eprintln!("case {k} {:?}: per-step max |d| vs host {}", cases[k], errs.join(" "));
+    }
+    assert_eq!(cpu_ran[1], 0, "the promote path computed experts on the CPU");
+    assert!(cpu_ran[2..].iter().all(|&n| n > 0), "no expert ran on the CPU: {cpu_ran:?}");
+    for (i, a) in outs[0].iter().enumerate() {
+        close(&outs[1][i], a, &format!("promote vs host, step {i}"));
+        close(&outs[2][i], a, &format!("cpu experts vs host, step {i}"));
+        close(&outs[4][i], a, &format!("cpu experts (never promoted) vs host, step {i}"));
+        close(&outs[5][i], a, &format!("cpu experts, exclusive tier, vs host, step {i}"));
+    }
+    for (i, (a, b)) in outs[2].iter().zip(&outs[3]).enumerate() {
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "cpu experts: two runs differ at step {i}"
+        );
+    }
+    for f in files {
+        std::fs::remove_file(f).ok();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A cache smaller than one layer's expert set: the device step consumes the
 /// layer a chunk at a time instead of asking the pager for more slots than it
 /// has (which panics). Paging is transparent, so the logits are those of a cache

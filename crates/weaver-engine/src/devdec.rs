@@ -1979,13 +1979,26 @@ mod imp {
                         } else {
                         let resident: Vec<bool> =
                                 wanted.iter().map(|&e| experts.is_resident(i, e as usize) == Some(true)).collect();
-                            experts.begin_layer(i, &wanted);
+                            // `WEAVER_CPU_EXPERTS=1`: what the RAM tier holds is
+                            // computed on the CPU, not promoted to the card.
+                            let host_ids: Vec<u32> = if crate::cpu_experts::enabled() {
+                                experts.begin_layer_host(i, &wanted)
+                            } else {
+                                experts.begin_layer(i, &wanted);
+                                Vec::new()
+                            };
                             let mut ents: Vec<[u64; 6]> = Vec::with_capacity(max_m);
                             let mut ent_w: Vec<f32> = Vec::with_capacity(max_m);
                             let mut grp = 0usize;
                             let mut late: Vec<u32> = Vec::new();
                             let groupable = super::r2() && hidden % 32 == 0 && inter % 32 == 0;
                             for (j, &ex) in wanted.iter().enumerate() {
+                                // Served on the CPU below, whatever it looked like
+                                // before `begin_layer_host` (a background promotion
+                                // can evict a resident expert later in this list).
+                                if host_ids.contains(&ex) {
+                                    continue;
+                                }
                                 if !resident[j] {
                                     // A deferred miss is read now, computed one layer late.
                                     if !late_ids.contains(&ex) {
@@ -2073,6 +2086,29 @@ mod imp {
                                     && dev::wsum(b.x, b.ys, b.wts, m, hidden, c_last);
                                 mk.stop(CAT_EXPERT, m_ex);
                                 if !ok {
+                                    return None;
+                                }
+                            }
+                            // The host-served experts, while the card runs the
+                            // grouped launch: one summed row, added in one axpy.
+                            let cpu: Vec<u32> = host_ids.iter().copied().filter(|e| !late_ids.contains(e)).collect();
+                            if !cpu.is_empty() {
+                                let tc = std::time::Instant::now();
+                                let src: &dyn ExpertSource = &*experts;
+                                let mut blobs: Vec<(&[u8], f32)> = Vec::with_capacity(cpu.len());
+                                let mut lay = None;
+                                for &ex in &cpu {
+                                    let (bl, l) = src.host_blob(i, ex)?;
+                                    if (l.hidden, l.inter) != (hidden, inter) {
+                                        return None;
+                                    }
+                                    lay = Some(l);
+                                    blobs.push((bl, wt_of(ex)));
+                                }
+                                let mut y = vec![0.0f32; hidden];
+                                crate::cpu_experts::mlp_sum(crate::cpu_experts::pool(), &blobs, &lay?, &xn, &mut y);
+                                crate::cpu_experts::note(cpu.len(), tc.elapsed().as_nanos() as u64);
+                                if !fallback(y, pin_in, in_y, &mut nfall, b, 1.0, hidden) {
                                     return None;
                                 }
                             }

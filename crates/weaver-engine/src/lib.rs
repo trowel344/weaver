@@ -63,6 +63,7 @@ pub mod predict;
 pub mod pull;
 pub mod q4file;
 pub mod chat;
+pub mod cpu_experts;
 pub mod spec;
 pub mod tokenizer;
 pub mod weights;

@@ -96,9 +96,14 @@ struct RamTier {
     blob: usize,
     /// `(layer, expert, last_tick)`; `None` while empty.
     resident: Vec<Option<(usize, usize, u64)>>,
-    /// Bytes in flight: being filled by a reader, or being copied to VRAM. Must
-    /// never be chosen as a victim, or a blob would be overwritten mid-copy.
-    busy: Vec<bool>,
+    /// Users in flight: a reader filling it, a copy to VRAM, a CPU expert
+    /// reading it (`WEAVER_CPU_EXPERTS`). A count, because a CPU read and a
+    /// background promotion of the same blob overlap. A slot with users must
+    /// never be chosen as a victim, or a blob would be overwritten mid-read.
+    busy: Vec<u8>,
+    /// CPU-served hits since the blob landed (`WEAVER_CPU_PROMOTE=2` promotes
+    /// on the second).
+    host_hits: Vec<u8>,
     /// Slots `0..grown` have been handed out at least once. The arena is a lazy
     /// mapping, so only these are real memory; the rest is address space.
     grown: usize,
@@ -146,7 +151,8 @@ impl RamTier {
             arena: AlignedBuf::lazy(blob * capacity),
             blob,
             resident: vec![None; capacity],
-            busy: vec![false; capacity],
+            busy: vec![0; capacity],
+            host_hits: vec![0; capacity],
             grown: 0,
             room: true,
             since_check: usize::MAX,
@@ -235,7 +241,7 @@ impl RamTier {
         let mut dropped = 0;
         while dropped < want && self.grown > 0 {
             let s = self.grown - 1;
-            if self.busy[s] {
+            if self.busy[s] != 0 {
                 break;
             }
             self.resident[s] = None;
@@ -272,7 +278,7 @@ impl RamTier {
             .iter()
             .enumerate()
             .position(|(i, r)| {
-                !self.busy[i] && matches!(r, Some((l, e, _)) if *l == layer && *e == expert)
+                self.busy[i] == 0 && matches!(r, Some((l, e, _)) if *l == layer && *e == expert)
             })
     }
 
@@ -293,7 +299,8 @@ impl RamTier {
     /// Empty a slot (exclusive mode: the blob moved up to VRAM).
     fn clear(&mut self, slot: usize) {
         self.resident[slot] = None;
-        self.busy[slot] = false;
+        self.busy[slot] = 0;
+        self.host_hits[slot] = 0;
     }
 
     /// Slots occupied by settled blobs.
@@ -314,23 +321,97 @@ impl RamTier {
         self.watch();
         let g = self.grown;
         let slot = (0..g)
-            .find(|&i| self.resident[i].is_none() && !self.busy[i])
+            .find(|&i| self.resident[i].is_none() && self.busy[i] == 0)
             .or_else(|| self.grow())
             .or_else(|| {
                 self.resident[..g]
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| !self.busy[*i])
+                    .filter(|(i, _)| self.busy[*i] == 0)
                     .min_by_key(|(_, r)| r.map(|(_, _, t)| t).unwrap_or(0))
                     .map(|(i, _)| i)
             })?;
         self.resident[slot] = Some((layer, expert, tick));
-        self.busy[slot] = true;
+        self.busy[slot] = 1;
+        self.host_hits[slot] = 0;
         Some(slot)
     }
 
+    fn acquire(&mut self, slot: usize) {
+        self.busy[slot] += 1;
+    }
+
     fn release(&mut self, slot: usize) {
-        self.busy[slot] = false;
+        self.busy[slot] = self.busy[slot].saturating_sub(1);
+    }
+}
+
+/// `WEAVER_CPU_MMAP=1` (with `WEAVER_CPU_EXPERTS`): the page cache is the host
+/// tier. Misses are read buffered (so they stay in the page cache), and an
+/// expert the card does not hold but whose pages are all cached is computed on
+/// the CPU straight from a shared read-only mapping of the container: no
+/// arena, no copy, nothing anonymous for the OOM killer to count. The kernel
+/// sizes and evicts it; a page dropped mid-compute faults back in (slow, still
+/// correct).
+pub(crate) struct MapTier {
+    base: usize,
+    len: usize,
+    page: usize,
+}
+
+mod mapsys {
+    use core::ffi::c_void;
+    extern "C" {
+        pub fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
+        pub fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        pub fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
+        pub fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
+        pub fn sysconf(name: i32) -> i64;
+    }
+}
+
+fn cpu_mmap_requested() -> bool {
+    std::env::var("WEAVER_CPU_MMAP").map(|v| v == "1").unwrap_or(false)
+}
+
+impl MapTier {
+    fn open(path: &std::path::Path) -> Option<(Self, std::fs::File)> {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        // SAFETY: a fresh read-only shared mapping of a file we keep open; the
+        // container is never written while the engine runs.
+        let p = unsafe { mapsys::mmap(std::ptr::null_mut(), len, 1 /* PROT_READ */, 1 /* MAP_SHARED */, f.as_raw_fd(), 0) };
+        if p as isize == -1 || p.is_null() {
+            return None;
+        }
+        // SAFETY: the range was just mapped. MADV_RANDOM: no fault readahead.
+        unsafe {
+            mapsys::madvise(p, len, 1);
+            mapsys::posix_fadvise(f.as_raw_fd(), 0, 0, 1 /* POSIX_FADV_RANDOM */);
+        }
+        let page = unsafe { mapsys::sysconf(30 /* _SC_PAGESIZE */) }.max(4096) as usize;
+        Some((MapTier { base: p as usize, len, page }, f))
+    }
+
+    /// Every page of `[off, off + n)` is in the page cache.
+    fn cached(&self, off: usize, n: usize) -> bool {
+        if off + n > self.len || off % self.page != 0 {
+            return false;
+        }
+        let pages = n.div_ceil(self.page);
+        let mut v = vec![0u8; pages];
+        // SAFETY: the range lies inside the mapping (checked above) and is page aligned.
+        let r = unsafe { mapsys::mincore((self.base + off) as *mut core::ffi::c_void, n, v.as_mut_ptr()) };
+        r == 0 && v.iter().all(|b| b & 1 == 1)
+    }
+}
+
+impl Drop for MapTier {
+    fn drop(&mut self) {
+        // SAFETY: unmapping what `open` mapped; no slice into it outlives the pager.
+        unsafe { mapsys::munmap(self.base as *mut core::ffi::c_void, self.len) };
     }
 }
 
@@ -473,6 +554,31 @@ pub struct Q4Paged {
     /// demand access, for offline policy simulation. `None` (the default) costs
     /// one branch per access; a set file gets a buffered line each.
     trace: Option<std::io::BufWriter<std::fs::File>>,
+    /// Set only inside `begin_layer_host`: a RAM-tier hit is served from host
+    /// RAM (computed on the CPU by the caller) instead of being promoted.
+    host_mode: bool,
+    /// The current layer's host-served experts: `(layer, expert, ram slot)`.
+    /// Their RAM slots stay busy (not evictable) until the next `begin_layer*`.
+    /// `(layer, expert, ram slot or None for the mapping, host address)`.
+    host_now: Vec<(usize, u32, Option<usize>, u64)>,
+    /// `WEAVER_CPU_MMAP`: the container mapped, the page cache as the host tier.
+    map: Option<MapTier>,
+    /// CPU-served experts that came from the mapping (stats).
+    pub map_hits: u64,
+    /// Background promotions of CPU-served experts (`WEAVER_CPU_PROMOTE`):
+    /// blob indices whose VRAM slot stays reserved until the copy has landed
+    /// (swept at each `begin_layer`) or a demand request consumed it.
+    bg_promote: Vec<u32>,
+    /// 0: a CPU-served expert stays in RAM only; 1: it is also promoted to the
+    /// card in the background; 2: promoted on its second CPU-served hit.
+    cpu_promote: u8,
+    /// Background promotions issued (stats).
+    pub bg_promotes: u64,
+}
+
+/// `WEAVER_CPU_PROMOTE=0|1|2` (default 1): see `Q4Paged::cpu_promote`.
+fn cpu_promote_policy() -> u8 {
+    std::env::var("WEAVER_CPU_PROMOTE").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
 
 /// `WEAVER_DETERMINISTIC=1`: bit-reproducible runs, at the cost of overlap.
@@ -521,6 +627,14 @@ impl Q4Paged {
         }
         let use_dev = n > 0;
         let cap = if use_dev { n } else { cap };
+        let (map, map_file) = if use_dev && cpu_mmap_requested() {
+            match MapTier::open(container.path()) {
+                Some((m, f)) => (Some(m), Some(Arc::new(f))),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         let container = Arc::new(container);
         let (tier, host_slots) = if use_dev {
             let blob = layout.blob_bytes();
@@ -541,6 +655,7 @@ impl Q4Paged {
                 let (tx, rx) = channel::<Job>();
                 jobs.push(tx);
                 let c = Arc::clone(&container);
+                let bf = map_file.clone();
                 let out = done_tx.clone();
                 joins.push(thread::spawn(move || {
                     let mut buf = AlignedBuf::new(blob);
@@ -564,7 +679,16 @@ impl Q4Paged {
                         let (idx, ok) = match job {
                             Job::Disk { idx, ram, dst, demote } => {
                                 let t0 = std::time::Instant::now();
-                                let read = c.read_blob(idx, &mut buf).is_ok();
+                                // With the mapping as the host tier, misses go
+                                // through the page cache so they stay there.
+                                let read = match &bf {
+                                    Some(f) => {
+                                        use std::os::unix::fs::FileExt;
+                                        let off = c.meta(idx).offset;
+                                        f.read_exact_at(&mut buf.as_mut_slice()[..blob], off).is_ok()
+                                    }
+                                    None => c.read_blob(idx, &mut buf).is_ok(),
+                                };
                                 READ_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                                 if read && ram != 0 {
                                     // SAFETY: `ram` is a slot in the pager's RAM
@@ -673,6 +797,13 @@ impl Q4Paged {
             is_stage: Vec::new(),
             n_layers,
             trace: None,
+            host_mode: false,
+            host_now: Vec::new(),
+            map,
+            map_hits: 0,
+            bg_promote: Vec::new(),
+            cpu_promote: cpu_promote_policy(),
+            bg_promotes: 0,
         }
     }
 
@@ -1245,6 +1376,15 @@ impl Q4Paged {
     fn demand_layer(&mut self, layer: usize, experts: &[u32]) {
         let blob = self.layout.blob_bytes() as u64;
         let tick = self.tick;
+        if self.host_mode {
+            // A background promotion below takes a victim slot: touch this
+            // layer's resident experts first so it cannot be one of them.
+            for &e in experts {
+                if let Some(s) = self.find(layer, e as usize) {
+                    self.touch(s);
+                }
+            }
+        }
         for &e in experts {
             let e = e as usize;
             if let Some(s) = self.find(layer, e) {
@@ -1258,6 +1398,86 @@ impl Q4Paged {
             if self.pending.contains_key(&idx) {
                 continue;
             }
+            if self.host_mode {
+                // Host RAM has it and the caller computes on the CPU: no VRAM
+                // slot, no PCIe copy. Busy until the next layer begins.
+                let policy = self.cpu_promote;
+                let hit = match self.ram.as_mut() {
+                    Some(r) => r.find(layer, e).map(|rs| {
+                        r.touch(rs, tick);
+                        r.acquire(rs);
+                        r.host_hits[rs] = r.host_hits[rs].saturating_add(1);
+                        let promote = match policy {
+                            1 => true,
+                            2 => r.host_hits[rs] >= 2,
+                            _ => false,
+                        };
+                        (rs, promote, r.addr(rs))
+                    }),
+                    None => None,
+                };
+                if let Some((rs, promote, src)) = hit {
+                    self.stats.ram_hits += 1;
+                    if let Some(t) = self.trace.as_mut() {
+                        use std::io::Write;
+                        writeln!(t, "{layer} {e}").ok();
+                    }
+                    let addr = self.ram.as_ref().map(|r| r.addr(rs)).unwrap_or(0);
+                    self.host_now.push((layer, e as u32, Some(rs), addr));
+                    // Also copy it to the card, off the critical path, so a hot
+                    // expert does not stay on the CPU (the VRAM cache keeps its
+                    // LRU dynamics). Only with room to spare: this layer's own
+                    // misses must still find unreserved slots.
+                    // Not in exclusive mode: there a promotion is a swap that
+                    // writes the VRAM victim into this RAM slot, which the CPU
+                    // is reading for this very layer.
+                    let free = self.reserved.iter().filter(|r| !**r).count();
+                    if promote && !self.exclusive && free > experts.len() + 1 {
+                        let slot = self.victim();
+                        self.reserved[slot] = true;
+                        self.resident[slot] = Some((layer, e, 0, tick));
+                        if let Some(r) = self.ram.as_mut() {
+                            r.acquire(rs);
+                            r.host_hits[rs] = 0;
+                        }
+                        self.pending.insert(idx, Pending { slot, ready: false, ram: Some(rs), ram_free: false, demoted: None });
+                        let dst = self.dev_base(slot);
+                        if let Tier::Device { pool, .. } = &mut self.tier {
+                            pool.submit(Job::Promote { idx, src, dst, swap: false });
+                        }
+                        self.bg_promote.push(idx);
+                        self.bg_promotes += 1;
+                    }
+                    continue;
+                }
+                let mapped = self.map.as_ref().and_then(|m| {
+                    let off = idx as usize * blob as usize;
+                    m.cached(off, blob as usize).then_some((m.base + off) as u64)
+                });
+                if let Some(src) = mapped {
+                    self.stats.ram_hits += 1;
+                    self.map_hits += 1;
+                    if let Some(t) = self.trace.as_mut() {
+                        use std::io::Write;
+                        writeln!(t, "{layer} {e}").ok();
+                    }
+                    self.host_now.push((layer, e as u32, None, src));
+                    let free = self.reserved.iter().filter(|r| !**r).count();
+                    if self.cpu_promote == 1 && free > experts.len() + 1 {
+                        let slot = self.victim();
+                        self.reserved[slot] = true;
+                        self.resident[slot] = Some((layer, e, 0, tick));
+                        self.pending.insert(idx, Pending { slot, ready: false, ram: None, ram_free: false, demoted: None });
+                        let dst = self.dev_base(slot);
+                        if let Tier::Device { pool, .. } = &mut self.tier {
+                            pool.submit(Job::Promote { idx, src, dst, swap: false });
+                        }
+                        self.bg_promote.push(idx);
+                        self.bg_promotes += 1;
+                    }
+                    continue;
+                }
+            }
             let slot = self.victim();
             let old = self.resident[slot];
             self.reserved[slot] = true;
@@ -1268,7 +1488,7 @@ impl Q4Paged {
             let promote = match self.ram.as_mut() {
                 Some(r) => r.find(layer, e).map(|rs| {
                     r.touch(rs, tick);
-                    r.busy[rs] = true;
+                    r.acquire(rs);
                     (rs, r.addr(rs))
                 }),
                 None => None,
@@ -1544,7 +1764,7 @@ impl Q4Paged {
                     let promote = match self.ram.as_mut() {
                         Some(r) => r.find(next, e).map(|rs| {
                             r.touch(rs, tick);
-                            r.busy[rs] = true;
+                            r.acquire(rs);
                             (rs, r.addr(rs))
                         }),
                         None => None,
@@ -1756,12 +1976,68 @@ impl ExpertSource for Q4Paged {
         true
     }
 
+    fn begin_layer_host(&mut self, layer: usize, experts: &[u32]) -> Vec<u32> {
+        if self.ram.is_none() && self.map.is_none() {
+            self.begin_layer(layer, experts);
+            return Vec::new();
+        }
+        self.host_mode = true;
+        self.begin_layer(layer, experts);
+        self.host_mode = false;
+        self.host_now.iter().filter(|h| h.0 == layer).map(|h| h.1).collect()
+    }
+
+    fn host_blob(&self, layer: usize, expert: u32) -> Option<(&[u8], Layout)> {
+        let addr = self.host_now.iter().find(|h| h.0 == layer && h.1 == expert)?.3;
+        // SAFETY: a RAM slot holding this blob stays busy (not evictable, not
+        // being written) until the next `begin_layer*`, which needs `&mut self`;
+        // a mapped blob is read-only file memory that lives as long as `self`.
+        let b = unsafe { std::slice::from_raw_parts(addr as *const u8, self.layout.blob_bytes()) };
+        Some((b, self.layout))
+    }
+
     /// Reserve slots and fire every miss for this layer at once.
     ///
     /// This is the whole trick: a layer's experts are known before the first one
     /// is needed, so all of its misses go to the reader pool together and the
     /// decode thread only ever waits for the *next* expert, not the whole layer.
     fn begin_layer(&mut self, layer: usize, experts: &[u32]) {
+        // The previous layer's host-served blobs have been computed.
+        for (_, _, rs, _) in std::mem::take(&mut self.host_now) {
+            if let (Some(rs), Some(r)) = (rs, self.ram.as_mut()) {
+                r.release(rs);
+            }
+        }
+        // Background promotions that have landed become ordinary residents.
+        if !self.bg_promote.is_empty() {
+            let mut bg = std::mem::take(&mut self.bg_promote);
+            bg.retain(|idx| match self.pending.get(idx).map(|p| (p.ready, p.slot)) {
+                Some((true, slot)) => {
+                    self.pending.remove(idx);
+                    self.reserved[slot] = false;
+                    false
+                }
+                Some((false, _)) => true,
+                None => false,
+            });
+            // Still in flight: wait for the oldest while this layer would be
+            // short of unreserved slots (a small cache, or a prefill chunk sized
+            // to `layer_capacity`).
+            // With `request_order` (WEAVER_DETERMINISTIC) every one is waited
+            // for: which slots are reserved decides victims, and so which
+            // experts run on the CPU, so it must not depend on read timing.
+            while !bg.is_empty()
+                && (self.request_order
+                    || self.reserved.iter().filter(|r| !**r).count() < experts.len() + self.stage_m + 1)
+            {
+                let idx = bg.remove(0);
+                self.wait_ready(idx);
+                if let Some(p) = self.pending.remove(&idx) {
+                    self.reserved[p.slot] = false;
+                }
+            }
+            self.bg_promote = bg;
+        }
         self.tick += 1;
         self.settle_spec(layer, experts);
         if experts.is_empty() {
@@ -2054,13 +2330,13 @@ mod tests {
         assert_eq!(r.grown(), 300);
         // Keep the top slot in flight: it must survive the shrink.
         let top = r.grown() - 1;
-        r.busy[top] = true;
+        r.busy[top] = 1;
         AVAIL.with(|a| a.set(crate::budget::RAM_TIER_HEADROOM - (4 << 20)));
         let s = claim(&mut r, 100);
         assert_eq!(r.grown(), 300, "a busy top slot blocks the shrink");
         assert!(s.is_some() && s.unwrap() < 300, "with no room the tier reuses, never grows");
         r.release(s.unwrap());
-        r.busy[top] = false;
+        r.busy[top] = 0;
         claim(&mut r, 101).map(|s| r.release(s));
         let freed = 4 + (SHRINK_SLACK >> 20) as usize;
         assert_eq!(r.grown(), 300 - freed);
@@ -2147,7 +2423,7 @@ mod tests {
             let ram = paged.ram.as_ref().unwrap();
             for (rs, r) in ram.resident.iter().enumerate() {
                 let Some((l, e, _)) = *r else { continue };
-                assert!(!ram.busy[rs], "a RAM slot is still in flight");
+                assert!(ram.busy[rs] == 0, "a RAM slot is still in flight");
                 assert!(paged.find(l, e).is_none(), "({l},{e}) is in both VRAM and RAM");
                 reference.read_blob(paged.blob_index(l, e), want).unwrap();
                 let have = unsafe { std::slice::from_raw_parts(ram.addr(rs) as *const u8, blob) };

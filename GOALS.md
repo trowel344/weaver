@@ -2369,3 +2369,31 @@ Widen only: last-position logits bit-identical to the old kernel at 32k and 96k.
 split: max |dlogit| 0.019 (4k), 0.025 (32k), 0.040 (96k) on logits spanning +-16, argmax
 the same each time; NLL over 2,048 tokens 2.111995 -> 2.111681. Both on by default
 (`WEAVER_FA_SPLIT=0`, `WEAVER_FA_DEQ=0` for A/B); the attention unit tests pass either way.
+
+### 2026-12-08: experts on the CPU — the 35B at 99.6k passes 20 tok/s (opt-in)
+
+Salvaged from an agent's unfinished, never-measured work of 2026-11-30 (the KTransformers /
+Fiddler idea): with the host-RAM tier on, a RAM-tier hit is computed on the CPU from its 4-bit
+blob instead of being copied over PCIe (`WEAVER_CPU_EXPERTS=1`). The step reads the layer's
+normed row back (it already did, for the router), the CPU sums the host-held experts (AVX2,
+fixed order) while the card runs its grouped launch, and one axpy adds them. Ported onto the
+exclusive tier (which postdates it): there, CPU-served experts are never promoted in the
+background, because the promotion is a swap that would overwrite the RAM slot being read.
+Review found a race in its thread pool (job published before the counters were reset, so a late
+worker could rerun tasks and wrap the remaining count); fixed before merging.
+
+bench_a2, Ornith 35B, `WEAVER_RAM_GIB=auto`, same binary, interleaved off/on/off/on:
+
+| context | off | on | expert wait ms/token | VRAM hit |
+|---|---|---|---|---|
+| 99,594 real tokens, 256 greedy steps | 18.15, 17.91 | **24.26, 24.18** | 36 -> 18 | 79.5% -> 65.5-66.0% |
+| 8,192 tokens, 2,048 teacher-forced steps | 25.19, 25.24 | **41.22, 41.15** | | |
+
+Quality, teacher-forced on wikitext: mean NLL over 2,048 steps off 1.667440 / 1.663011, on
+1.664764 / 1.664348 (inside the off runs' spread). Over 512 steps under
+`WEAVER_DETERMINISTIC=1`: top-1 agreement 508/512, median per-step |dNLL| 0.0012, the largest
+differences of both signs. Unit level: the CPU sum matches the scalar reference at any thread
+count, and on the small hybrid fixture the CPU path's distance from the f32 host reference is
+the card path's (~1e-6). Not bit-reproducible on the 35B even with `WEAVER_DETERMINISTIC=1`:
+which experts run on the CPU follows the RAM tier, which grows and shrinks with free memory.
+Opt-in until that is settled and it has an agent-loop (serve) measurement.

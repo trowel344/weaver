@@ -7,6 +7,19 @@ what actually passes.
 
 ## [Unreleased]
 
+### Added
+
+- **Experts computed on the CPU (`WEAVER_CPU_EXPERTS=1`, opt-in).** With the host-RAM
+  tier on, an expert the tier holds is computed on the CPU from its 4-bit blob (AVX2,
+  six persistent workers plus the caller, `WEAVER_CPU_EXPERT_THREADS`) while the card
+  runs the layer's resident experts, instead of being copied over PCIe. Ornith 35B,
+  `WEAVER_RAM_GIB=auto`, interleaved: 99,594 real tokens 17.9-18.2 -> 24.2-24.3 tok/s
+  (expert wait 36 -> 18 ms/token); 8k 25.2 -> 41.2 tok/s. Teacher-forced NLL over 2,048
+  steps 1.6648/1.6643 against 1.6674/1.6630 without it (run-to-run noise). Not
+  bit-reproducible under `WEAVER_DETERMINISTIC=1`: which experts run on the CPU follows
+  the RAM tier, which follows free memory. Salvaged from unfinished, unmeasured work of 2026-11-30;
+  a race in its thread pool (a late worker could rerun tasks) was fixed before merging.
+
 ### Changed
 
 - **Inkling runs on the shared engine; the looped engine is gone.** Inkling 2's layers
