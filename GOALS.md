@@ -2346,3 +2346,26 @@ runs diverge at step 5), so identity was checked under `WEAVER_DETERMINISTIC=1` 
 64 steps): two runs of each build, one token sequence. Unit test
 `a_file_backed_token_table_is_the_same_table` covers the mapping, including a cache file for a
 table that differs in one word.
+
+### 2026-12-08: prefill attention, split key tiles and an exact fast int8 widen (9B 96k: -5%)
+
+Salvaged from an unmerged work-in-progress commit (7e0dd50, 2026-12-01), measured for the
+first time. Two changes in `wg_fa_prefill`: (1) int8 K/V widen to fp16 by `__byte_perm`
+under the 0x6400 exponent and one fp16 multiply by the scale, the same single rounding as
+the float path whenever the scale is a normal fp16 (otherwise the float path runs); (2) eight
+warps a block instead of four, warp pairs splitting each 32-key tile and merging their
+online-softmax state through shared memory after the last tile.
+
+`bench_dense`, Ornith-1.5-9B on the card at 4 bits, wikitext ids, i8 KV, one at a time under
+the GPU lock:
+
+| tokens | old | widen only | widen + split |
+|---|---|---|---|
+| 4,096 | 4.01-4.03 s | - | 4.00 s |
+| 32,768 | 36.3-37.0 s | 35.7 s | 35.5-35.9 s |
+| 98,304 | 138.5-141.7 s | 137.0-137.3 s | 131.9-132.0 s (one 136.8) |
+
+Widen only: last-position logits bit-identical to the old kernel at 32k and 96k. With the
+split: max |dlogit| 0.019 (4k), 0.025 (32k), 0.040 (96k) on logits spanning +-16, argmax
+the same each time; NLL over 2,048 tokens 2.111995 -> 2.111681. Both on by default
+(`WEAVER_FA_SPLIT=0`, `WEAVER_FA_DEQ=0` for A/B); the attention unit tests pass either way.

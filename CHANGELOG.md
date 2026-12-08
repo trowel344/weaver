@@ -34,6 +34,15 @@ what actually passes.
   5.6-5.8 GiB instead of 3.6-3.8, drive misses fall from ~5,800 to 3,700-4,000 per 256
   steps, decode 15.7-16.3 -> 17.0-17.6 tok/s. Output identical under
   `WEAVER_DETERMINISTIC=1`. Salvaged from an unmerged 2026-12-01 branch.
+- **Faster prefill attention at long context.** The flash-attention prefill kernel
+  widens 8-bit keys and values to fp16 with integer tricks instead of float multiplies
+  (bit-identical), and runs eight warps per block, each pair splitting a key tile and
+  merging its softmax state once at the end. Ornith-1.5-9B prefill, interleaved: 32k
+  36.3-37.0 -> 35.5-35.9 s, 96k 138.5-141.7 -> 131.9-132.0 s (one run 136.8); 4k
+  unchanged. The split reorders sums: last-position logits move by at most 0.040
+  (range +-16), argmax unchanged, perplexity over 2,048 tokens 8.2647 -> 8.2621.
+  `WEAVER_FA_SPLIT=0` and `WEAVER_FA_DEQ=0` restore the old kernel. Salvaged from an
+  unmerged 2026-12-01 work-in-progress commit.
 - `WEAVER_DEVDEC=0` now also turns off Inkling's device step (`WEAVER_LOOP_DEVSTEP` is
   gone).
 

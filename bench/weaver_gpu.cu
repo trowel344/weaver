@@ -4919,10 +4919,26 @@ __device__ __forceinline__ uint4 wg_fa_ld8<uint16_t>(const uint16_t *p, const ui
     const uint4 v = *(const uint4 *)(p + off);
     return make_uint4(wg_bf2h2(v.x), wg_bf2h2(v.y), wg_bf2h2(v.z), wg_bf2h2(v.w));
 }
+// WEAVER_FA_DEQ=0 selects the original float-multiply widening (A/B and the
+// fallback for scales an fp16 cannot hold exactly).
+static __device__ int g_fa_slow_deq = 0;
 template <>
 __device__ __forceinline__ uint4 wg_fa_ld8<int8_t>(const int8_t *p, const uint16_t *s, long off) {
     const uint2 v = *(const uint2 *)(p + off);
     const float sc = __uint_as_float(((unsigned int)s[off >> 5]) << 16);
+    if (sc >= 6.2e-5f && sc <= 6.0e4f && !g_fa_slow_deq) {
+        // Exact int8 -> fp16: (x ^ 0x80) is x + 128 unsigned; OR it under the
+        // 0x6400 exponent (1024 + u), subtract 1152, multiply by the scale
+        // once. Same single rounding as the float path whenever the scale is a
+        // normal fp16 (a bf16 scale then converts exactly).
+        const __half2 sc2 = __half2half2(__float2half_rn(sc));
+        const __half2 bias = __float2half2_rn(1152.0f);
+        auto cv = [&](unsigned int w, unsigned int sel) {
+            const unsigned int h = __byte_perm(w ^ 0x80808080u, 0x64646464u, sel);
+            return wg_h2bits(__hmul2(__hsub2(*(const __half2 *)&h, bias), sc2));
+        };
+        return make_uint4(cv(v.x, 0x5140u), cv(v.x, 0x5342u), cv(v.y, 0x5140u), cv(v.y, 0x5342u));
+    }
     auto b = [&](unsigned int w, int j) { return (float)(signed char)((w >> (8 * j)) & 0xFFu) * sc; };
     return make_uint4(wg_f2h2(b(v.x, 0), b(v.x, 1)), wg_f2h2(b(v.x, 2), b(v.x, 3)),
                       wg_f2h2(b(v.y, 0), b(v.y, 1)), wg_f2h2(b(v.y, 2), b(v.y, 3)));
@@ -4980,14 +4996,21 @@ __device__ __forceinline__ void wg_cp_async(void *smem, const void *gmem, int by
 __device__ __forceinline__ void wg_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void wg_cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
 
-template <int HD, typename KT>
-__global__ __launch_bounds__(128) void wg_fa_prefill(
+// SPLIT = 1: 8 warps. Warp w serves query rows (w & 3) * 16 and the key half
+// (w >> 2) of every 32-key tile; the two halves keep separate online-softmax
+// state and are merged once, through shared memory, after the last tile. Same
+// shared memory as SPLIT = 0, twice the warps per SM to hide the ldmatrix,
+// softmax and sync latency that one warp per scheduler leaves exposed.
+template <int HD, typename KT, int SPLIT>
+__global__ __launch_bounds__(SPLIT ? 256 : 128) void wg_fa_prefill(
     const float *__restrict__ q, const KT *__restrict__ kseg, const KT *__restrict__ vseg,
     const uint16_t *__restrict__ kss, const uint16_t *__restrict__ vss,
     float *__restrict__ oacc, float *__restrict__ mrow, float *__restrict__ lrow, int nq,
     int qpos0, int nh, int nkv, int group, int stride, int seg0, int seglen, float qscale,
     int first) {
     extern __shared__ __align__(16) unsigned char wg_fa_sm[];
+    constexpr int NT = SPLIT ? 256 : 128;
+    constexpr int NN = SPLIT ? 2 : 4;  // 8-key n-tiles per warp per 32-key tile
     constexpr int LDQ = HD + 8;
     __half *Qs = (__half *)wg_fa_sm;
     __half *Ks = Qs + FA_BM * LDQ;
@@ -5000,12 +5023,13 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
     uint16_t *Vsr = Ksr + FA_BN * (HD / 32);
     constexpr bool I8 = sizeof(KT) == 1;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
+    const int wq = warp & 3, hh = SPLIT ? (warp >> 2) : 0;
     const int kvh = blockIdx.y;
     const int mv0 = blockIdx.x * FA_BM;
     const int nvec = nq * group;
     const float NEG = __int_as_float(0xff800000);
 
-    for (int i = tid; i < FA_BM * HD; i += 128) {
+    for (int i = tid; i < FA_BM * HD; i += NT) {
         const int mm = i / HD, d = i % HD, m = mv0 + mm;
         float val = 0.0f;
         if (m < nvec) {
@@ -5015,7 +5039,7 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
         Qs[mm * LDQ + d] = __float2half_rn(val);
     }
 
-    const int mA = mv0 + warp * 16 + g, mB = mA + 8;
+    const int mA = mv0 + wq * 16 + g, mB = mA + 8;
     const bool vA = mA < nvec, vB = mB < nvec;
     const int posA = qpos0 + (vA ? mA / group : 0), posB = qpos0 + (vB ? mB / group : 0);
     const long gA = vA ? ((long)(mA / group) * nh + kvh * group + mA % group) : 0;
@@ -5023,7 +5047,7 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
 
     float o[HD / 8][4];
     float mxa = NEG, mxb = NEG, la = 0.0f, lb = 0.0f;
-    if (first) {
+    if (first || hh == 1) {
 #pragma unroll
         for (int nt = 0; nt < HD / 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
     } else {
@@ -5053,7 +5077,7 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
     auto stage = [&](int kt) {
         constexpr int RB = HD * (int)sizeof(KT);  // bytes per key row
         constexpr int CH = RB / 16;               // 16-byte chunks per row
-        for (int i = tid; i < FA_BN * CH; i += 128) {
+        for (int i = tid; i < FA_BN * CH; i += NT) {
             const int kk = i / CH, c = i % CH, t = kt + kk;
             const bool ok = t < kend;
             const long row = ok ? ((long)(t - seg0) * nkv + kvh) : 0;
@@ -5066,7 +5090,7 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
             constexpr int SB = (HD / 32) * 2;  // scale bytes per key row
             constexpr int SC = SB >= 16 ? 16 : SB;
             constexpr int SN = SB / SC;
-            for (int i = tid; i < FA_BN * SN; i += 128) {
+            for (int i = tid; i < FA_BN * SN; i += NT) {
                 const int kk = i / SN, c = i % SN, t = kt + kk;
                 const bool ok = t < kend;
                 const long row = ok ? ((long)(t - seg0) * nkv + kvh) : 0;
@@ -5086,7 +5110,7 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
             wg_cp_wait_all();
             __syncthreads();
             // Widen the staged tile to fp16; zero-filled rows past `kend` widen to 0.
-            for (int i = tid; i < FA_BN * HD / 8; i += 128) {
+            for (int i = tid; i < FA_BN * HD / 8; i += NT) {
                 const int kk = i / (HD / 8), d = (i % (HD / 8)) * 8;
                 const long off = (long)kk * HD + d;
                 *(uint4 *)(Ks + kk * LDQ + d) = wg_fa_ld8(Kr, Ksr, off);
@@ -5095,7 +5119,7 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
             __syncthreads();
             if (kt + FA_BN < kend) stage(kt + FA_BN);
         } else {
-            for (int i = tid; i < FA_BN * HD / 8; i += 128) {
+            for (int i = tid; i < FA_BN * HD / 8; i += NT) {
                 const int kk = i / (HD / 8), d = (i % (HD / 8)) * 8, t = kt + kk;
                 uint4 kv = make_uint4(0u, 0u, 0u, 0u), vv = kv;
                 if (t < kend) {
@@ -5109,21 +5133,21 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
             __syncthreads();
         }
 
-        float s[4][4];
+        float s[NN][4];
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+        for (int nt = 0; nt < NN; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
         // Q fragments: rows of this warp's 16 vectors, columns kk and kk+8.
         // K fragments two key tiles at a time: keys (nt, nt+1) x dims (kk, kk+8).
-        const __half *qa = Qs + (warp * 16 + (lane & 15)) * LDQ + ((lane >> 4) << 3);
+        const __half *qa = Qs + (wq * 16 + (lane & 15)) * LDQ + ((lane >> 4) << 3);
         const int krow = (lane & 7) + ((lane >> 4) << 3), kcol = ((lane >> 3) & 1) << 3;
 #pragma unroll
         for (int kk = 0; kk < HD; kk += 16) {
             uint32_t a[4];
             wg_ldsm_x4(a[0], a[1], a[2], a[3], qa + kk);
 #pragma unroll
-            for (int nt = 0; nt < 4; nt += 2) {
+            for (int nt = 0; nt < NN; nt += 2) {
                 uint32_t b0[2], b1[2];
-                wg_ldsm_x4(b0[0], b0[1], b1[0], b1[1], Ks + (nt * 8 + krow) * LDQ + kk + kcol);
+                wg_ldsm_x4(b0[0], b0[1], b1[0], b1[1], Ks + (hh * 16 + nt * 8 + krow) * LDQ + kk + kcol);
                 wg_mma16816(s[nt], a, b0);
                 wg_mma16816(s[nt + 1], a, b1);
             }
@@ -5131,10 +5155,10 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
 
         float ma = NEG, mb = NEG;
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < NN; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const int key = kt + nt * 8 + 2 * tig + (e & 1);
+                const int key = kt + hh * 16 + nt * 8 + 2 * tig + (e & 1);
                 const bool lo = e < 2;
                 const bool ok = (lo ? vA : vB) && key <= (lo ? posA : posB) && key < kend;
                 if (!ok) s[nt][e] = NEG;
@@ -5151,7 +5175,7 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
         const float cb = (nb == NEG) ? 1.0f : exp2f(mxb - nb);
         float sa = 0.0f, sb = 0.0f;
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < NN; ++nt) {
             s[nt][0] = (s[nt][0] == NEG) ? 0.0f : exp2f(s[nt][0] - na);
             s[nt][1] = (s[nt][1] == NEG) ? 0.0f : exp2f(s[nt][1] - na);
             s[nt][2] = (s[nt][2] == NEG) ? 0.0f : exp2f(s[nt][2] - nb);
@@ -5180,12 +5204,13 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
             }
         }
 #pragma unroll
-        for (int k2 = 0; k2 < 2; ++k2) {
+        for (int kb = 0; kb < NN / 2; ++kb) {
+            const int k2 = SPLIT ? hh : kb;
             uint32_t a[4];
-            a[0] = wg_h2bits(__floats2half2_rn(s[2 * k2][0], s[2 * k2][1]));
-            a[1] = wg_h2bits(__floats2half2_rn(s[2 * k2][2], s[2 * k2][3]));
-            a[2] = wg_h2bits(__floats2half2_rn(s[2 * k2 + 1][0], s[2 * k2 + 1][1]));
-            a[3] = wg_h2bits(__floats2half2_rn(s[2 * k2 + 1][2], s[2 * k2 + 1][3]));
+            a[0] = wg_h2bits(__floats2half2_rn(s[2 * kb][0], s[2 * kb][1]));
+            a[1] = wg_h2bits(__floats2half2_rn(s[2 * kb][2], s[2 * kb][3]));
+            a[2] = wg_h2bits(__floats2half2_rn(s[2 * kb + 1][0], s[2 * kb + 1][1]));
+            a[3] = wg_h2bits(__floats2half2_rn(s[2 * kb + 1][2], s[2 * kb + 1][3]));
 #pragma unroll
             for (int nt = 0; nt < HD / 8; ++nt) {
                 uint32_t b[2];
@@ -5196,6 +5221,41 @@ __global__ __launch_bounds__(128) void wg_fa_prefill(
         __syncthreads();
     }
 
+    if (SPLIT) {
+        // Merge the key halves: warps with hh == 1 park (o, m, l) in the (now
+        // idle) tile memory, their partners fold it in and write.
+        float *mb = (float *)wg_fa_sm;
+        float *stt = mb + 4 * (HD / 2) * 32;
+        __syncthreads();
+        if (hh == 1) {
+#pragma unroll
+            for (int nt = 0; nt < HD / 8; ++nt)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) mb[((wq * (HD / 2)) + nt * 4 + j) * 32 + lane] = o[nt][j];
+            stt[(wq * 4 + 0) * 32 + lane] = mxa;
+            stt[(wq * 4 + 1) * 32 + lane] = mxb;
+            stt[(wq * 4 + 2) * 32 + lane] = la;
+            stt[(wq * 4 + 3) * 32 + lane] = lb;
+        }
+        __syncthreads();
+        if (hh == 1) return;
+        const float m2a = stt[(wq * 4 + 0) * 32 + lane], m2b = stt[(wq * 4 + 1) * 32 + lane];
+        const float l2a = stt[(wq * 4 + 2) * 32 + lane], l2b = stt[(wq * 4 + 3) * 32 + lane];
+        const float ma_ = fmaxf(mxa, m2a), mb_ = fmaxf(mxb, m2b);
+        const float c1a = (mxa == NEG) ? 0.0f : exp2f(mxa - ma_), c2a = (m2a == NEG) ? 0.0f : exp2f(m2a - ma_);
+        const float c1b = (mxb == NEG) ? 0.0f : exp2f(mxb - mb_), c2b = (m2b == NEG) ? 0.0f : exp2f(m2b - mb_);
+#pragma unroll
+        for (int nt = 0; nt < HD / 8; ++nt) {
+            o[nt][0] = o[nt][0] * c1a + mb[((wq * (HD / 2)) + nt * 4 + 0) * 32 + lane] * c2a;
+            o[nt][1] = o[nt][1] * c1a + mb[((wq * (HD / 2)) + nt * 4 + 1) * 32 + lane] * c2a;
+            o[nt][2] = o[nt][2] * c1b + mb[((wq * (HD / 2)) + nt * 4 + 2) * 32 + lane] * c2b;
+            o[nt][3] = o[nt][3] * c1b + mb[((wq * (HD / 2)) + nt * 4 + 3) * 32 + lane] * c2b;
+        }
+        la = la * c1a + l2a * c2a;
+        lb = lb * c1b + l2b * c2b;
+        mxa = ma_;
+        mxb = mb_;
+    }
 #pragma unroll
     for (int nt = 0; nt < HD / 8; ++nt) {
         const int d = nt * 8 + 2 * tig;
@@ -5249,7 +5309,10 @@ static int wg_fa_run(const float *q_host, int n, int qpos0, const KT *k_host, co
                      int q_dev = 0, int out_dev = 0) {
     static bool attr = false;
     if (!attr) {
-        if (cudaFuncSetAttribute(wg_fa_prefill<HD, KT>,
+        if (cudaFuncSetAttribute(wg_fa_prefill<HD, KT, 0>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 wg_fa_smem<HD, KT>()) != cudaSuccess ||
+            cudaFuncSetAttribute(wg_fa_prefill<HD, KT, 1>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  wg_fa_smem<HD, KT>()) != cudaSuccess) {
             return -1;
@@ -5287,6 +5350,27 @@ static int wg_fa_run(const float *q_host, int n, int qpos0, const KT *k_host, co
         const int kmax = p0 + nq;  // keys [0, kmax)
         dim3 grid((unsigned)((nq * group + FA_BM - 1) / FA_BM), (unsigned)nkv);
         const int sg = dev ? kmax : seg;
+        static const bool fa_timing = getenv("WEAVER_FA_TIMING") != NULL;
+        cudaEvent_t fe0, fe1;
+        if (fa_timing) {
+            cudaEventCreate(&fe0);
+            cudaEventCreate(&fe1);
+            cudaEventRecord(fe0, g_stream);
+        }
+        {   // A/B switch for the int8 widening, read per call (tests flip it)
+            const char *e = getenv("WEAVER_FA_DEQ");
+            const int want = (e && e[0] == '0') ? 1 : 0;
+            static int have = -1;
+            if (want != have) {
+                cudaMemcpyToSymbolAsync(g_fa_slow_deq, &want, sizeof(int), 0,
+                                        cudaMemcpyHostToDevice, g_stream);
+                cudaStreamSynchronize(g_stream);
+                have = want;
+            }
+        }
+        // WEAVER_FA_SPLIT=0 keeps the 4-warp kernel (A/B); read per call.
+        const char *fsp = getenv("WEAVER_FA_SPLIT");
+        const bool fa_split = !(fsp && fsp[0] == '0');
         for (int s0 = 0; s0 < kmax; s0 += sg) {
             const int sl = (kmax - s0 < sg) ? kmax - s0 : sg;
             const uint16_t *kss = NULL, *vss = NULL;
@@ -5303,9 +5387,24 @@ static int wg_fa_run(const float *q_host, int n, int qpos0, const KT *k_host, co
                                 g_stream) != cudaSuccess) {
                 return -1;
             }
-            wg_fa_prefill<HD, KT><<<grid, 128, wg_fa_smem<HD, KT>(), g_stream>>>(
-                qd, (const KT *)kbuf, (const KT *)vbuf, kss, vss, g_pf_b, mrow, lrow, nq, p0, nh,
-                nkv, group, stride, s0, sl, qscale, s0 == 0);
+            if (fa_split) {
+                wg_fa_prefill<HD, KT, 1><<<grid, 256, wg_fa_smem<HD, KT>(), g_stream>>>(
+                    qd, (const KT *)kbuf, (const KT *)vbuf, kss, vss, g_pf_b, mrow, lrow, nq, p0,
+                    nh, nkv, group, stride, s0, sl, qscale, s0 == 0);
+            } else {
+                wg_fa_prefill<HD, KT, 0><<<grid, 128, wg_fa_smem<HD, KT>(), g_stream>>>(
+                    qd, (const KT *)kbuf, (const KT *)vbuf, kss, vss, g_pf_b, mrow, lrow, nq, p0,
+                    nh, nkv, group, stride, s0, sl, qscale, s0 == 0);
+            }
+        }
+        if (fa_timing) {
+            cudaEventRecord(fe1, g_stream);
+            cudaEventSynchronize(fe1);
+            float ms;
+            cudaEventElapsedTime(&ms, fe0, fe1);
+            fprintf(stderr, "FATIME nq %d kmax %d %.3f ms\n", nq, kmax, ms);
+            cudaEventDestroy(fe0);
+            cudaEventDestroy(fe1);
         }
         const long total = (long)nq * nh * HD;
         wg_fa_finish<<<(unsigned)((total + 255) / 256), 256, 0, g_stream>>>(
