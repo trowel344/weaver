@@ -52,6 +52,26 @@ use std::sync::OnceLock;
 
 use ffi::{wg_alloc, wg_copy_in, wg_copy_wait, wg_copy_out, wg_count, wg_free, wg_init, wg_last_error, wg_mem_info, wg_sync};
 
+/// What the CUDA runtime sees, for `weaver doctor`; see [`Probe`].
+pub fn probe() -> super::Probe {
+    let mut name = [0 as std::ffi::c_char; 256];
+    let (mut major, mut minor, mut driver, mut runtime, mut total) = (0, 0, 0, 0, 0i64);
+    let n = unsafe {
+        ffi::wg_probe(name.as_mut_ptr(), name.len() as i32, &mut major, &mut minor, &mut driver, &mut runtime, &mut total)
+    };
+    let text = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
+    super::Probe {
+        built_with_cuda: true,
+        devices: n.max(0),
+        error: (n <= 0).then_some(text.clone()),
+        name: (n > 0).then_some(text),
+        sm: (major, minor),
+        driver,
+        runtime,
+        total_bytes: total.max(0) as u64,
+    }
+}
+
 /// Device count, 0 when there is no usable GPU.
 pub fn device_count() -> i32 {
     unsafe { wg_count() }

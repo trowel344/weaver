@@ -14,6 +14,15 @@
 extern "C" {
     pub(crate) fn wg_init(device: i32) -> i32;
     pub(crate) fn wg_count() -> i32;
+    pub(crate) fn wg_probe(
+        name: *mut std::ffi::c_char,
+        name_len: i32,
+        major: *mut i32,
+        minor: *mut i32,
+        driver: *mut i32,
+        runtime: *mut i32,
+        total_bytes: *mut i64,
+    ) -> i32;
     pub(crate) fn wg_mem_info(free_bytes: *mut i64, total_bytes: *mut i64) -> i32;
     pub(crate) fn wg_upload(host: *const u8, bytes: usize) -> *mut u8;
     pub(crate) fn wg_upload_bf16(host: *const u16, n: usize) -> *mut u8;

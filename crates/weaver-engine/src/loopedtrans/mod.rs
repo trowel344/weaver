@@ -39,11 +39,15 @@
 
 use std::io;
 
+// The slot pools, prefetch and tier copies run only on the card; a CPU build
+// compiles them for the shared types and never calls them.
+#[cfg_attr(not(cuda), allow(dead_code))]
 pub(crate) mod cache;
 mod config;
 mod experts;
 pub mod gguf;
 mod kv;
+#[cfg_attr(not(cuda), allow(dead_code))]
 mod layer;
 mod model;
 #[cfg(test)]

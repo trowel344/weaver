@@ -41,3 +41,24 @@ mod stub;
 pub use cuda::*;
 #[cfg(not(cuda))]
 pub use stub::*;
+
+/// What the CUDA runtime reports about the machine, for `weaver doctor`.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    /// Whether this binary has the CUDA backend at all.
+    pub built_with_cuda: bool,
+    /// Devices the runtime can see (0 on any error).
+    pub devices: i32,
+    /// Why no device is usable: the runtime's error text, "no CUDA device",
+    /// or "built without CUDA".
+    pub error: Option<String>,
+    /// Device 0's name.
+    pub name: Option<String>,
+    /// Device 0's compute capability, `(major, minor)`.
+    pub sm: (i32, i32),
+    /// Versions as CUDA encodes them: 12040 is 12.4; 0 when unknown.
+    pub driver: i32,
+    pub runtime: i32,
+    /// Device 0's memory.
+    pub total_bytes: u64,
+}

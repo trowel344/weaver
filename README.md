@@ -48,6 +48,7 @@ weaver pull <org/name>-GGUF:Q4_K_M       # or one file of a GGUF repo
 weaver import model.gguf                 # use a GGUF you already have
 weaver import llama3.2:3b                # or a model from Ollama's store
 weaver inspect <model>                   # show a model's architecture
+weaver doctor                            # GPU, driver, memory, disks: what will run
 ```
 
 Long context: `--ctx 32768`. Spare RAM as an expert cache: `WEAVER_RAM_GIB=auto`.

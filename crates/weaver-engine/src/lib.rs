@@ -32,10 +32,12 @@ pub mod budget;
 pub mod calib;
 pub mod calib_seq;
 pub mod cfg;
+#[cfg_attr(not(cuda), allow(dead_code))] // its device rows exist only with CUDA
 pub mod defer;
 pub mod depth;
 mod depth_dev;
 pub mod describe;
+pub mod doctor;
 pub mod expert;
 pub mod gen;
 pub mod gguf_import;
@@ -47,6 +49,9 @@ pub mod gptq_solve;
 pub mod loopedtrans;
 pub mod qwen4;
 pub mod kvtier;
+// The device decode's helpers are reached only through CUDA paths; a CPU
+// build compiles them for the shared types and never calls them.
+#[cfg_attr(not(cuda), allow(dead_code))]
 pub mod devdec;
 pub mod lookahead;
 // Compiles to a no-op unless build.rs found nvcc (`cfg(cuda)`).

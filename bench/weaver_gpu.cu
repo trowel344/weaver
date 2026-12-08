@@ -100,9 +100,58 @@ int wg_count(void) {
     return n;
 }
 
+/* What `weaver doctor` reports: driver and runtime versions, and device 0's
+ * name, compute capability and memory. Returns the device count, or -1 with
+ * the CUDA error's text in `name` when the runtime cannot reach a device (no
+ * driver, a driver older than the runtime, no device). */
+int wg_probe(char *name, int name_len, int *major, int *minor, int *driver, int *runtime,
+             long long *total_bytes) {
+    *driver = 0;
+    *runtime = 0;
+    *major = 0;
+    *minor = 0;
+    *total_bytes = 0;
+    cudaDriverGetVersion(driver);
+    cudaRuntimeGetVersion(runtime);
+    int n = 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    if (e != cudaSuccess) {
+        snprintf(name, name_len, "%s", cudaGetErrorString(e));
+        cudaGetLastError();
+        return -1;
+    }
+    if (n == 0) {
+        snprintf(name, name_len, "no CUDA device");
+        return 0;
+    }
+    cudaDeviceProp prop;
+    e = cudaGetDeviceProperties(&prop, 0);
+    if (e != cudaSuccess) {
+        snprintf(name, name_len, "%s", cudaGetErrorString(e));
+        cudaGetLastError();
+        return -1;
+    }
+    snprintf(name, name_len, "%s", prop.name);
+    *major = prop.major;
+    *minor = prop.minor;
+    *total_bytes = (long long)prop.totalGlobalMem;
+    return n;
+}
+
 int wg_init(int device) {
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return -1;
+    cudaError_t ce = cudaGetDeviceCount(&n);
+    if (ce != cudaSuccess || n == 0) {
+        // No device is the CPU build's normal case on a machine without a
+        // card; anything else (a driver older than the runtime, a broken
+        // install) would otherwise fall back to the CPU without a word.
+        if (ce != cudaSuccess && ce != cudaErrorNoDevice) {
+            fprintf(stderr, "weaver: the GPU is not usable (%s); using the CPU. `weaver doctor` has details.\n",
+                    cudaGetErrorString(ce));
+        }
+        cudaGetLastError();
+        return -1;
+    }
     if (device >= n) device = 0;
     // The kernels use cp.async and int8 mma (sm_80+). An older card would
     // fail at its first launch; refusing it here sends the engine to the CPU path.

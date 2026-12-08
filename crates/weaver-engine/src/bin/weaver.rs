@@ -7,6 +7,7 @@
 //! weaver pull <org/name>                # download from Hugging Face, pack if MoE
 //! weaver import FILE.gguf|OLLAMA_MODEL  # GGUF (or an Ollama model) -> checkpoint directory
 //! weaver inspect <checkpoint-dir>
+//! weaver doctor                        # GPU, driver, memory, disks: which path will run
 //! weaver generate <checkpoint-dir> [--ids 1,2,3] [--max 16] [--temp 0.8] [--paged SLOTS]
 //!   `WEAVER_GPU=1` and `WEAVER_DENSE_Q4=1` give it the same 4-bit dense path as
 //!   `weaver chat`/`serve`; `--dense-payload FILE` names a solved payload and
@@ -44,6 +45,7 @@ fn main() {
         Some("chat") => weaver_engine::chat::run(args[1..].to_vec()),
         Some("serve") => weaver_engine::chat::serve(args[1..].to_vec()),
         Some("pull") => weaver_engine::pull::run(&args[1..]),
+        Some("doctor") => weaver_engine::doctor::run(),
         Some(a) if a.starts_with('-') => weaver_engine::chat::run(args.clone()),
         Some("import") => import_cmd(&args[1..]),
         Some("inspect") => args
@@ -71,6 +73,7 @@ fn print_usage() {
          weaver pull <org/name>              download a model from Hugging Face (packs MoE models)\n  \
          weaver import FILE.gguf|OLLAMA_MODEL  make a checkpoint from a GGUF, or from Ollama's store\n  \
          weaver inspect <dir|name>\n  \
+         weaver doctor                       what this machine gives Weaver (paste it into bug reports)\n  \
          weaver generate <dir|name> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n                    [--dense-payload FILE]   (WEAVER_GPU=1 WEAVER_DENSE_Q4=1 for 4-bit dense)\n\n\
          chat options: weaver chat --help\n  \
          serve options: --host ADDR --port N"

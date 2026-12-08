@@ -17,6 +17,18 @@
 //! the CPU side always says no.
 
 /// CPU-only builds: every entry point reports "no GPU", so callers fall back.
+pub fn probe() -> super::Probe {
+    super::Probe {
+        built_with_cuda: false,
+        devices: 0,
+        error: Some("built without CUDA".into()),
+        name: None,
+        sm: (0, 0),
+        driver: 0,
+        runtime: 0,
+        total_bytes: 0,
+    }
+}
 pub fn device_count() -> i32 {
     0
 }
