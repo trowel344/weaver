@@ -36,12 +36,11 @@ fn ornith_35b_name_map_covers_every_tensor_and_config_matches_weavers() {
 
     let got = ArchConfig::from_dir(&dir).unwrap();
     got.validate().unwrap();
-    let theirs = root().join("ornith35b/dense");
-    let theirs = if theirs.join("config.json").is_file() {
-        theirs
-    } else {
-        PathBuf::from("/home/cleanerbox/Documents/LLM-Research/Weaver/target/ornith35b/dense")
-    };
+    // `WEAVER_ORNITH_DENSE` points at a packed dense half elsewhere (a worktree
+    // has no `target/ornith35b` of its own).
+    let theirs = std::env::var_os("WEAVER_ORNITH_DENSE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("ornith35b/dense"));
     if theirs.join("config.json").is_file() {
         // `by_name` records where a value came from, not the value: the GGUF
         // states `norm_topk_prob`, Ornith's config.json leaves it to the name.

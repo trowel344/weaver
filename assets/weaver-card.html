@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<!-- Source of weaver-card.png. Render at 1280x640:
+     google-chrome --headless --disable-gpu --hide-scrollbars --window-size=1280,640 \
+       --screenshot=assets/weaver-card.png assets/weaver-card.html -->
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:1280px;height:640px;overflow:hidden}
+body{font-family:"Inter Variable",Inter,sans-serif;color:#f2f2f3;
+ background:radial-gradient(ellipse 90% 90% at 18% 30%,#1a1b1e 0%,#111214 45%,#0b0b0d 100%);position:relative}
+.dots{position:absolute;inset:0;background-image:radial-gradient(rgba(255,255,255,.05) 1px,transparent 1.2px);
+ background-size:16px 16px;-webkit-mask-image:linear-gradient(100deg,#000 0%,rgba(0,0,0,.35) 45%,transparent 75%)}
+h1{position:absolute;left:84px;top:76px;margin:0;font-weight:300;font-size:166px;letter-spacing:-3px;line-height:1;
+ background:linear-gradient(180deg,#ffffff 0%,#d9dadd 100%);-webkit-background-clip:text;color:transparent}
+p{position:absolute;left:86px;top:262px;margin:0;font-weight:380;font-size:45px;letter-spacing:-.4px;color:#ededee}
+p span{color:#6b6c70}
+.foot{position:absolute;left:88px;right:90px;bottom:56px;font-size:20px;font-weight:400;color:#8a8b90;display:flex}
+.foot i{font-style:normal;color:#55565a;margin:0 14px}
+.foot b{margin-left:auto;font-weight:400}
+</style></head><body><div class="dots"></div>
+<h1>Weaver</h1>
+<p>2× faster than llama.cpp at 32k context<span>.</span></p>
+<div class="foot">Up to 4× faster than PyTorch<i>/</i>Rust + CUDA<i>/</i>Zero dependencies<b>v0.5</b></div>
+</body></html>

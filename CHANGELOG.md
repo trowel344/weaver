@@ -7,6 +7,8 @@ what actually passes.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-08
+
 ### Added
 
 - **Experts computed on the CPU (`WEAVER_CPU_EXPERTS=1`, opt-in).** With the host-RAM
@@ -68,7 +70,27 @@ what actually passes.
 ### Fixed
 
 - DeepSeek-V3-style routers: `e_score_correction_bias` chose experts *and* weighted
-  them; it now only chooses them, as the reference does.
+  them; it now only chooses them, as the reference does. GGUF import maps llama.cpp's
+  `exp_probs_b` to the same bias.
+- `weaver_chat <dense> <container>` gave the expert cache all free VRAM before the
+  device decoder and the KV mirror were placed, left 4 MiB on the 35B, and decoded on
+  the host at 3.5 tok/s. It now sizes the cache the way `weaver` does: 12.3 tok/s for
+  64 tokens from a cold cache.
+- One-shot Inkling chat honours `--no-think`.
+- The server's Inkling prefill retries in 128-token slices when a chunk finds no room
+  on the card, instead of taking the server down.
+- `cargo test` runs the engine's tests serially by default (`.cargo/config.toml`):
+  the CUDA layer has one caller per process, and parallel GPU tests segfaulted.
+- Inkling's prefill routes rows across cores (same picks; 4k prefill 7.5-7.7 ->
+  7.4-7.5 s).
+- The build and the test build are warning-free.
+
+### Measured on the reference box
+
+Ornith 35B against llama.cpp, same settings as `docs/BENCHMARKS.md` (llama.cpp's
+numbers from 2026-12-02): short prompt 23.7 tok/s (llama.cpp 27.5), 32k 24.7 tok/s
+(11.7, 2.1×), 98k 16.8 tok/s (8.3, 2.0×), the 98k prompt read in 3.5 minutes. The table published
+on 2026-12-02 gave 23.9, 20.4 and 13.2 tok/s.
 
 ## [0.4.0] — 2026-12-07
 
