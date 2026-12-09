@@ -7,6 +7,20 @@ what actually passes.
 
 ## [Unreleased]
 
+### Added
+
+- **`weaver update`.** Installs the newest release over the current one, in the same
+  folder, through the release's own installer (checksum checked, files renamed into
+  place, so a running `weaver` is never overwritten). `--check` only looks; `--force`
+  reinstalls, to repair. A build from a source checkout pulls and rebuilds instead.
+- **`weaver <name>`.** `weaver ornith 35b` starts the model whose name has those words,
+  straight to loading; when several fit, the start screen opens on the best one.
+  `weaver models` lists what is installed. `weaver --help` now leads with these.
+- **Mouse and hiding on the start screen.** Click a model to select it and again to
+  start it; the wheel scrolls; the key hints and the settings values are clickable. The
+  chat leaves the mouse to the terminal, so text still selects. `h` hides a model from
+  the list and `H` brings them back.
+
 ### Changed
 
 - **A new start screen.** The terminal opens on the whole model library, one line per

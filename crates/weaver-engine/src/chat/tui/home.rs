@@ -306,6 +306,59 @@ impl Group {
     }
 }
 
+impl Group {
+    /// The heading without the key hints, for `weaver models`.
+    pub(crate) fn plain_title(self) -> &'static str {
+        match self {
+            Group::Chat => "Chat",
+            Group::Base => "Base (completion only)",
+            Group::Import => "To import (weaver import, or pick it in weaver)",
+            Group::Other => "Cannot load",
+            Group::Action => "",
+        }
+    }
+}
+
+/// Models whose name has every word of `query` in it (case, spaces, dots and
+/// dashes ignored), best first. When some of them match word for word (each
+/// query word starts a word of the name: `ornith 35b` in `Ornith 1.5 35B-A3B`,
+/// not in `ornith35b gguf`) and are ready to run, only those are returned, so
+/// a name that is clear enough starts straight away.
+pub(crate) fn find_models(models: &[ModelEntry], query: &str) -> Vec<usize> {
+    let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let words: Vec<String> = query.split(|c: char| c.is_whitespace()).map(norm).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let hay = |e: &ModelEntry| {
+        let file = e.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        format!("{} {} {}", norm(&display_name(&e.name)), norm(&e.name), norm(&file))
+    };
+    // Each query word that begins one of the name's own words.
+    let whole = |e: &ModelEntry| {
+        let shown = display_name(&e.name).to_lowercase();
+        let parts: Vec<&str> = shown.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect();
+        words.iter().filter(|w| parts.iter().any(|p| p.starts_with(w.as_str()))).count()
+    };
+    let ready = |e: &ModelEntry| !(e.gguf || e.import_name.is_some()) && e.info.is_ok();
+    let mut all: Vec<(usize, usize, bool)> = display_order(models)
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, i)| !models[i].custom && words.iter().all(|w| hay(&models[i]).contains(w.as_str())))
+        .map(|(rank, i)| (i, rank, ready(&models[i])))
+        .collect();
+    let q = norm(query);
+    if let Some(&(exact, _, _)) = all.iter().find(|(i, _, _)| norm(&display_name(&models[*i].name)) == q || norm(&models[*i].name) == q) {
+        return vec![exact];
+    }
+    let clear: Vec<usize> = all.iter().filter(|(i, _, r)| *r && whole(&models[*i]) == words.len()).map(|(i, _, _)| *i).collect();
+    if !clear.is_empty() {
+        return clear;
+    }
+    all.sort_by_key(|&(i, rank, r)| (!r, words.len() - whole(&models[i]), rank));
+    all.into_iter().map(|(i, _, _)| i).collect()
+}
+
 pub(crate) fn group_of(e: &ModelEntry) -> Group {
     if e.custom {
         Group::Action

@@ -539,3 +539,50 @@ fn mouse_reports_become_clicks_and_wheel_turns() {
     input.buf.extend_from_slice(b"0;5M");
     assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Click, x: 9, y: 4 })));
 }
+
+#[test]
+fn a_model_is_found_by_any_part_of_its_name() {
+    let entry = |name: &str, path: &str| ModelEntry {
+        name: name.into(),
+        path: PathBuf::from(path),
+        packed: None,
+        info: Err("not inspected".into()),
+        custom: false,
+        gguf: false,
+        import_name: None,
+        partial: false,
+    };
+    let ok = |name: &str, path: &str| ModelEntry { info: Ok(info_stub()), ..entry(name, path) };
+    let mut gguf = ok("ornith35b-gguf", "/m/ornith35b-gguf");
+    gguf.name = "ornith35b · gguf".into();
+    let models = vec![
+        ok("Ornith-1.5-35B-A3B", "/m/ornith35b"),
+        ok("Ornith-1.5-9B", "/m/Ornith-1.5-9B"),
+        ok("Qwen3-30B-A3B", "/m/qwen3"),
+        gguf,
+    ];
+    assert_eq!(find_models(&models, "ornith 35b"), vec![0]);
+    assert_eq!(find_models(&models, "ORNITH 9b"), vec![1]);
+    assert_eq!(find_models(&models, "ornith").len(), 3);
+    assert_eq!(find_models(&models, "qwen 3"), vec![2]);
+    assert!(find_models(&models, "llama").is_empty());
+    // A folder named `ornith35b` matches the words, but not word for word.
+    assert_eq!(find_models(&models, "ornith 35b"), vec![0]);
+    assert_eq!(find_models(&models, "gguf"), vec![3]);
+}
+
+fn info_stub() -> ModelInfo {
+    ModelInfo {
+        arch: "Dense".into(),
+        attention: "GQA".into(),
+        layers: 1,
+        vocab: 1,
+        kv_heads: 1,
+        head_dim: 1,
+        max_ctx: None,
+        bytes: 1,
+        params: 0.0,
+        active: 0,
+        instruct: true,
+    }
+}

@@ -71,6 +71,7 @@ pub mod chat;
 pub mod cpu_experts;
 pub mod spec;
 pub mod tokenizer;
+pub mod update;
 pub mod weights;
 
 pub use cfg::ArchConfig;

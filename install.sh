@@ -106,6 +106,8 @@ for b in weaver pack_q4 loopedtrans_pack; do
 done
 
 say "Installed weaver, pack_q4 and loopedtrans_pack to $BIN_DIR"
+# `weaver update` runs this to replace an install that already works.
+[ -n "${WEAVER_UPDATING:-}" ] && exit 0
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *)

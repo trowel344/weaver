@@ -31,6 +31,11 @@ fn build_stamp() {
         .unwrap_or_default();
     let stamp = format!("{hash}{} {when}", if dirty { "+dirty" } else { "" });
     println!("cargo:rustc-env=WEAVER_BUILD={}", stamp.trim());
+    // The checkout this was built from: `weaver update` rebuilds from it when
+    // it is still there (a release binary's CI path is not on users' machines).
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default()).join("../..");
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    println!("cargo:rustc-env=WEAVER_SOURCE_DIR={}", root.display());
 }
 
 fn main() {

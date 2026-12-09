@@ -43,8 +43,10 @@ warm-up pass.
 ## Use it
 
 ```sh
-weaver                                   # setup screen, then chat
-weaver --model Qwen/Qwen3.5-4B           # skip the setup screen
+weaver                                   # pick a model, then chat
+weaver qwen 4b                           # start a model by any part of its name
+weaver models                            # the models you have
+weaver update                            # update weaver (--check only looks)
 weaver --prompt "Why is the sky blue?"   # one answer, then exit
 weaver serve --port 8080                 # OpenAI-compatible API at /v1/chat/completions
 weaver pull <org/name>                   # download (and pack) a model

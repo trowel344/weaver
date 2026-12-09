@@ -56,13 +56,43 @@ use home::*;
 /// screen is entered once, so selecting a model does not flash back to the
 /// shell while weights are prepared.
 pub fn run(opts: Opts) -> Result<(), String> {
+    run_with(opts, None)
+}
+
+/// `weaver <name>`: start the one model whose name has every word of `query`
+/// in it, straight to loading. Several matches open the start screen on the
+/// first, with the rest a key press away; none opens it with a note.
+pub fn run_named(opts: Opts, query: &str) -> Result<(), String> {
+    run_with(opts, Some(query))
+}
+
+fn run_with(opts: Opts, query: Option<&str>) -> Result<(), String> {
     let models = discover(&opts);
     let cuda = gpu::device_count() > 0;
     let _term = Terminal::enter()?;
     let mut input = Input::new();
 
-    let setup = Setup::new(opts, models, cuda);
-    let Some(mut opts) = setup.run(&mut input)? else {
+    let mut setup = Setup::new(opts, models, cuda);
+    let mut chosen = None;
+    if let Some(q) = query {
+        let hits = find_models(&setup.models, q);
+        match hits.as_slice() {
+            [] => setup.status = Some((format!("no model matches \"{q}\"; pick one here"), true)),
+            [one] => {
+                setup.model_sel = *one;
+                chosen = setup.start()?;
+            }
+            [first, ..] => {
+                setup.model_sel = *first;
+                setup.status = Some((format!("{} models match \"{q}\"; ↵ starts this one", hits.len()), false));
+            }
+        }
+    }
+    let opts = match chosen {
+        Some(o) => Some(o),
+        None => setup.run(&mut input)?,
+    };
+    let Some(mut opts) = opts else {
         return Ok(());
     };
     opts.quiet = true;
@@ -88,3 +118,52 @@ pub fn run(opts: Opts) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Terminal
 // ---------------------------------------------------------------------------
+
+/// `weaver models`: the list from the start screen, as text, with the short
+/// names `weaver <name>` takes.
+pub fn print_models(opts: &Opts) {
+    let models = discover(opts);
+    let hidden = hidden_keys();
+    let mut shown = 0;
+    let mut last = None;
+    for i in display_order(&models) {
+        let e = &models[i];
+        if e.custom || hidden.contains(&absolute(&entry_key(e))) {
+            continue;
+        }
+        let g = group_of(e);
+        if last != Some(g) {
+            println!("{}{}", if last.is_some() { "\n" } else { "" }, g.plain_title());
+            last = Some(g);
+        }
+        let size = e.info.as_ref().map(|i| human_bytes(i.bytes)).unwrap_or_default();
+        println!("  {:<44} {size:>9}", display_name(&e.name));
+        shown += 1;
+    }
+    if shown == 0 {
+        println!("No models yet. Download one with: weaver pull Qwen/Qwen3.5-4B");
+    } else {
+        println!("\nStart one by name, e.g.  weaver {}", short_query(&models));
+    }
+}
+
+/// A short query that picks the first chat model, for the hint above.
+fn short_query(models: &[ModelEntry]) -> String {
+    display_order(models)
+        .into_iter()
+        .map(|i| &models[i])
+        .filter(|e| group_of(e) == Group::Chat)
+        .map(|e| {
+            let (fam, var) = pretty_name(&e.name);
+            let first = fam.split(' ').next().unwrap_or("").to_lowercase();
+            // A size (`35B`) tells models of one family apart; a quant tag does not read well.
+            let size = var.split('-').next().filter(|v| v.ends_with(['B', 'b']) && v.starts_with(|c: char| c.is_ascii_digit()));
+            match size {
+                Some(v) => (0, format!("{first} {}", v.to_lowercase())),
+                None => (1, first),
+            }
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, q)| q)
+        .unwrap_or_else(|| "qwen".into())
+}

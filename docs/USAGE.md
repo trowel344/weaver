@@ -10,7 +10,8 @@ weaver
 
 The installer picks the CUDA build when it finds an NVIDIA GPU with compute
 capability 8.0 or newer (RTX 30-series and later) and the CPU build otherwise, checks
-the download against its SHA-256, and puts `weaver` and `pack_q4` in `~/.local/bin`.
+the download against its SHA-256, and puts `weaver`, `pack_q4` and `loopedtrans_pack` in
+`~/.local/bin`.
 The CUDA build has the CUDA runtime linked in, so it needs only the NVIDIA driver
 for CUDA 12 (525 or newer), not the CUDA toolkit. Prebuilt binaries are Linux x86_64; anywhere
 else, [build from source](#building-from-source).
@@ -25,8 +26,28 @@ why. When the GPU is not used, it says what is in the way. Paste it into bug rep
 file's SHA-256. A mixture-of-experts model is then packed for the expert pager (it
 needs the original's size again in free disk space while it packs, and the original is
 deleted afterwards unless you pass `--keep-source`). Gated models need `HF_TOKEN` or
-a token from `hf auth login`. `weaver` then lists the model on its setup screen, or
-`weaver --model Qwen/Qwen3.5-4B` starts it directly.
+a token from `hf auth login`. `weaver` then lists the model on its start screen, or
+`weaver qwen 4b` starts it directly.
+
+### Starting a model by name
+
+`weaver <words>` starts the model whose name has those words in it, without the
+start screen: `weaver ornith 35b`, `weaver qwen 4b`. Case, dots and dashes do not
+matter. When the words fit more than one model, the start screen opens on the best
+match and says how many matched. `weaver models` lists what is installed. Other
+options follow the name: `weaver qwen 4b --ctx 32768`. On the start screen, `h`
+hides a model from the list (the files stay where they are) and `H` brings hidden
+models back.
+
+### Updating
+
+`weaver update` installs the newest release over the one you have, in the same
+folder, through the same installer (download checked against its SHA-256, files
+renamed into place). `weaver update --check` only says whether there is a newer
+one, and `--force` reinstalls the current release, to repair an install. A
+`weaver` built from a source checkout updates that checkout instead: it pulls
+(fast-forward only, and only with no uncommitted changes) and rebuilds with
+`cargo install`.
 
 ## GGUF models
 

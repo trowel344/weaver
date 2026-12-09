@@ -56,7 +56,15 @@ fn main() {
             .get(1)
             .map(|d| generate_cmd(Path::new(d), &args[2..]).map_err(|e| e.to_string()))
             .unwrap_or_else(usage),
-        _ => usage(),
+        Some("update") | Some("upgrade") => weaver_engine::update::run(&args[1..]),
+        Some("models") | Some("list") | Some("ls") => weaver_engine::chat::models(args[1..].to_vec()),
+        Some("help") => help(),
+        // Anything else is a model's name: `weaver ornith`, `weaver qwen 4b`.
+        Some(_) => {
+            let words = args.iter().take_while(|a| !a.starts_with('-')).count();
+            let query = args[..words].join(" ");
+            weaver_engine::chat::run_named(&query, args[words..].to_vec())
+        }
     };
     if let Err(e) = res {
         eprintln!("weaver: {e}");
@@ -66,17 +74,23 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "usage:\n  \
-         weaver [chat] [OPTIONS]             setup screens, then interactive chat\n  \
-         weaver --prompt TEXT [OPTIONS]      one answer, then exit\n  \
-         weaver serve [OPTIONS]              OpenAI-compatible HTTP endpoint\n  \
-         weaver pull <org/name>              download a model from Hugging Face (packs MoE models)\n  \
-         weaver import FILE.gguf|OLLAMA_MODEL  make a checkpoint from a GGUF, or from Ollama's store\n  \
-         weaver inspect <dir|name>\n  \
-         weaver doctor                       what this machine gives Weaver (paste it into bug reports)\n  \
-         weaver generate <dir|name> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS]\n                    [--dense-payload FILE]   (WEAVER_GPU=1 WEAVER_DENSE_Q4=1 for 4-bit dense)\n\n\
-         chat options: weaver chat --help\n  \
-         serve options: --host ADDR --port N"
+        "weaver {} — run large models on one consumer GPU
+
+  weaver                    pick a model, then chat
+  weaver <name>             chat with the model whose name matches, e.g. weaver ornith 35b
+  weaver models             the models you have, by name
+  weaver pull <org/name>    download a model from Hugging Face, e.g. weaver pull Qwen/Qwen3.5-4B
+  weaver update             update weaver (--check only looks)
+  weaver doctor             what this machine gives weaver; paste it into bug reports
+
+more:
+  weaver serve [OPTIONS]    OpenAI-compatible endpoint (--host, --port) for agents and apps
+  weaver import FILE.gguf   make a GGUF, or an Ollama model by name, runnable
+  weaver --prompt TEXT      one answer, then exit
+  weaver chat --help        every chat option (context, sampling, system prompt, device)
+  weaver inspect <name>     a checkpoint's shape
+  weaver generate <name> [--ids 1,2,3] [--max N] [--temp F] [--paged SLOTS] [--dense-payload FILE]",
+        env!("CARGO_PKG_VERSION")
     );
 }
 

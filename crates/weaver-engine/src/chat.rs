@@ -198,6 +198,27 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     }
 }
 
+/// `weaver <name> [OPTIONS]`: start the model whose name matches, without
+/// the start screen when exactly one does (see `tui::run_named`). Outside a
+/// terminal the name goes to `--model`, which takes a directory or a name.
+pub fn run_named(query: &str, args: Vec<String>) -> Result<(), String> {
+    let opts = parse(&args)?;
+    std::env::set_var("WEAVER_CTX", opts.ctx.to_string());
+    if opts.prompt.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() && !env_flag("WEAVER_NO_TUI") {
+        return tui::run_named(opts, query);
+    }
+    let mut with_model = vec!["--model".to_string(), query.to_string()];
+    with_model.extend(args);
+    run(with_model)
+}
+
+/// `weaver models`: what is installed, by the names `weaver <name>` takes.
+pub fn models(args: Vec<String>) -> Result<(), String> {
+    let opts = parse(&args)?;
+    tui::print_models(&opts);
+    Ok(())
+}
+
 /// `weaver serve`: the OpenAI-compatible endpoint agent harnesses talk to.
 /// Same checkpoint options as the chat loop, plus `--host` and `--port`.
 pub fn serve(args: Vec<String>) -> Result<(), String> {
