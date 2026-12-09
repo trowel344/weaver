@@ -322,12 +322,12 @@ fn model_names_read_as_family_and_variant() {
     assert_eq!(pretty_name("Ornith-1.5-35B-A3B"), ("Ornith 1.5".into(), "35B-A3B".into()));
     assert_eq!(pretty_name("ornith-ai/Ornith-1.5-9B"), ("Ornith 1.5".into(), "9B".into()));
     assert_eq!(pretty_name("Inkling-2-Mini-UD-IQ2_XXS"), ("Inkling 2 Mini".into(), "UD-IQ2_XXS".into()));
-    assert_eq!(pretty_name("Qwen2.5-0.5B"), ("Qwen2.5".into(), "0.5B".into()));
+    assert_eq!(pretty_name("Qwen2.5-0.5B"), ("Qwen 2.5".into(), "0.5B".into()));
     assert_eq!(pretty_name("SmolLM2-135M"), ("SmolLM2".into(), "135M".into()));
     assert_eq!(pretty_name("Ornith-1.5-35B-A3B · IQ4_XS"), ("Ornith 1.5".into(), "35B-A3B · IQ4_XS".into()));
     assert_eq!(pretty_name("inkling2mini"), ("inkling2mini".into(), String::new()));
-    assert_eq!(display_name("Qwen3-30B-A3B"), "Qwen3 · 30B-A3B");
-    assert_eq!(pretty_name("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002"), ("Qwen4".into(), "35B-A3B-GSQ-RCO-IQ3_XXS".into()));
+    assert_eq!(display_name("Qwen3-30B-A3B"), "Qwen 3 · 30B-A3B");
+    assert_eq!(pretty_name("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002"), ("Qwen 4".into(), "35B-A3B-GSQ-RCO-IQ3_XXS".into()));
 }
 
 #[test]
@@ -523,4 +523,19 @@ fn a_gguf_download_is_listed_and_explains_itself() {
     assert!(out.iter().all(|e| !e.gguf), "an imported GGUF is not listed again");
     std::env::remove_var("WEAVER_PULL_DIR");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mouse_reports_become_clicks_and_wheel_turns() {
+    let mut input = Input::new();
+    input.buf.extend_from_slice(b"\x1b[<0;12;22M\x1b[<0;12;22m\x1b[<65;3;4Mx");
+    assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Click, x: 11, y: 21 })));
+    assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Other, x: 11, y: 21 })));
+    assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::WheelDown, x: 2, y: 3 })));
+    assert_eq!(input.next_key(), Some(Key::Char('x')));
+    // Half a report waits for the rest instead of turning into Escape.
+    input.buf.extend_from_slice(b"\x1b[<0;1");
+    assert_eq!(input.next_key(), None);
+    input.buf.extend_from_slice(b"0;5M");
+    assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Click, x: 9, y: 4 })));
 }

@@ -21,9 +21,9 @@ pub(crate) const GRAY: &str = "\x1b[38;2;150;154;160m";
 pub(crate) const FAINT: &str = "\x1b[38;2;92;95;102m";
 pub(crate) const TEXT: &str = "\x1b[38;2;226;228;232m";
 pub(crate) const TEXT_BOLD: &str = "\x1b[1m\x1b[38;2;244;245;247m";
-/// Section labels: bold and dim, so headings separate blocks of content by
-/// weight alone.
-pub(crate) const LABEL: &str = "\x1b[1m\x1b[38;2;110;113;120m";
+/// Section labels and column names: dim, so headings separate blocks of
+/// content by tone alone.
+pub(crate) const LABEL: &str = "\x1b[38;2;110;113;120m";
 /// Code and table rows: a lighter silver, set apart from prose by tone alone.
 pub(crate) const CODE: &str = "\x1b[38;2;188;192;198m";
 /// Emphasis: italic in the prose colour, so it never outshines the text.

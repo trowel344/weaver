@@ -5,7 +5,10 @@ impl Setup {
     pub(crate) fn render(&self, w: usize, h: usize) -> Result<(), String> {
         let pal = Palette::new();
         let mut c = Canvas::new(w, h, pal);
-        if pal.on {
+        self.hits.borrow_mut().clear();
+        // The dot field stays on the import screen; the start screen and the
+        // settings sheet sit on a plain backdrop, so the list reads cleanly.
+        if pal.on && self.importing.is_some() {
             c = c.with_field(Field::new(w, h));
         }
 

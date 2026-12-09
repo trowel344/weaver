@@ -81,16 +81,6 @@ pub(crate) fn params_label(billions: f64) -> String {
     }
 }
 
-pub(crate) fn kind_label(arch: &str) -> String {
-    match arch.strip_prefix("MoE · ") {
-        Some(rest) => {
-            let experts = rest.split_whitespace().next().unwrap_or(rest);
-            format!("MoE {experts}")
-        }
-        None => arch.to_string(),
-    }
-}
-
 pub(crate) fn ctx_label(tokens: usize) -> String {
     // A million-token window is common enough that "1024k" would only invite a
     // second look; the next step up is the clearer label.

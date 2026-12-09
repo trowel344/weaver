@@ -47,10 +47,34 @@ pub(crate) fn pretty_name(name: &str) -> (String, String) {
         let u = t.to_ascii_uppercase();
         u == "UD" || u.starts_with("IQ") || u.starts_with("GGUF") || (u.starts_with('Q') && u[1..].starts_with(|c: char| c.is_ascii_digit()))
     };
-    match parts.iter().position(|t| is_sized(t) || is_quant(t)) {
+    let (family, variant) = match parts.iter().position(|t| is_sized(t) || is_quant(t)) {
         Some(i) if i > 0 => (parts[..i].join(" "), parts[i..].join("-")),
         _ => (name.to_string(), String::new()),
-    }
+    };
+    (spaced_version(&family), variant)
+}
+
+/// `Qwen3` -> `Qwen 3`, `Qwen2.5` -> `Qwen 2.5`: a capitalised word that runs
+/// into its version number. `SmolLM2` (an acronym before the digit) and
+/// lower-case directory names are left as they are.
+fn spaced_version(family: &str) -> String {
+    family
+        .split(' ')
+        .map(|word| {
+            let cut = word.find(|c: char| c.is_ascii_digit());
+            match cut {
+                Some(i) if i >= 2
+                    && word.starts_with(|c: char| c.is_ascii_uppercase())
+                    && word[..i].chars().last().is_some_and(|c| c.is_ascii_lowercase())
+                    && word[i..].chars().all(|c| c.is_ascii_digit() || c == '.') =>
+                {
+                    format!("{} {}", &word[..i], &word[i..])
+                }
+                _ => word.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The name a model goes by on screen and in the chat header.
@@ -73,11 +97,24 @@ fn runs_file() -> PathBuf {
 
 /// The checkpoint a set of options loads, as the key its runs are kept under.
 pub(crate) fn run_key(opts: &Opts) -> Option<PathBuf> {
-    opts.dense.clone().or_else(|| opts.model.clone())
+    opts.dense.clone().or_else(|| opts.model.clone()).map(|p| absolute(&p))
 }
 
 pub(crate) fn entry_key(e: &ModelEntry) -> PathBuf {
     e.packed.as_ref().map(|(d, _)| d.clone()).unwrap_or_else(|| e.path.clone())
+}
+
+/// A path as the runs file keeps it: absolute, links resolved, so a run
+/// started from the repository (`target/ornith35b/dense`) and the start
+/// screen's entry for the same checkpoint agree.
+pub(crate) fn absolute(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// This entry's last run, if one was kept.
+pub(crate) fn last_run(runs: &HashMap<PathBuf, (f64, usize)>, e: &ModelEntry) -> Option<(f64, usize)> {
+    let k = entry_key(e);
+    runs.get(&k).or_else(|| if k.is_relative() { runs.get(&absolute(&k)) } else { None }).copied()
 }
 
 thread_local! {
@@ -103,7 +140,7 @@ pub(crate) fn last_runs() -> HashMap<PathBuf, (f64, usize)> {
     text.lines()
         .filter_map(|l| {
             let mut it = l.split('\t');
-            let p = PathBuf::from(it.next()?);
+            let p = absolute(Path::new(it.next()?));
             let t = it.next()?.parse::<f64>().ok()?;
             let c = it.next().and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
             Some((p, (t, c)))
@@ -131,6 +168,31 @@ pub(crate) fn record_run(key: &Path, tok_s: f64, ctx: usize) {
     if fs::write(&tmp, out).is_ok() {
         let _ = fs::rename(&tmp, &path);
     }
+}
+
+/// Models taken off the list with `h`: one checkpoint path per line.
+fn hidden_file() -> PathBuf {
+    crate::locate::cache_root().join("hidden-models.txt")
+}
+
+pub(crate) fn hidden_keys() -> std::collections::HashSet<PathBuf> {
+    fs::read_to_string(hidden_file())
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(|l| absolute(Path::new(l.trim()))).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_hidden(keys: &std::collections::HashSet<PathBuf>) {
+    let path = hidden_file();
+    if keys.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let mut out: Vec<String> = keys.iter().map(|k| absolute(k).display().to_string()).collect();
+    out.sort();
+    let _ = fs::write(&path, out.join("\n") + "\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -269,30 +331,67 @@ pub(crate) fn display_order(models: &[ModelEntry]) -> Vec<usize> {
     out
 }
 
-/// One row of the model panel: text at columns, or a bar.
+/// How one stretch of a bar is drawn.
+#[derive(Clone, Copy)]
+pub(crate) enum Ink {
+    /// A solid block in this colour.
+    Solid(Rgb),
+    /// The empty track.
+    Track,
+    /// Room held back (the RAM kept free): a hatch over the track.
+    Hatch,
+}
+
+/// One row of the model panel: text at columns, a bar, or a dashed outline.
 #[derive(Default)]
 pub(crate) struct PanelLine {
-    pub(crate) segs: Vec<(usize, &'static str, String)>,
-    pub(crate) bar: Option<(u64, Vec<(u64, Rgb)>)>,
+    pub(crate) segs: Vec<(usize, String, String)>,
+    pub(crate) bar: Option<(u64, Vec<(u64, Ink)>)>,
+    pub(crate) dashed: bool,
 }
 
 impl PanelLine {
-    fn text(segs: Vec<(usize, &'static str, String)>) -> PanelLine {
-        PanelLine { segs, bar: None }
+    fn text(segs: Vec<(usize, &str, String)>) -> PanelLine {
+        PanelLine { segs: segs.into_iter().map(|(x, c, t)| (x, c.to_string(), t)).collect(), ..Default::default() }
     }
-    fn bar(total: u64, segs: Vec<(u64, Rgb)>) -> PanelLine {
-        PanelLine { segs: Vec::new(), bar: Some((total, segs)) }
+    fn bar(total: u64, segs: Vec<(u64, Ink)>) -> PanelLine {
+        PanelLine { bar: Some((total, segs)), ..Default::default() }
+    }
+    /// `left` at the start, `right` flush with the end of `w`.
+    fn split(w: usize, left: (&str, &str), right: (&str, String)) -> PanelLine {
+        let rx = w.saturating_sub(width(&right.1));
+        PanelLine::text(vec![(0, left.0, left.1.to_string()), (rx, right.0, right.1)])
+    }
+    /// A legend: `▪ label` pairs, each square in its segment's colour.
+    fn legend(items: &[(Option<Rgb>, String)], w: usize) -> PanelLine {
+        let mut segs = Vec::new();
+        let mut x = 0;
+        for (ink, text) in items {
+            if x + width(text) + 2 > w {
+                break;
+            }
+            if let Some(ink) = ink {
+                segs.push((x, motion::fg(*ink), "▪".to_string()));
+                x += 2;
+            }
+            segs.push((x, FAINT.to_string(), text.clone()));
+            x += width(text) + 2;
+        }
+        PanelLine { segs, ..Default::default() }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Row {
     Heading(Group),
     Gap,
+    /// Air between two models when the list has room for it; it also carries
+    /// the half-row edges of the selection.
+    Spacer,
     Model(usize),
 }
 
-fn list_rows(models: &[ModelEntry]) -> Vec<Row> {
+fn list_rows(models: &[ModelEntry], spaced: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut last: Option<Group> = None;
     for i in display_order(models) {
@@ -306,14 +405,22 @@ fn list_rows(models: &[ModelEntry]) -> Vec<Row> {
             }
             last = Some(g);
         }
+        if spaced {
+            rows.push(Row::Spacer);
+        }
         rows.push(Row::Model(i));
+    }
+    if spaced {
+        rows.push(Row::Spacer);
     }
     rows
 }
 
-const INK_WEIGHTS: Rgb = (214, 216, 220);
-const INK_KV: Rgb = (150, 154, 162);
-const INK_RAM: Rgb = (104, 108, 116);
+const INK_DENSE: Rgb = (214, 216, 220);
+const INK_KV: Rgb = (154, 158, 166);
+const INK_HOT: Rgb = (110, 114, 122);
+const INK_RAM: Rgb = (74, 77, 84);
+const TRACK_RGB: Rgb = (30, 31, 35);
 
 /// Write `text` at column `x` of a row, in `code`.
 fn put(row: &mut PaneRow, x: usize, code: &str, text: &str) {
@@ -321,55 +428,79 @@ fn put(row: &mut PaneRow, x: usize, code: &str, text: &str) {
     row.t(code, text);
 }
 
-/// A bar of `w` cells: each segment `(bytes, ink)` takes its share of `total`,
-/// the rest is a thin track.
-fn bar(row: &mut PaneRow, w: usize, total: u64, segs: &[(u64, Rgb)]) {
+/// A bar of `w` cells from the row's current column: each segment takes its
+/// share of `total`, solid segments are set apart by a one-cell gap in the
+/// panel's fill, and whatever is left is track. Drawn with background colour,
+/// so the blocks have no seams between cells.
+fn bar(row: &mut PaneRow, w: usize, total: u64, segs: &[(u64, Ink)]) {
     if w == 0 || total == 0 {
         return;
     }
+    let x0 = row.width();
+    let end = x0 + w;
+    let colour = row.colour();
     let mut used = 0usize;
-    for (i, (b, ink)) in segs.iter().enumerate() {
-        if *b == 0 {
-            continue;
-        }
-        let mut cells = ((*b as f64 / total as f64) * w as f64).round() as usize;
-        cells = cells.max(1).min(w - used);
-        if cells == 0 {
+    let live: Vec<(u64, Ink)> = segs.iter().copied().filter(|s| s.0 > 0).collect();
+    for (k, (b, ink)) in live.iter().enumerate() {
+        if used >= w {
             break;
         }
-        // A one-cell gap between segments keeps them apart without colour.
-        let gap = if i + 1 < segs.len() && cells > 2 && segs[i + 1..].iter().any(|s| s.0 > 0) { 1 } else { 0 };
-        row.t(&motion::fg(*ink), &"█".repeat(cells - gap));
+        let cells = (((*b as f64 / total as f64) * w as f64).round() as usize).max(1).min(w - used);
+        let next_solid = matches!(live.get(k + 1), Some((_, Ink::Solid(_))));
+        let gap = usize::from(matches!(ink, Ink::Solid(_)) && next_solid && cells > 1 && used + cells < w);
+        let to = x0 + used + cells - gap;
+        match ink {
+            Ink::Solid(c) if colour => {
+                row.set_bg(&motion::bg(*c));
+                row.pad(to);
+            }
+            Ink::Solid(c) => row.t(&motion::fg(*c), &"█".repeat(cells - gap)),
+            Ink::Track => {
+                row.set_bg(&motion::bg(TRACK_RGB));
+                row.pad(to);
+            }
+            Ink::Hatch => {
+                row.set_bg(&motion::bg(TRACK_RGB));
+                row.t(&motion::fg((58, 60, 66)), &"╱".repeat(cells - gap));
+            }
+        }
+        row.set_bg(PANEL);
         if gap == 1 {
-            row.t(BORDER, " ");
+            row.pad(to + 1);
         }
         used += cells;
     }
     if used < w {
-        row.t(BORDER, &"─".repeat(w - used));
+        if colour {
+            row.set_bg(&motion::bg(TRACK_RGB));
+            row.pad(end);
+        } else {
+            row.t(BORDER, &"─".repeat(w - used));
+        }
     }
+    row.set_bg(PANEL);
 }
 
 fn gb(b: u64) -> String {
     format!("{:.1}", b as f64 / (1u64 << 30) as f64)
 }
 
-/// The machine, for the header: GPU and its memory, RAM, free disk where the
-/// models live.
-fn machine_line(cuda: bool) -> String {
+/// The machine, for the header: `(label, value)` for the GPU and its memory,
+/// RAM, and free disk where the models live.
+fn machine_parts(cuda: bool) -> Vec<(String, String)> {
     let m = machine();
     let mut parts = Vec::new();
     if cuda {
         match (&m.gpu, m.vram) {
-            (Some(name), Some(v)) => parts.push(format!("{}  {} GB", short_gpu(name), gb_round(v))),
-            (None, Some(v)) => parts.push(format!("GPU  {} GB", gb_round(v))),
-            _ => parts.push("GPU".into()),
+            (Some(name), Some(v)) => parts.push((short_gpu(name), format!("{} GB", gb_round(v)))),
+            (None, Some(v)) => parts.push(("GPU".into(), format!("{} GB", gb_round(v)))),
+            _ => parts.push(("GPU".into(), String::new())),
         }
     } else {
-        parts.push("CPU only".into());
+        parts.push(("CPU only".into(), String::new()));
     }
     if let Some(r) = m.ram {
-        parts.push(format!("RAM  {} GB", gb_round(r)));
+        parts.push(("RAM".into(), format!("{} GB", gb_round(r))));
     }
     let lib = crate::gguf_import::library_dir();
     let at = lib.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf).unwrap_or_default();
@@ -377,12 +508,11 @@ fn machine_line(cuda: bool) -> String {
         let kind = match crate::doctor::media(&at) {
             Some("NVMe SSD") => "NVMe",
             Some("SSD") => "SSD",
-            Some(_) => "disk",
-            None => "disk",
+            _ => "disk",
         };
-        parts.push(format!("{kind}  {} GB free", gb_round(free)));
+        parts.push((kind.into(), format!("{} GB free", gb_round(free))));
     }
-    parts.join("    ")
+    parts
 }
 
 fn gb_round(b: u64) -> String {
@@ -391,60 +521,144 @@ fn gb_round(b: u64) -> String {
 }
 
 fn short_gpu(name: &str) -> String {
-    name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_string()
+    let n = name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ");
+    n.strip_suffix(" GPU").unwrap_or(n).to_string()
 }
 
 pub(crate) fn speed_label(tok_s: f64) -> String {
-    if tok_s >= 100.0 { format!("{tok_s:.0} tok/s") } else { format!("{tok_s:.0} tok/s") }
+    format!("{tok_s:.0} tok/s")
+}
+
+/// The bytes of a mixture of experts that are not experts (attention, norms,
+/// the token table), where the checkpoint keeps them apart: a packed model's
+/// solved 4-bit payload, or Inkling's directory beside its `-nat.bin`.
+/// Measured once per path; `None` where it is not known.
+fn dense_part(e: &ModelEntry, info: &ModelInfo) -> Option<u64> {
+    thread_local! {
+        static SEEN: RefCell<HashMap<PathBuf, Option<u64>>> = RefCell::new(HashMap::new());
+    }
+    let key = entry_key(e);
+    if let Some(v) = SEEN.with(|s| s.borrow().get(&key).copied()) {
+        return v;
+    }
+    let v = if let Some((dense, _)) = &e.packed {
+        // The dense half goes to the card at 4 bits: its solved payload is
+        // what sits there. Without one the size on the card is not known yet.
+        fs::metadata(dense.join("dense_payload.wvq4")).map(|m| m.len()).ok().filter(|b| *b > 0 && *b < info.bytes)
+    } else {
+        let name = e.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let nat = fs::metadata(e.path.with_file_name(format!("{name}-nat.bin"))).map(|m| m.len()).unwrap_or(0);
+        (nat > 0 && nat < info.bytes).then(|| info.bytes - nat)
+    };
+    SEEN.with(|s| s.borrow_mut().insert(key, v));
+    v
+}
+
+/// `MoE · 256 experts · hybrid SSM` and `GQA + GatedDeltaNet` as words.
+fn describe(info: &ModelInfo) -> (String, String) {
+    let first = match info.arch.strip_prefix("MoE · ") {
+        Some(rest) => {
+            let n = rest.split_whitespace().next().unwrap_or("?");
+            if info.active > 0 {
+                format!("mixture of experts  ·  {n} experts, {} active", info.active)
+            } else {
+                format!("mixture of experts  ·  {n} experts")
+            }
+        }
+        None => format!("dense  ·  {} parameters", params_label(params_billions(info))),
+    };
+    let attn = if info.attention.contains("GatedDeltaNet") || info.arch.contains("hybrid SSM") {
+        "hybrid attention"
+    } else if info.attention.contains("sliding") {
+        "sliding-window attention"
+    } else if info.attention.starts_with("MLA") {
+        "latent attention"
+    } else {
+        "grouped-query attention"
+    };
+    (first, format!("{attn}  ·  {}", if info.instruct { "chat" } else { "base, no chat template" }))
 }
 
 impl Setup {
+    /// The selection's fill, with its key-press pulse.
+    fn sel_rgb(&self) -> Rgb {
+        mix(mix(RAISED_RGB, (74, 77, 84), self.thump.level()), (92, 95, 102), self.press.level())
+    }
+
     /// The start screen.
     pub(crate) fn render_home(&self, c: &mut Canvas, w: usize, h: usize) {
-        let content_w = w.saturating_sub(8).min(150);
+        // With the panel, the list is only names and sizes, so it stays
+        // narrow and sits beside the panel as one block in the middle of the
+        // window; the panel carries where the selected model runs and how fast.
+        let room = w.saturating_sub(8).min(150);
+        let panel_w = if room >= 96 { (room * 42 / 100).clamp(44, 54) } else { 0 };
+        let gap = if panel_w > 0 { 6 } else { 0 };
+        let list_w = if panel_w > 0 { (room - panel_w - gap).min(56) } else { room };
+        let content_w = list_w + gap + panel_w;
         let x0 = w.saturating_sub(content_w) / 2;
-        let panel_w = if content_w >= 104 { (content_w * 36 / 100).clamp(42, 54) } else { 0 };
-        let gap = if panel_w > 0 { 4 } else { 0 };
-        let list_w = content_w - panel_w - gap;
         let px = x0 + list_w + gap;
         let top = 3usize;
         let bottom = h.saturating_sub(4); // last content row
         let sel = self.model_sel;
 
-        // Header: the name and build on the left, the machine on the right.
+        // Header: the name and build on the left, the machine on the right,
+        // labels quiet and values bright.
         {
-            let right = machine_line(self.cuda);
+            let parts = machine_parts(self.cuda);
+            let text_w: usize = parts.iter().map(|(k, v)| width(k) + 1 + width(v)).sum::<usize>() + 4 * parts.len().saturating_sub(1);
             let mut row = PaneRow::at(c, 1, x0, BACKDROP);
             row.t(ACCENT_BOLD, "weaver");
             row.t(FAINT, &format!("   {}", env!("CARGO_PKG_VERSION")));
-            let rx = (x0 + content_w).saturating_sub(width(&right));
+            let rx = (x0 + content_w).saturating_sub(text_w);
             if rx > row.width() + 2 {
-                put(&mut row, rx, GRAY, &right);
+                row.pad(rx);
+                for (k, (label, value)) in parts.iter().enumerate() {
+                    if k > 0 {
+                        row.t(FAINT, "    ");
+                    }
+                    row.t(GRAY, label);
+                    if !value.is_empty() {
+                        row.t(TEXT, &format!(" {value}"));
+                    }
+                }
             }
         }
 
         // Columns: mark, name, size, where it runs, last run.
-        let show_last = list_w >= 78;
-        let show_runs = list_w >= 60;
+        // Beside the panel the list is names and sizes; alone, it keeps the
+        // columns the panel would have shown.
+        let show_last = panel_w == 0 && list_w >= 60;
+        let show_runs = panel_w == 0 && list_w >= 50;
         let last_w = if show_last { 10 } else { 0 };
         let runs_w = if show_runs { 18 } else { 0 };
         let size_w = 9;
-        let name_w = list_w.saturating_sub(2 + size_w + runs_w + last_w + 2);
+        let name_w = list_w.saturating_sub(2 + size_w + runs_w + last_w + 1);
         let col_size = x0 + 2 + name_w + 1;
         let col_runs = col_size + size_w;
         let col_last_end = x0 + list_w;
 
         let ctx = self.opts.ctx;
         let runs = &self.runs;
-        let rows = list_rows(&self.models);
-        // Keep the selection in view.
+        // Rows below the header and its rule. Models keep a row of air between
+        // them, and a list longer than the window scrolls with the selection
+        // rather than packing tight; only a very short window packs them.
         let avail = bottom.saturating_sub(top + 2) + 1;
-        let sel_row = rows.iter().position(|r| matches!(r, Row::Model(i) if *i == sel)).unwrap_or(0);
+        let rows = list_rows(&self.models, avail >= 12);
+        let sel_row = rows.iter().position(|r| *r == Row::Model(sel)).unwrap_or(0);
         let start = if rows.len() <= avail { 0 } else { sel_row.saturating_sub(avail / 2).min(rows.len() - avail) };
-
+        // Where rows are cut off, the edge row says how many models are past it.
+        let models_in = |r: &[Row]| r.iter().filter(|r| matches!(r, Row::Model(_))).count();
+        let above = if start > 0 { models_in(&rows[..=start.min(rows.len() - 1)]) } else { 0 };
+        let end = (start + avail).min(rows.len());
+        // The "more" line keeps a row of air above it: the last two rows go.
+        let below = if end < rows.len() { models_in(&rows[end.saturating_sub(2)..]) } else { 0 };
+        let sel_fill = self.sel_rgb();
+        // Each model's place in the list, for how far it is from the selection.
+        let order_pos: HashMap<usize, usize> = display_order(&self.models).into_iter().enumerate().map(|(k, i)| (i, k)).collect();
 
         // Draw the list and the panel row by row, left first.
-        let panel = self.panel_lines(panel_w.saturating_sub(4), ctx);
+        let pad = 3;
+        let panel = self.panel_lines(panel_w.saturating_sub(2 * pad), ctx);
         for y in top..=bottom.min(h.saturating_sub(1)) {
             let mut row = PaneRow::at(c, y, x0, BACKDROP);
             let li = y - top;
@@ -457,13 +671,37 @@ impl Setup {
                 if show_last {
                     put(&mut row, col_last_end - 8, LABEL, "LAST RUN");
                 }
-            } else if li >= 2 {
-                if let Some(r) = rows.get(start + li - 2) {
-                    match *r {
-                        Row::Gap => {}
-                        Row::Heading(g) => put(&mut row, x0 + 2, FAINT, &fit(g.title(), list_w.saturating_sub(2))),
-                        Row::Model(i) => self.model_row(&mut row, i, x0, list_w, name_w, col_size, col_runs, col_last_end, show_runs, show_last, runs, ctx),
+            } else if li == 1 {
+                row.t(BORDER, &"─".repeat(list_w));
+            } else if li == 2 && above > 0 {
+                put(&mut row, x0 + 2, FAINT, &format!("↑ {above} more"));
+            } else if li + 1 == avail + 2 && below > 0 {
+                put(&mut row, x0 + 2, FAINT, &format!("↓ {below} more"));
+            } else if li == avail && below > 0 {
+                // Air above the "more" line.
+            } else if let Some(k) = (start + li).checked_sub(2) {
+                match rows.get(k).copied() {
+                    Some(Row::Heading(g)) => put(&mut row, x0, LABEL, &fit(g.title(), list_w)),
+                    Some(Row::Model(i)) => {
+                        let d = order_pos.get(&i).zip(order_pos.get(&sel)).map(|(a, b)| a.abs_diff(*b)).unwrap_or(0);
+                        let fade = 0.7 * (d as f64 / 4.0).min(1.0).powf(0.8);
+                        self.model_row(&mut row, i, x0, list_w, name_w, col_size, col_runs, col_last_end, show_runs, show_last, runs, ctx, fade);
+                        self.hits.borrow_mut().push(Hit { y, x0, x1: x0 + list_w, act: Act::Model(i) });
                     }
+                    Some(Row::Spacer) => {
+                        // The selection's soft top and bottom edges.
+                        let half = if rows.get(k + 1) == Some(&Row::Model(sel)) {
+                            Some("▄")
+                        } else if k > 0 && rows.get(k - 1) == Some(&Row::Model(sel)) {
+                            Some("▀")
+                        } else {
+                            None
+                        };
+                        if let Some(half) = half.filter(|_| row.colour()) {
+                            row.t(&motion::fg(sel_fill), &half.repeat(list_w));
+                        }
+                    }
+                    Some(Row::Gap) | None => {}
                 }
             }
             row.pad(x0 + list_w);
@@ -472,14 +710,16 @@ impl Setup {
                 row.set_bg(BACKDROP);
                 row.pad(px);
                 row.set_bg(PANEL);
-                let pi = y - top;
-                row.pad(px + 2);
-                if let Some(line) = panel.get(pi) {
+                row.pad(px + pad);
+                if let Some(line) = panel.get(y - top) {
                     for (dx, code, text) in &line.segs {
-                        put(&mut row, px + 2 + dx, code, text);
+                        put(&mut row, px + pad + dx, code, text);
                     }
                     if let Some((total, segs)) = &line.bar {
-                        bar(&mut row, panel_w.saturating_sub(4), *total, segs);
+                        bar(&mut row, panel_w.saturating_sub(2 * pad), *total, segs);
+                    }
+                    if line.dashed {
+                        row.t(&motion::fg((58, 60, 66)), &"╌".repeat(panel_w.saturating_sub(2 * pad)));
                     }
                 }
                 row.pad(px + panel_w);
@@ -492,19 +732,22 @@ impl Setup {
             let mut row = PaneRow::at(c, h.saturating_sub(3), x0, BACKDROP);
             row.t(if *err { RED } else { GRAY }, &fit(msg, content_w));
         }
-        let keys: &[(&str, &str)] = &[("↑↓", "choose"), ("↵", "start"), ("s", "settings"), ("o", "open a folder"), ("r", "rescan")];
-        let mut row = PaneRow::at(c, h.saturating_sub(2), x0, BACKDROP);
-        for (k, v) in keys {
-            row.t(TEXT, k);
-            row.t(FAINT, &format!(" {v}    "));
-        }
-        let q = "q quit";
-        let qx = (x0 + content_w).saturating_sub(width(q));
-        if qx > row.width() {
-            row.pad(qx);
-            row.t(TEXT, "q");
-            row.t(FAINT, " quit");
-        }
+        key_hints(
+            c,
+            &mut self.hits.borrow_mut(),
+            h.saturating_sub(2),
+            x0,
+            content_w,
+            &[
+                ("↑↓", "choose", Key::Up),
+                ("↵", "start", Key::Enter),
+                ("s", "settings", Key::Char('s')),
+                ("o", "open a folder", Key::Char('o')),
+                ("r", "rescan", Key::Char('r')),
+                ("h", "hide", Key::Char('h')),
+                ("q", "quit", Key::Char('q')),
+            ],
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -522,11 +765,14 @@ impl Setup {
         show_last: bool,
         runs: &HashMap<PathBuf, (f64, usize)>,
         ctx: usize,
+        fade: f64,
     ) {
+        // Rows further from the selection recede toward the backdrop.
+        let ink = |style: &str| tint(style, BACKDROP_RGB, fade);
         let e = &self.models[i];
         let selected = i == self.model_sel;
         let bg = if selected {
-            motion::bg(mix(mix(RAISED_RGB, (74, 77, 84), self.thump.level()), (92, 95, 102), self.press.level()))
+            motion::bg(self.sel_rgb())
         } else if self.trail_from == Some(i) && self.trail.active() {
             motion::bg(mix(BACKDROP_RGB, RAISED_RGB, self.trail.level()))
         } else {
@@ -538,46 +784,47 @@ impl Setup {
         }
         row.pad(x0 + 2);
         if e.custom {
-            row.t(if selected { TEXT_BOLD } else { GRAY }, "+ open a folder…");
+            row.t(&ink(if selected { TEXT_BOLD } else { FAINT }), "+ open a folder…");
             row.pad(x0 + list_w);
             row.set_bg(BACKDROP);
             return;
         }
         let (fam, var) = pretty_name(&e.name);
         let fam_w = width(&fam).min(name_w);
-        row.t(if selected { TEXT_BOLD } else { TEXT }, &fit(&fam, name_w));
-        if !var.is_empty() && fam_w + 2 < name_w {
-            row.t(FAINT, "  ");
-            row.t(if selected { GRAY } else { FAINT }, &fit(&var, name_w - fam_w - 2));
+        let base = group_of(e) != Group::Chat;
+        row.t(&ink(if selected { TEXT_BOLD } else if base { GRAY } else { TEXT }), &fit(&fam, name_w));
+        if !var.is_empty() && fam_w + 1 < name_w {
+            row.t(FAINT, " ");
+            row.t(&ink(if selected { GRAY } else { FAINT }), &fit(&var, name_w - fam_w - 1));
         }
         match &e.info {
             Ok(info) => {
-                put(row, col_size, GRAY, &human_bytes(info.bytes));
+                put(row, col_size, &ink(GRAY), &human_bytes(info.bytes));
                 if show_runs {
                     let text = if e.gguf || e.import_name.is_some() {
                         "import first".to_string()
                     } else {
                         plan_for(e, info, ctx.min(info.max_ctx.unwrap_or(ctx)), self.cuda, self.ram_cache).runs_on().to_string()
                     };
-                    put(row, col_runs, GRAY, &text);
+                    put(row, col_runs, &ink(GRAY), &text);
                 }
             }
             Err(_) => {
                 if let Some(m) = fs::metadata(&e.path).ok().filter(|m| m.is_file()) {
-                    put(row, col_size, GRAY, &human_bytes(m.len()));
+                    put(row, col_size, &ink(GRAY), &human_bytes(m.len()));
                 }
                 if show_runs {
                     let why = if e.gguf || e.import_name.is_some() { "import first" } else { "see details" };
-                    put(row, col_runs, FAINT, why);
+                    put(row, col_runs, &ink(FAINT), why);
                 }
             }
         }
         if show_last {
-            let (text, ink) = match runs.get(&entry_key(e)) {
-                Some((t, _)) => (speed_label(*t), if selected { TEXT_BOLD } else { TEXT }),
+            let (text, style) = match last_run(runs, e) {
+                Some((t, _)) => (speed_label(t), if selected { TEXT_BOLD } else { TEXT }),
                 None => ("—".to_string(), FAINT),
             };
-            put(row, col_last_end.saturating_sub(width(&text)), ink, &text);
+            put(row, col_last_end.saturating_sub(width(&text)), &ink(style), &text);
         }
         row.pad(x0 + list_w);
         row.set_bg(BACKDROP);
@@ -600,11 +847,7 @@ impl Setup {
             }
             return out;
         }
-        let (fam, var) = pretty_name(&e.name);
-        out.push(PanelLine::text(vec![(0, TEXT_BOLD, fit(&fam, w))]));
-        if !var.is_empty() {
-            out.push(PanelLine::text(vec![(0, GRAY, fit(&var, w))]));
-        }
+        out.push(PanelLine::text(vec![(0, TEXT_BOLD, fit(&display_name(&e.name), w))]));
         let info = match &e.info {
             Ok(i) => i,
             Err(why) => {
@@ -619,9 +862,14 @@ impl Setup {
             }
         };
         let moe = info.arch.starts_with("MoE");
-        out.push(PanelLine::text(vec![(0, FAINT, fit(&format!("{} parameters  ·  {}", params_label(params_billions(info)), kind_label(&info.arch)), w))]));
-        out.push(PanelLine::text(vec![(0, FAINT, fit(&format!("{} attention  ·  {}", info.attention, if info.instruct { "chat" } else { "base" }), w))]));
-        out.push(PanelLine::text(vec![(0, FAINT, fit(&format!("{} layers  ·  {} wide  ·  {} heads", info.layers, with_commas(info.hidden), info.heads), w))]));
+        let (mut what, how) = describe(info);
+        // Too wide for the panel: the counts say it on their own.
+        if width(&what) > w {
+            what = what.replacen("mixture of experts  ·  ", "", 1);
+        }
+        for l in wrap(&what, w).into_iter().chain(wrap(&how, w)) {
+            out.push(PanelLine::text(vec![(0, GRAY, l)]));
+        }
         out.push(blank());
 
         if e.gguf || e.import_name.is_some() {
@@ -636,41 +884,71 @@ impl Setup {
         let grow = self.spring_in().clamp(0.0, 1.0);
         let g = |b: u64| (b as f64 * grow) as u64;
         out.push(PanelLine::text(vec![(0, LABEL, "WHERE IT WILL LIVE".into())]));
+        out.push(blank());
         if !p.cpu {
             let used = p.card_weights + p.card_kv;
-            out.push(PanelLine::text(vec![(0, TEXT, "card".into()), (w.saturating_sub(width(&format!("{} of {} GB", gb(used), gb(p.vram)))), GRAY, format!("{} of {} GB", gb(used), gb(p.vram)))]));
-            out.push(PanelLine::bar(p.vram, vec![(g(p.card_weights), INK_WEIGHTS), (g(p.card_kv), INK_KV)]));
-            out.push(PanelLine::text(vec![(0, FAINT, fit(&format!("▪ {} {}   ▪ kv {}", if moe { "weights + hot experts" } else { "weights" }, gb(p.card_weights), gb(p.card_kv)), w))]));
+            out.push(PanelLine::split(w, (TEXT, "card"), (GRAY, format!("{} of {} GB", gb(used), gb(p.vram)))));
+            let dense = if moe { dense_part(e, info).map(|d| d.min(p.card_weights)) } else { None };
+            let (segs, legend) = match dense {
+                Some(d) => (
+                    vec![(g(d), Ink::Solid(INK_DENSE)), (g(p.card_kv), Ink::Solid(INK_KV)), (g(p.card_weights - d), Ink::Solid(INK_HOT))],
+                    vec![
+                        (Some(INK_DENSE), format!("dense {}", gb(d))),
+                        (Some(INK_KV), format!("kv {}", gb(p.card_kv))),
+                        (Some(INK_HOT), format!("experts {}", gb(p.card_weights - d))),
+                    ],
+                ),
+                None => (
+                    vec![(g(p.card_weights), Ink::Solid(INK_DENSE)), (g(p.card_kv), Ink::Solid(INK_KV))],
+                    vec![
+                        (Some(INK_DENSE), format!("{} {}", if moe { "weights + hot experts" } else { "weights" }, gb(p.card_weights))),
+                        (Some(INK_KV), format!("kv {}", gb(p.card_kv))),
+                    ],
+                ),
+            };
+            out.push(PanelLine::bar(p.vram, segs));
+            out.push(PanelLine::legend(&legend, w));
             out.push(blank());
         }
+        let held = crate::budget::RAM_TIER_HEADROOM;
         let ram_note = if p.cpu {
-            format!("{} of {} GB", gb(info.bytes.min(p.ram)), gb(p.ram))
+            format!("{} of {} GB", gb(info.bytes.min(p.ram)), gb_round(p.ram))
         } else if p.ram_cache > 0 {
-            format!("{} GB cache  ·  3 GB kept free", gb(p.ram_cache))
+            format!("{} of {} GB  ·  {} GB kept free", gb(p.ram_cache), gb_round(p.ram), gb_round(held))
         } else if moe && !self.ram_cache {
             "cache off (settings)".to_string()
         } else {
             "not needed".to_string()
         };
-        out.push(PanelLine::text(vec![(0, TEXT, "RAM".into()), (w.saturating_sub(width(&ram_note)), GRAY, ram_note)]));
-        out.push(PanelLine::bar(p.ram.max(1), if p.cpu { vec![(g(info.bytes.min(p.ram)), INK_RAM)] } else { vec![(g(p.ram_cache), INK_RAM)] }));
-        if p.ram_cache > 0 && !p.cpu {
-            out.push(PanelLine::text(vec![(0, FAINT, fit(if self.cpu_experts { "▪ warm experts, computed on the CPU" } else { "▪ warm experts, copied to the card" }, w))]));
+        out.push(PanelLine::split(w, (TEXT, "RAM"), (GRAY, ram_note)));
+        let ram_total = p.ram.max(1);
+        if p.cpu {
+            out.push(PanelLine::bar(ram_total, vec![(g(info.bytes.min(p.ram)), Ink::Solid(INK_HOT))]));
+        } else if p.ram_cache > 0 {
+            let rest = ram_total.saturating_sub(p.ram_cache + held);
+            out.push(PanelLine::bar(ram_total, vec![(g(p.ram_cache), Ink::Solid(INK_RAM)), (rest, Ink::Track), (held, Ink::Hatch)]));
+            let how = if self.cpu_experts { "computed on the CPU" } else { "copied to the card" };
+            out.push(PanelLine::legend(&[(Some(INK_RAM), format!("warm experts {}", gb(p.ram_cache))), (None, how.to_string())], w));
         }
         out.push(blank());
-        let ssd_note = if p.ssd > 0 { format!("{} GB read on demand", gb(p.ssd)) } else { "nothing streamed".to_string() };
-        out.push(PanelLine::text(vec![(0, TEXT, "SSD".into()), (w.saturating_sub(width(&ssd_note)), GRAY, ssd_note)]));
+        let ssd_note = if p.ssd > 0 { format!("{} GB, read on demand", gb(p.ssd)) } else { "nothing read while it runs".to_string() };
+        out.push(PanelLine::split(w, (TEXT, "SSD"), (GRAY, ssd_note)));
+        if p.ssd > 0 {
+            out.push(PanelLine { dashed: true, ..Default::default() });
+        }
         out.push(blank());
         out.push(blank());
 
-        let fact = |k: &str, v: String| PanelLine::text(vec![(0usize, FAINT, k.to_string()), (12usize, TEXT, fit(&v, w.saturating_sub(12)))]);
+        let vx = 12;
+        let fact = |k: &str, v: String| PanelLine::text(vec![(0usize, GRAY, k.to_string()), (vx, TEXT, fit(&v, w.saturating_sub(vx)))]);
         let max = info.max_ctx.map(ctx_label).unwrap_or_else(|| "?".into());
-        out.push(fact("context", format!("{} of up to {max}", ctx_label(ctx))));
-        out.push(fact("on disk", human_bytes(info.bytes)));
-        if let Some((t, c)) = self.runs.get(&entry_key(e)) {
-            let at = if *c > 0 { format!(" at {} context", ctx_label(*c)) } else { String::new() };
-            out.push(fact("last run", format!("{}{at}", speed_label(*t))));
-        }
+        out.push(fact("context", format!("{} of {max}", ctx_label(ctx))));
+        let speed = match last_run(&self.runs, e) {
+            Some((t, c)) if c > 0 => format!("{} at {} context", speed_label(t), ctx_label(c)),
+            Some((t, _)) => speed_label(t),
+            None => "not run here yet".to_string(),
+        };
+        out.push(fact("last run", speed));
         out
     }
 
@@ -724,6 +1002,19 @@ impl Setup {
                     row.pad(x + sw - 1);
                     row.set_bg(PANEL);
                 });
+                // The row selects; the value's halves step it down and up
+                // when it has `◂ ▸`, and act like Enter when it does not.
+                let vw = width(value);
+                let vx = (x + sw).saturating_sub(3 + vw);
+                let mut hits = self.hits.borrow_mut();
+                hits.push(Hit { y, x0: x, x1: x + sw, act: Act::Setting(idx, 0) });
+                if value.starts_with('◂') {
+                    hits.push(Hit { y, x0: vx.saturating_sub(2), x1: vx + vw / 2, act: Act::Setting(idx, -1) });
+                    hits.push(Hit { y, x0: vx + vw / 2, x1: x + sw, act: Act::Setting(idx, 1) });
+                } else if !editing {
+                    hits.push(Hit { y, x0: vx.saturating_sub(2), x1: x + sw, act: Act::Setting(idx, 2) });
+                }
+                drop(hits);
                 y += 1;
                 idx += 1;
             }
@@ -734,18 +1025,14 @@ impl Setup {
             let mut row = PaneRow::at(c, h.saturating_sub(3), x, BACKDROP);
             row.t(if *err { RED } else { GRAY }, &fit(msg, sw));
         }
-        let mut row = PaneRow::at(c, h.saturating_sub(2), x, BACKDROP);
-        for (k, v) in [("↑↓", "choose"), ("←→", "change"), ("↵", "edit")] {
-            row.t(TEXT, k);
-            row.t(FAINT, &format!(" {v}    "));
-        }
-        let q = "esc done";
-        let qx = (x + sw).saturating_sub(width(q));
-        if qx > row.width() {
-            row.pad(qx);
-            row.t(TEXT, "esc");
-            row.t(FAINT, " done");
-        }
+        key_hints(
+            c,
+            &mut self.hits.borrow_mut(),
+            h.saturating_sub(2),
+            x,
+            sw,
+            &[("↑↓", "choose", Key::Up), ("←→", "change", Key::Up), ("↵", "edit", Key::Enter), ("esc", "done", Key::Esc)],
+        );
     }
 
     /// The sheet's groups: `(title, [(name, note, value)])`, in the order
@@ -824,6 +1111,93 @@ fn fill_sheet(c: &mut Canvas, r: Rect) {
         let mut row = PaneRow::at(c, y, r.x, PANEL);
         row.pad(r.x + r.w);
         row.set_bg(BACKDROP);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clicks
+// ---------------------------------------------------------------------------
+
+/// What a click on a stretch of the screen does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Act {
+    /// Select this model; a click on the selected one starts it.
+    Model(usize),
+    /// Select this setting; `-1` / `1` also step it (the `◂` and `▸` halves of
+    /// its value), `2` (a value with no steps) acts like Enter, and `0` (the
+    /// rest of the row) acts like Enter on a row already selected.
+    Setting(usize, i8),
+    /// The same as pressing this key (the key hints along the bottom).
+    Press(Key),
+}
+
+/// A clickable stretch: row `y`, columns `x0..x1`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hit {
+    pub(crate) y: usize,
+    pub(crate) x0: usize,
+    pub(crate) x1: usize,
+    pub(crate) act: Act,
+}
+
+/// Key hints along the bottom, each one clickable: `(key, what, press)`.
+/// The last item sits flush right.
+fn key_hints(c: &mut Canvas, hits: &mut Vec<Hit>, y: usize, x0: usize, w: usize, items: &[(&str, &str, Key)]) {
+    let Some(((lk, lv, lkey), rest)) = items.split_last() else { return };
+    let mut row = PaneRow::at(c, y, x0, BACKDROP);
+    for (k, v, key) in rest {
+        let at = row.width();
+        row.t(TEXT, k);
+        row.t(FAINT, &format!(" {v}    "));
+        // Arrows are a hint, not a button.
+        if !matches!(key, Key::Up | Key::Down) {
+            hits.push(Hit { y, x0: at.saturating_sub(2), x1: row.width() - 2, act: Act::Press(*key) });
+        }
+    }
+    let last = format!("{lk} {lv}");
+    let qx = (x0 + w).saturating_sub(width(&last));
+    if qx > row.width() {
+        row.pad(qx);
+        row.t(TEXT, lk);
+        row.t(FAINT, &format!(" {lv}"));
+        hits.push(Hit { y, x0: qx, x1: qx + width(&last), act: Act::Press(*lkey) });
+    }
+}
+
+impl Setup {
+    /// What a mouse report does here, as a key for the key loop to handle; or
+    /// `None` when it only moved the selection (or did nothing).
+    pub(crate) fn click(&mut self, m: Mouse) -> Option<Key> {
+        match m.kind {
+            MouseKind::WheelUp => return Some(Key::Up),
+            MouseKind::WheelDown => return Some(Key::Down),
+            MouseKind::Other => return None,
+            MouseKind::Click => {}
+        }
+        let hit = self.hits.borrow().iter().rev().find(|h| h.y == m.y && (h.x0..h.x1).contains(&m.x)).copied()?;
+        match hit.act {
+            Act::Press(k) => Some(k),
+            Act::Model(i) if self.tab == Tab::Models => {
+                if i == self.model_sel {
+                    Some(Key::Enter)
+                } else {
+                    self.model_sel = i;
+                    None
+                }
+            }
+            Act::Setting(i, part) if self.tab == Tab::Settings => {
+                let was = self.settings_sel == i;
+                self.settings_sel = i;
+                match part {
+                    -1 => Some(Key::Left),
+                    1 => Some(Key::Right),
+                    2 => Some(Key::Enter),
+                    _ if was => Some(Key::Enter),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1003,7 +1377,7 @@ pub(crate) fn draw_loading_view() -> Result<(), String> {
             row.t(GRAY, "card ");
             row.pad(x + 6);
             let bw = cw.saturating_sub(8 + width(&value));
-            bar(&mut row, bw, total, &[(used, INK_WEIGHTS)]);
+            bar(&mut row, bw, total, &[(used, Ink::Solid(INK_DENSE))]);
             row.pad((x + cw).saturating_sub(width(&value)));
             row.t(GRAY, &value);
             y += 1;

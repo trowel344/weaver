@@ -159,7 +159,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         present::invalidate();
-        print!("\x1b]111\x1b\\\x1b[0m\x1b[?25h\x1b[?1049l");
+        print!("\x1b]111\x1b\\\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
         if let Some(mut log) = self.log.take() {
             log.stop();
@@ -194,6 +194,63 @@ pub(crate) enum Key {
     CtrlC,
     CtrlD,
     CtrlT,
+    /// A click or wheel turn, where the screen asked for them ([`MouseOn`]).
+    Mouse(Mouse),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseKind {
+    /// The left button went down.
+    Click,
+    WheelUp,
+    WheelDown,
+    /// Any other button, a release, or a drag: nothing on these screens.
+    Other,
+}
+
+/// A mouse report, at 0-based cell `x`, `y`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mouse {
+    pub(crate) kind: MouseKind,
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+}
+
+/// Mouse reporting (clicks and the wheel, SGR coordinates) while this lives.
+/// Only the start screen and the settings sheet take it: in the chat the
+/// terminal keeps the mouse, so text can be selected and copied as usual.
+pub(crate) struct MouseOn;
+
+impl MouseOn {
+    pub(crate) fn new() -> MouseOn {
+        print!("\x1b[?1000h\x1b[?1006h");
+        let _ = io::stdout().flush();
+        MouseOn
+    }
+}
+
+impl Drop for MouseOn {
+    fn drop(&mut self) {
+        print!("\x1b[?1006l\x1b[?1000l");
+        let _ = io::stdout().flush();
+    }
+}
+
+/// `ESC [ < b ; x ; y M|m`, from just after the `<`: the report and the bytes
+/// it took, or `None` while it is still arriving (or is not one).
+pub(crate) fn parse_sgr_mouse(rest: &[u8]) -> Option<(Mouse, usize)> {
+    let end = rest.iter().position(|&b| b == b'M' || b == b'm')?;
+    let text = std::str::from_utf8(&rest[..end]).ok()?;
+    let mut it = text.split(';').map(|n| n.parse::<usize>().ok());
+    let (b, x, y) = (it.next()??, it.next()??, it.next()??);
+    let press = rest[end] == b'M';
+    let kind = match (b, press) {
+        (0, true) => MouseKind::Click,
+        (64, _) => MouseKind::WheelUp,
+        (65, _) => MouseKind::WheelDown,
+        _ => MouseKind::Other,
+    };
+    Some((Mouse { kind, x: x.saturating_sub(1), y: y.saturating_sub(1) }, end + 1))
 }
 
 pub(crate) struct Input {
@@ -337,6 +394,19 @@ impl Input {
         let first = *self.esc_at.get_or_insert(now);
         let expired = now.duration_since(first) >= Duration::from_millis(30);
         let len = self.buf.len();
+
+        // A mouse report: `ESC [ <` and up to a dozen more bytes.
+        if len >= 3 && self.buf[1] == b'[' && self.buf[2] == b'<' {
+            if let Some((m, n)) = parse_sgr_mouse(&self.buf[3..]) {
+                self.take(3 + n);
+                self.esc_at = None;
+                return Some(Key::Mouse(m));
+            }
+            let partial = self.buf[3..].iter().all(|b| b.is_ascii_digit() || *b == b';') && len < 32;
+            if partial && now.duration_since(first) < Duration::from_millis(200) {
+                return None;
+            }
+        }
 
         if len >= 3 && self.buf[1] == b'[' {
             let key = match self.buf[2] {

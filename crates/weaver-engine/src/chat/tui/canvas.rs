@@ -227,6 +227,11 @@ impl<'a> PaneRow<'a> {
     pub(crate) fn width(&self) -> usize {
         self.line.width
     }
+
+    /// Colours are on (not `NO_COLOR` or a dumb terminal).
+    pub(crate) fn colour(&self) -> bool {
+        self.pal.on
+    }
 }
 
 /// (half block, full block) colours for a pane edge at row `y`. A secondary

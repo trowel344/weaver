@@ -6,9 +6,7 @@ pub(crate) struct ModelInfo {
     pub(crate) arch: String,
     pub(crate) attention: String,
     pub(crate) layers: usize,
-    pub(crate) hidden: usize,
     pub(crate) vocab: usize,
-    pub(crate) heads: usize,
     pub(crate) kv_heads: usize,
     pub(crate) head_dim: usize,
     pub(crate) max_ctx: Option<usize>,
@@ -16,6 +14,8 @@ pub(crate) struct ModelInfo {
     /// Total parameters, in billions, from the shape in `config.json`. Experts
     /// count here even though a token only reads the routed ones.
     pub(crate) params: f64,
+    /// Experts a token is routed to (0 for a dense model).
+    pub(crate) active: usize,
     pub(crate) instruct: bool,
 }
 
@@ -345,14 +345,13 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
             arch: format!("MoE · {} experts · hybrid SSM", c.n_experts),
             attention: attention.into(),
             layers: c.n_layers,
-            hidden: c.hidden,
             vocab: c.vocab,
-            heads: c.n_heads,
             kv_heads: c.n_kv,
             head_dim: c.head_dim,
             max_ctx: Some(c.max_ctx),
             bytes: dir_bytes(dir).saturating_add(extra_bytes),
             params: c.params as f64 / 1e9,
+            active: c.top_k,
             instruct: true,
         });
     }
@@ -370,9 +369,7 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
             arch: format!("MoE · {} experts · depth-mixed", c.n_experts),
             attention: "GQA + sliding window".into(),
             layers: c.n_layers,
-            hidden: c.hidden,
             vocab: c.vocab,
-            heads: c.heads,
             // Only the full-attention layers keep a long KV; the window layers
             // hold at most `window` rows, so the context-cost estimate counts
             // the full layers' applications (loop passes included).
@@ -382,6 +379,7 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
             // The experts live in `<dir>-nat.bin` beside the checkpoint.
             bytes: dir_bytes(dir).saturating_add(extra_bytes).saturating_add(beside(dir, "-nat.bin")),
             params: params / 1e9,
+            active: c.top_k,
             instruct: true,
         });
     }
@@ -412,6 +410,8 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
         .any(|needle| name.contains(needle))
         || reasoning_template(dir);
     let attention = match cfg.kind {
+        // Linear-attention layers between the full ones (3 : 1 on Ornith).
+        AttnKind::Gqa if cfg.linear_layers.iter().any(|l| *l) => "GQA + GatedDeltaNet",
         AttnKind::Gqa => "GQA",
         AttnKind::Mla => "MLA",
     };
@@ -442,14 +442,13 @@ pub(crate) fn inspect_dir(dir: &Path, extra_bytes: u64) -> Result<ModelInfo, Str
         arch,
         attention: attention.into(),
         layers: cfg.n_layers,
-        hidden: cfg.hidden,
         vocab: cfg.vocab,
-        heads: cfg.n_heads,
         kv_heads: cfg.n_kv_heads,
         head_dim: cfg.head_dim,
         max_ctx,
         bytes: dir_bytes(dir).saturating_add(extra_bytes),
         params: params / 1e9,
+        active: if cfg.n_experts == 0 { 0 } else { cfg.top_k },
         instruct,
     })
 }

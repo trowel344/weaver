@@ -59,6 +59,10 @@ pub(crate) struct Setup {
     /// A GGUF being imported from the picker: its name, when it started, and
     /// the result once the worker thread is done.
     pub(crate) importing: Option<Importing>,
+    /// Where the last frame drew what can be clicked.
+    pub(crate) hits: std::cell::RefCell<Vec<Hit>>,
+    /// Models hidden from the list (`h`), kept out of `models` until `H`.
+    pub(crate) hidden: Vec<ModelEntry>,
 }
 
 pub(crate) struct Importing {
@@ -97,7 +101,7 @@ impl Setup {
         }
         let device = if opts.no_gpu { DeviceChoice::Cpu } else { DeviceChoice::Auto };
         let off = |k: &str| std::env::var(k).is_ok_and(|v| v == "0");
-        Setup {
+        let mut setup = Setup {
             opts,
             tab: Tab::Models,
             models,
@@ -121,10 +125,70 @@ impl Setup {
             tab_pulse: Pulse::new(300),
             bars_at: std::cell::Cell::new((usize::MAX, Instant::now())),
             importing: None,
+            hits: std::cell::RefCell::new(Vec::new()),
+            hidden: Vec::new(),
+        };
+        setup.apply_hidden();
+        setup
+    }
+
+    /// Move the models listed in the hidden file out of the list, keeping the
+    /// selection on the same model where it is still shown.
+    pub(crate) fn apply_hidden(&mut self) {
+        let keep = hidden_keys();
+        if keep.is_empty() {
+            return;
         }
+        let sel = self.models.get(self.model_sel).map(entry_key);
+        let mut all = std::mem::take(&mut self.models);
+        all.append(&mut self.hidden);
+        let (gone, shown): (Vec<ModelEntry>, Vec<ModelEntry>) =
+            all.into_iter().partition(|e| !e.custom && keep.contains(&absolute(&entry_key(e))));
+        self.models = shown;
+        self.hidden = gone;
+        self.model_sel = sel
+            .and_then(|k| self.models.iter().position(|e| entry_key(e) == k))
+            .or_else(|| display_order(&self.models).iter().copied().find(|&i| group_of(&self.models[i]) == Group::Chat))
+            .unwrap_or(0);
+    }
+
+    /// `h`: take the selected model off the list (it stays on disk).
+    pub(crate) fn hide_selected(&mut self) {
+        let Some(e) = self.models.get(self.model_sel).filter(|e| !e.custom) else { return };
+        let name = display_name(&e.name);
+        let mut keys = hidden_keys();
+        keys.insert(entry_key(e));
+        save_hidden(&keys);
+        let order = display_order(&self.models);
+        let at = order.iter().position(|&i| i == self.model_sel).unwrap_or(0);
+        let next = order.get(at + 1).or_else(|| at.checked_sub(1).and_then(|p| order.get(p))).map(|&i| entry_key(&self.models[i]));
+        self.apply_hidden();
+        if let Some(k) = next {
+            if let Some(i) = self.models.iter().position(|e| entry_key(e) == k) {
+                self.model_sel = i;
+            }
+        }
+        self.status = Some((format!("{name} hidden  ·  H brings back all {}", self.hidden.len()), false));
+    }
+
+    /// `H`: bring every hidden model back.
+    pub(crate) fn unhide_all(&mut self) {
+        if self.hidden.is_empty() {
+            self.status = Some(("nothing is hidden".into(), false));
+            return;
+        }
+        let n = self.hidden.len();
+        save_hidden(&Default::default());
+        // Discover again, so they come back in their places in the list.
+        let sel = self.models.get(self.model_sel).map(entry_key);
+        self.models = discover(&self.opts);
+        self.hidden.clear();
+        self.model_sel = sel.and_then(|k| self.models.iter().position(|e| entry_key(e) == k)).unwrap_or(0);
+        self.status = Some((format!("{n} hidden model{} back on the list", if n == 1 { "" } else { "s" }), false));
     }
 
     pub(crate) fn run(mut self, input: &mut Input) -> Result<Option<Opts>, String> {
+        let _mouse = MouseOn::new();
         let mut size = Terminal::size();
         self.render(size.0, size.1)?;
 
@@ -157,6 +221,15 @@ impl Setup {
                 continue;
             };
 
+            let before = (self.tab, self.current_sel());
+            // A click becomes the key it stands for; one that only moved the
+            // selection still gets the selection's pulse below.
+            let key = match key {
+                Key::Mouse(m) if self.edit.is_none() => self.click(m).unwrap_or(Key::Mouse(m)),
+                Key::Mouse(_) => continue,
+                k => k,
+            };
+
             if self.edit.is_some() {
                 self.handle_edit(key);
                 size = Terminal::size();
@@ -164,7 +237,6 @@ impl Setup {
                 continue;
             }
 
-            let before = (self.tab, self.current_sel());
             match (self.tab, key) {
                 (_, Key::CtrlC) | (_, Key::CtrlD) => return Ok(None),
                 (_, Key::Char('q')) | (_, Key::Char('Q')) => return Ok(None),
@@ -199,6 +271,8 @@ impl Setup {
                     self.begin_edit(EditKind::CustomPath);
                 }
                 (Tab::Models, Key::Char('r')) | (Tab::Models, Key::Char('R')) => self.rescan(),
+                (Tab::Models, Key::Char('h')) => self.hide_selected(),
+                (Tab::Models, Key::Char('H')) => self.unhide_all(),
                 _ => {}
             }
 
@@ -606,6 +680,7 @@ impl Setup {
         let models = discover(&self.opts);
         self.models = models;
         self.model_sel = self.model_sel.min(self.models.len().saturating_sub(1));
+        self.apply_hidden();
         self.status = Some(("checkpoint list refreshed".into(), false));
     }
 
