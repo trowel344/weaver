@@ -32,6 +32,16 @@ use weaver_engine::moe::Mlp;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Commands that print and exit end quietly when their reader goes away
+    // (`weaver models | head`), as other command-line tools do. Rust ignores
+    // SIGPIPE, so the next print panicked instead. `serve` and the chat keep
+    // it ignored: a client hanging up must not take the server down.
+    if matches!(
+        args.first().map(String::as_str),
+        Some("models" | "list" | "ls" | "doctor" | "inspect" | "help" | "-h" | "--help" | "-V" | "--version")
+    ) {
+        default_sigpipe();
+    }
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         help();
     }
@@ -69,6 +79,22 @@ fn main() {
     if let Err(e) = res {
         eprintln!("weaver: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Let SIGPIPE end the process, as it does for C programs.
+fn default_sigpipe() {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        const SIGPIPE: i32 = 13;
+        const SIG_DFL: usize = 0;
+        // SAFETY: restores the default disposition before any thread starts.
+        unsafe {
+            signal(SIGPIPE, SIG_DFL);
+        }
     }
 }
 
