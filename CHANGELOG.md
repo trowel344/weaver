@@ -7,6 +7,8 @@ what actually passes.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-09
+
 ### Added
 
 - **`weaver update`.** Installs the newest release over the current one, in the same
@@ -23,14 +25,15 @@ what actually passes.
 
 ### Changed
 
-- **A new start screen.** The terminal opens on the whole model library, one line per
-  model: its name as the family and the variant (`Ornith 1.5  35B-A3B`), its size,
-  where it will run (`card`, `card · RAM`, `card · RAM · SSD`) and how fast it ran here
-  last time. Chat models, base models (completion only) and files still to import are
-  grouped, and a chat model is selected by default; a base model used to be, and looped
-  in a chat. Beside the list, the selected model's memory plan: what goes on the card
-  (weights and hot experts, KV), what the RAM cache holds, what is read from the SSD.
-  The header names the GPU, RAM and free disk.
+- **A new start screen.** The terminal opens on the whole model library: each model's
+  name as the family and the variant (`Ornith 1.5  35B-A3B`) and its size, with chat
+  models, base models (completion only) and files still to import grouped, and a chat
+  model selected by default (a base model used to be, and looped in a chat). Beside the
+  list, the selected model's plan: what goes on the card (dense weights, KV, hot
+  experts), what the RAM cache holds and whether the CPU computes it, what is read from
+  the SSD, and how fast it ran here last time. Rows further from the selection fade, a
+  long list scrolls with a row of air between models, and the header names the GPU, RAM
+  and free disk. In a terminal too narrow for the panel, the list carries those columns.
 - **One settings sheet** (`s`) instead of two half-empty tabs: replies (thinking,
   temperature, top-p, reply limit, system prompt), memory (context, RAM cache, CPU
   experts) and run (device, seed), each with a one-line explanation.
