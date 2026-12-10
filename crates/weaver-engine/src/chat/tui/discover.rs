@@ -501,11 +501,12 @@ pub(crate) fn model_name(dir: &Path) -> String {
             }
         }
     }
-    dir.file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("checkpoint")
-        .to_string()
+    // `weaver pull` keeps the hub's folder name: `models--org--name`.
+    let base = dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("checkpoint");
+    match base.strip_prefix("models--") {
+        Some(rest) => rest.replace("--", "/"),
+        None => base.to_string(),
+    }
 }
 
 pub(crate) fn selected_model(opts: &Opts, models: &[ModelEntry]) -> usize {

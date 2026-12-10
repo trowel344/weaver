@@ -207,7 +207,9 @@ pub fn run_named(query: &str, args: Vec<String>) -> Result<(), String> {
     if opts.prompt.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() && !env_flag("WEAVER_NO_TUI") {
         return tui::run_named(opts, query);
     }
-    let mut with_model = vec!["--model".to_string(), query.to_string()];
+    // The same matching as the screens; an exact path or hub name still works
+    // through `--model` when nothing on the list matches.
+    let mut with_model = tui::args_for_name(&opts, query).unwrap_or_else(|| vec!["--model".to_string(), query.to_string()]);
     with_model.extend(args);
     run(with_model)
 }

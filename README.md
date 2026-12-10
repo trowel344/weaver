@@ -20,7 +20,8 @@ weaver pull Qwen/Qwen3.5-4B     # any safetensors model on Hugging Face
 weaver                          # pick the model, start chatting
 ```
 
-The installer picks the GPU build for NVIDIA RTX 30-series and newer, the CPU build
+No `curl`? `wget -qO- https://raw.githubusercontent.com/trowel344/weaver/master/install.sh | sh`
+does the same. The installer picks the GPU build for NVIDIA RTX 30-series and newer, the CPU build
 otherwise. It needs only the NVIDIA driver, not the CUDA toolkit.
 [More install options](docs/USAGE.md#install)
 

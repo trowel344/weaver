@@ -192,7 +192,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    eprintln!("\nweaver: ready. Start it with:\n\n  weaver --model {repo}\n");
+    eprintln!("\nweaver: ready. Start it with:\n\n  weaver {}\n", short_name(&repo));
     Ok(())
 }
 
@@ -271,9 +271,25 @@ fn pull_gguf(repo: &str, sha: &str, files: &[RepoFile], quant: Option<&str>, roo
     }
     eprintln!("weaver: {repo} @ {} — {} ({})", &sha[..12.min(sha.len())], file.name, gib(file.size));
     download(repo, sha, file, &dest, token)?;
-    let ready = crate::gguf_import::install(&dest.join(&file.name), root)?;
-    eprintln!("\nweaver: ready. Start it with:\n\n  weaver --model {}\n", ready.display());
+    crate::gguf_import::install(&dest.join(&file.name), root)?;
+    eprintln!("\nweaver: ready. Start it with:\n\n  weaver {}\n", short_name(repo));
     Ok(())
+}
+
+/// The words `weaver <name>` takes for a repository: its family and size,
+/// `Qwen/Qwen2.5-0.5B-Instruct` -> `qwen 0.5b`, or the name when it has no size.
+pub(crate) fn short_name(repo: &str) -> String {
+    let name = repo.rsplit('/').next().unwrap_or(repo).trim_end_matches("-GGUF");
+    let parts: Vec<&str> = name.split('-').collect();
+    let family: String = parts[0].chars().take_while(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+    let size = parts.iter().skip(1).find(|p| {
+        let t = p.trim_end_matches(['B', 'b', 'M', 'm']);
+        t.len() < p.len() && !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+    });
+    match size {
+        Some(sz) if !family.is_empty() => format!("{family} {}", sz.to_lowercase()),
+        _ => name.to_lowercase(),
+    }
 }
 
 /// `org/name`, also accepting a pasted `https://huggingface.co/org/name` link.
@@ -563,5 +579,16 @@ mod tests {
     fn a_repo_without_safetensors_is_refused() {
         let j = Json::parse(r#"{"siblings":[{"rfilename":"config.json","size":1},{"rfilename":"model.gguf","size":9}]}"#).unwrap();
         assert!(select_files(&j).is_err());
+    }
+}
+
+#[cfg(test)]
+mod short_name_tests {
+    #[test]
+    fn a_pulled_repo_gets_short_words() {
+        assert_eq!(super::short_name("Qwen/Qwen2.5-0.5B-Instruct"), "qwen 0.5b");
+        assert_eq!(super::short_name("Qwen/Qwen3.5-4B"), "qwen 4b");
+        assert_eq!(super::short_name("unsloth/Qwen3-30B-A3B-GGUF"), "qwen 30b");
+        assert_eq!(super::short_name("org/SmolLM2"), "smollm2");
     }
 }

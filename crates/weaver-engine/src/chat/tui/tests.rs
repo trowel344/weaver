@@ -326,6 +326,7 @@ fn model_names_read_as_family_and_variant() {
     assert_eq!(pretty_name("SmolLM2-135M"), ("SmolLM2".into(), "135M".into()));
     assert_eq!(pretty_name("Ornith-1.5-35B-A3B · IQ4_XS"), ("Ornith 1.5".into(), "35B-A3B · IQ4_XS".into()));
     assert_eq!(pretty_name("inkling2mini"), ("inkling2mini".into(), String::new()));
+    assert_eq!(pretty_name("models--Qwen--Qwen2.5-0.5B-Instruct"), ("Qwen 2.5".into(), "0.5B-Instruct".into()));
     assert_eq!(display_name("Qwen3-30B-A3B"), "Qwen 3 · 30B-A3B");
     assert_eq!(pretty_name("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002"), ("Qwen 4".into(), "35B-A3B-GSQ-RCO-IQ3_XXS".into()));
 }
@@ -528,9 +529,10 @@ fn a_gguf_download_is_listed_and_explains_itself() {
 #[test]
 fn mouse_reports_become_clicks_and_wheel_turns() {
     let mut input = Input::new();
-    input.buf.extend_from_slice(b"\x1b[<0;12;22M\x1b[<0;12;22m\x1b[<65;3;4Mx");
+    input.buf.extend_from_slice(b"\x1b[<0;12;22M\x1b[<32;14;22M\x1b[<0;12;22m\x1b[<65;3;4Mx");
     assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Click, x: 11, y: 21 })));
-    assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Other, x: 11, y: 21 })));
+    assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Drag, x: 13, y: 21 })));
+    assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::Release, x: 11, y: 21 })));
     assert_eq!(input.next_key(), Some(Key::Mouse(Mouse { kind: MouseKind::WheelDown, x: 2, y: 3 })));
     assert_eq!(input.next_key(), Some(Key::Char('x')));
     // Half a report waits for the rest instead of turning into Escape.
@@ -569,6 +571,8 @@ fn a_model_is_found_by_any_part_of_its_name() {
     // A folder named `ornith35b` matches the words, but not word for word.
     assert_eq!(find_models(&models, "ornith 35b"), vec![0]);
     assert_eq!(find_models(&models, "gguf"), vec![3]);
+    let small = vec![ok("models--Qwen--Qwen2.5-0.5B-Instruct", "/m/q05"), ok("Qwen2.5-7B-Instruct", "/m/q7")];
+    assert_eq!(find_models(&small, "qwen 0.5b"), vec![0]);
 }
 
 fn info_stub() -> ModelInfo {
@@ -585,4 +589,91 @@ fn info_stub() -> ModelInfo {
         active: 0,
         instruct: true,
     }
+}
+
+#[test]
+fn base64_matches_the_standard_alphabet() {
+    assert_eq!(clip::base64(b""), "");
+    assert_eq!(clip::base64(b"f"), "Zg==");
+    assert_eq!(clip::base64(b"fo"), "Zm8=");
+    assert_eq!(clip::base64(b"foo"), "Zm9v");
+    assert_eq!(clip::base64("héllo wörld".as_bytes()), "aMOpbGxvIHfDtnJsZA==");
+}
+
+fn chat_with_reply(text: &str) -> Chat {
+    let mut chat = Chat::new();
+    chat.messages.push(ChatMessage { role: ChatRole::Assistant, text: text.into(), thinking: None, detail: None });
+    chat
+}
+
+#[test]
+fn a_selection_copies_a_wrapped_paragraph_as_one_line() {
+    let (w, h) = (100, 40);
+    let long = "word ".repeat(60);
+    let mut chat = chat_with_reply(&format!("{}\n\nsecond paragraph\n```\n  indented code\n```", long.trim()));
+    let rows = chat.transcript(chat_layout(w, h).page_w, None);
+    assert!(rows.len() > 4, "the paragraph should wrap");
+    chat.sel = Some((At { line: 0, col: 0 }, At { line: rows.len() - 1, col: usize::MAX }));
+    let text = chat.selected_text(w, h);
+    assert_eq!(text, format!("{}\n\nsecond paragraph\n  indented code", long.trim()));
+}
+
+#[test]
+fn a_selection_takes_only_the_cells_dragged_over() {
+    let (w, h) = (100, 40);
+    let mut chat = chat_with_reply("alpha **beta** gamma");
+    // Markup is not on screen, so it is not copied either.
+    chat.sel = Some((At { line: 0, col: 6 }, At { line: 0, col: 9 }));
+    assert_eq!(chat.selected_text(w, h), "beta");
+    // Dragged right to left, the same cells.
+    chat.sel = Some((At { line: 0, col: 9 }, At { line: 0, col: 6 }));
+    assert_eq!(chat.selected_text(w, h), "beta");
+    chat.select_word(At { line: 0, col: 13 }, w, h);
+    assert_eq!(chat.selected_text(w, h), "gamma");
+    // Indentation every copied line shares is dropped; relative indent stays.
+    let mut chat = chat_with_reply("    one\n      two\n    three");
+    chat.sel = Some((At { line: 0, col: 0 }, At { line: 2, col: usize::MAX }));
+    assert_eq!(chat.selected_text(w, h), "one\n  two\nthree");
+}
+
+#[test]
+fn a_drag_selects_and_scrolls_at_the_edge() {
+    let (w, h) = (100, 30);
+    let body: Vec<String> = (0..80).map(|i| format!("line {i}")).collect();
+    let mut chat = chat_with_reply(&body.join("\n"));
+    let layout = chat_layout(w, h);
+    let x = layout.win.x + 4;
+    let y = layout.chat_y + 3;
+    chat.mouse(Mouse { kind: MouseKind::Click, x, y }, w, h);
+    chat.mouse(Mouse { kind: MouseKind::Drag, x: x + 3, y: y + 1 }, w, h);
+    assert!(chat.sel.is_some());
+    // Held above the conversation, it scrolls back and the selection grows.
+    chat.mouse(Mouse { kind: MouseKind::Drag, x, y: 0 }, w, h);
+    let before = chat.selected_text(w, h).lines().count();
+    let mut moved = 0;
+    for _ in 0..50 {
+        chat.edge_scrolled = None;
+        if chat.edge_scroll(w, h) {
+            moved += 1;
+        }
+    }
+    assert!(moved > 10, "scrolled {moved}");
+    assert!(chat.scroll > 10);
+    assert!(chat.selected_text(w, h).lines().count() > before);
+    chat.mouse(Mouse { kind: MouseKind::Release, x, y: 0 }, w, h);
+    assert!(chat.pointer.is_none() && chat.press.is_none());
+    assert!(chat.copied.is_some());
+
+    // A double click takes the word under it; a single one lets go.
+    let mut chat = chat_with_reply("alpha beta gamma");
+    // A short conversation starts at the top of the window.
+    let y = layout.chat_y;
+    let click = Mouse { kind: MouseKind::Click, x: x + 7, y };
+    let up = Mouse { kind: MouseKind::Release, ..click };
+    for m in [click, up, click, up] {
+        chat.mouse(m, w, h);
+    }
+    assert_eq!(chat.selected_text(w, h), "beta");
+    chat.mouse(click, w, h);
+    assert!(chat.sel.is_none());
 }

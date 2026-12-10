@@ -36,6 +36,7 @@ mod markdown;
 mod motion;
 mod present;
 mod home;
+mod clip;
 #[cfg(test)]
 mod tests;
 
@@ -141,7 +142,9 @@ pub fn print_models(opts: &Opts) {
         shown += 1;
     }
     if shown == 0 {
-        println!("No models yet. Download one with: weaver pull Qwen/Qwen3.5-4B");
+        // The installer's suggestion: a model that suits this machine.
+        let first = if gpu::device_count() > 0 { "Qwen/Qwen3.5-4B" } else { "Qwen/Qwen2.5-0.5B-Instruct" };
+        println!("No models yet. Download one with: weaver pull {first}");
     } else {
         println!("\nStart one by name, e.g.  weaver {}", short_query(&models));
     }
@@ -166,4 +169,27 @@ fn short_query(models: &[ModelEntry]) -> String {
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, q)| q)
         .unwrap_or_else(|| "qwen".into())
+}
+
+/// `weaver <name>` outside the terminal screens (`--prompt`, a pipe): the
+/// options that load the best match, `--model DIR` or `--dense DIR --experts
+/// FILE`. Several matches take the first, and say which on stderr.
+pub fn args_for_name(opts: &Opts, query: &str) -> Option<Vec<String>> {
+    let models = discover(opts);
+    let hidden = hidden_keys();
+    let shown: Vec<ModelEntry> = models.into_iter().filter(|e| !hidden.contains(&absolute(&entry_key(e)))).collect();
+    let hits = find_models(&shown, query);
+    let e = &shown[*hits.first()?];
+    if hits.len() > 1 {
+        eprintln!("weaver: {} models match \"{query}\"; using {}", hits.len(), display_name(&e.name));
+    }
+    Some(match &e.packed {
+        Some((dense, experts)) => vec![
+            "--dense".into(),
+            dense.display().to_string(),
+            "--experts".into(),
+            experts.display().to_string(),
+        ],
+        None => vec!["--model".into(), e.path.display().to_string()],
+    })
 }

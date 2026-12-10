@@ -161,9 +161,15 @@ pub fn run() -> Result<(), String> {
     }
 
     let total = meminfo("MemTotal").unwrap_or(0);
-    let avail = meminfo("MemAvailable").unwrap_or(0);
     let swap = meminfo("SwapTotal").unwrap_or(0);
-    push("memory", format!("{} total, {} available, {} swap", gib(total), gib(avail), gib(swap)), avail < 4 << 30);
+    // Inside a container or a systemd memory cap, the limit is what counts.
+    let avail = crate::budget::mem_available_bytes().unwrap_or(0);
+    let limit = crate::budget::cgroup_memory().map(|(max, _)| max).filter(|m| *m < total);
+    let line = match limit {
+        Some(max) => format!("{} total, limited to {} (cgroup), {} available, {} swap", gib(total), gib(max), gib(avail), gib(swap)),
+        None => format!("{} total, {} available, {} swap", gib(total), gib(avail), gib(swap)),
+    };
+    push("memory", line, avail < 4 << 30);
     if avail < 4 << 30 {
         notes.push("Under 4 GiB of RAM available: a large model's RAM expert cache will be small or off.".into());
     }

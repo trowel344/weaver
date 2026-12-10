@@ -38,15 +38,18 @@ pub(crate) struct ChatLine {
     pub(crate) cap: Option<(&'static str, usize)>,
     /// The animated "waiting for the first token" row.
     pub(crate) waiting: bool,
+    /// This row only continues the one above it (a wrapped paragraph): a copy
+    /// joins the two with this instead of a line break.
+    pub(crate) join: Option<&'static str>,
 }
 
 impl ChatLine {
     pub(crate) fn plain(text: impl Into<String>, style: &'static str) -> ChatLine {
-        ChatLine { lead: None, text: text.into(), style, rich: false, bubble: None, cap: None, waiting: false }
+        ChatLine { lead: None, text: text.into(), style, rich: false, bubble: None, cap: None, waiting: false, join: None }
     }
 
     pub(crate) fn rich(text: impl Into<String>, style: &'static str) -> ChatLine {
-        ChatLine { lead: None, text: text.into(), style, rich: true, bubble: None, cap: None, waiting: false }
+        ChatLine { lead: None, text: text.into(), style, rich: true, bubble: None, cap: None, waiting: false, join: None }
     }
 
     pub(crate) fn marked(
@@ -55,7 +58,48 @@ impl ChatLine {
         text: impl Into<String>,
         style: &'static str,
     ) -> ChatLine {
-        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: false, bubble: None, cap: None, waiting: false }
+        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: false, bubble: None, cap: None, waiting: false, join: None }
+    }
+
+    /// Continue the row above when copied (see [`ChatLine::join`]).
+    pub(crate) fn joined(mut self, cont: bool, md: Md) -> ChatLine {
+        if cont {
+            self.join = Some(if md == Md::Code { "" } else { " " });
+        }
+        self
+    }
+
+    /// The row's text as drawn after its lead, in styled runs.
+    pub(crate) fn runs(&self) -> Vec<(&'static str, String)> {
+        if self.cap.is_some() || self.waiting {
+            return Vec::new();
+        }
+        if !self.rich {
+            return vec![(self.style, self.text.clone())];
+        }
+        inline_runs(&self.text)
+            .into_iter()
+            .map(|(text, kind)| {
+                let style = match kind {
+                    Kind::Code => CODE,
+                    Kind::Bold => TEXT_BOLD,
+                    Kind::Italic => ITALIC,
+                    Kind::Link => LINK,
+                    Kind::Url => FAINT,
+                    Kind::Base => self.style,
+                };
+                (style, text)
+            })
+            .collect()
+    }
+
+    /// The row's text as drawn after its lead.
+    pub(crate) fn shown(&self) -> String {
+        self.runs().into_iter().map(|(_, t)| t).collect()
+    }
+
+    pub(crate) fn lead_w(&self) -> usize {
+        self.lead.map_or(0, |(g, _)| width(g))
     }
 
     pub(crate) fn edge(glyph: &'static str, w: usize) -> ChatLine {
@@ -73,7 +117,7 @@ impl ChatLine {
         text: impl Into<String>,
         style: &'static str,
     ) -> ChatLine {
-        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: true, bubble: None, cap: None, waiting: false }
+        ChatLine { lead: Some((glyph, glyph_style)), text: text.into(), style, rich: true, bubble: None, cap: None, waiting: false, join: None }
     }
 }
 
@@ -92,7 +136,31 @@ pub(crate) struct Chat {
     /// The last reply's numbers, for the header and the status line:
     /// `(tok/s, context, expert reads served by card, RAM, SSD)`.
     pub(crate) last: Option<(f64, usize, [u64; 3])>,
+    /// Text selected with the mouse, in transcript rows and cells.
+    pub(crate) sel: Option<(At, At)>,
+    /// Where the left button went down in the transcript, while it is held.
+    pub(crate) press: Option<At>,
+    /// The pointer while a selection is being dragged, for edge scrolling.
+    pub(crate) pointer: Option<(usize, usize)>,
+    pub(crate) last_click: Option<(Instant, At)>,
+    pub(crate) edge_scrolled: Option<Instant>,
+    /// "copied" in the footer for a moment: when, and how many characters.
+    pub(crate) copied: Option<(Instant, usize)>,
 }
+
+/// A cell of the transcript: its row, and the column after the row's lead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct At {
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+}
+
+/// How long two clicks may be apart to select a word.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// How long "copied" stays in the footer.
+const COPIED_FOR: Duration = Duration::from_millis(1600);
+/// The selection highlight: a lifted grey, no colour.
+const SELECTED_RGB: Rgb = (64, 67, 75);
 
 #[derive(Clone, Copy)]
 pub(crate) struct ChatLayout {
@@ -165,6 +233,12 @@ impl Chat {
             streaming_since: None,
             fade: Vec::new(),
             last: None,
+            sel: None,
+            press: None,
+            pointer: None,
+            last_click: None,
+            edge_scrolled: None,
+            copied: None,
         }
     }
 
@@ -178,22 +252,38 @@ impl Chat {
         let mut size = Terminal::size();
         chat.render(&meta, size.0, size.1, None)?;
 
+        let _mouse = MouseOn::drag();
         loop {
-            let wait = if motion::enabled() {
+            let wait = if chat.pointer.is_some() {
+                Duration::from_millis(30)
+            } else if motion::enabled() {
                 TICK
             } else {
                 Duration::from_millis(120)
             };
             let Some(key) = input.read_key(Some(wait)) else {
                 let now = Terminal::size();
+                let flash = chat.copied.is_some_and(|(t, _)| t.elapsed() < COPIED_FOR + TICK);
                 if now != size {
                     size = now;
                     chat.render(&meta, size.0, size.1, None)?;
-                } else if chat.fading() || motion::enabled() {
+                } else if chat.edge_scroll(size.0, size.1) || chat.fading() || flash || motion::enabled() {
                     chat.render(&meta, size.0, size.1, None)?;
                 }
                 continue;
             };
+
+            if let Key::Mouse(m) = key {
+                chat.mouse(m, size.0, size.1);
+                chat.clamp_scroll(size.0, size.1);
+                chat.render(&meta, size.0, size.1, None)?;
+                continue;
+            }
+            // Any key lets go of a selection; Esc does only that.
+            if chat.sel.take().is_some() && key == Key::Esc {
+                chat.render(&meta, size.0, size.1, None)?;
+                continue;
+            }
 
             match key {
                 Key::CtrlC | Key::CtrlD => return Ok(()),
@@ -341,6 +431,16 @@ impl Chat {
                 while let Some(key) = input.poll_new() {
                     match key {
                         Key::Esc | Key::CtrlC => cancel.store(true, Ordering::Relaxed),
+                        // The wheel reads back while the reply is written;
+                        // other mouse reports have nothing to do until it ends.
+                        Key::Mouse(m) => {
+                            let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+                            match m.kind {
+                                MouseKind::WheelUp => l.chat.scroll += 3,
+                                MouseKind::WheelDown => l.chat.scroll = l.chat.scroll.saturating_sub(3),
+                                _ => {}
+                            }
+                        }
                         key => input.unread(key),
                     }
                 }
@@ -421,6 +521,204 @@ impl Chat {
             .any(|t| now.saturating_duration_since(*t) < FADE)
     }
 
+    /// The cells of transcript row `line` inside the selection, inclusive.
+    pub(crate) fn selected_cols(&self, line: usize) -> Option<(usize, usize)> {
+        let (a, b) = self.sel?;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if line < lo.line || line > hi.line {
+            return None;
+        }
+        let from = if line == lo.line { lo.col } else { 0 };
+        let to = if line == hi.line { hi.col } else { usize::MAX };
+        Some((from, to))
+    }
+
+    /// The transcript cell under screen cell `x`, `y`. Off the transcript it
+    /// is `None`, unless `clamp`, which takes the nearest row (dragging past
+    /// the top takes the row's start; past the end, its end).
+    pub(crate) fn at(&self, x: usize, y: usize, w: usize, h: usize, clamp: bool) -> Option<At> {
+        if w < MIN_COLS || h < MIN_ROWS {
+            return None;
+        }
+        let layout = chat_layout_with(w, h, self.composer_rows(w, h));
+        let lines = self.transcript(layout.page_w, None);
+        if lines.is_empty() || layout.chat_h == 0 {
+            return None;
+        }
+        let bottom = layout.chat_y + layout.chat_h - 1;
+        if !clamp && (y < layout.chat_y || y > bottom) {
+            return None;
+        }
+        let end = lines.len().saturating_sub(self.scroll.min(lines.len().saturating_sub(layout.chat_h)));
+        let start = end.saturating_sub(layout.chat_h);
+        let row = y.clamp(layout.chat_y, bottom) - layout.chat_y;
+        let line = (start + row).min(end.saturating_sub(1));
+        let text_x = layout.win.x + 4 + lines[line].lead_w();
+        let col = if y < layout.chat_y {
+            0
+        } else if y > bottom || start + row >= end {
+            usize::MAX
+        } else {
+            x.saturating_sub(text_x)
+        };
+        Some(At { line, col })
+    }
+
+    /// A mouse report in the chat: the wheel scrolls; a drag selects; letting
+    /// go copies; a double click copies the word under it.
+    pub(crate) fn mouse(&mut self, m: Mouse, w: usize, h: usize) {
+        match m.kind {
+            MouseKind::WheelUp => self.scroll += 3,
+            MouseKind::WheelDown => self.scroll = self.scroll.saturating_sub(3),
+            MouseKind::Click => {
+                self.sel = None;
+                let at = self.at(m.x, m.y, w, h, false);
+                let double = matches!((self.last_click, at), (Some((t, prev)), Some(at))
+                    if t.elapsed() < DOUBLE_CLICK && prev.line == at.line && prev.col.abs_diff(at.col) <= 1);
+                if let (true, Some(at)) = (double, at) {
+                    self.last_click = None;
+                    self.press = None;
+                    self.select_word(at, w, h);
+                    self.copy_selection(w, h);
+                    return;
+                }
+                self.last_click = at.map(|a| (Instant::now(), a));
+                self.press = at;
+                self.pointer = at.map(|_| (m.x, m.y));
+            }
+            MouseKind::Drag => {
+                let Some(anchor) = self.press else { return };
+                self.pointer = Some((m.x, m.y));
+                if let Some(head) = self.at(m.x, m.y, w, h, true) {
+                    self.sel = Some((anchor, head));
+                }
+            }
+            MouseKind::Release => {
+                self.press = None;
+                self.pointer = None;
+                if self.sel.is_some() {
+                    self.copy_selection(w, h);
+                }
+            }
+            MouseKind::Other => {}
+        }
+    }
+
+    /// While a drag is held above or below the conversation, scroll that way
+    /// (faster the further out) and carry the selection along. True if it moved.
+    pub(crate) fn edge_scroll(&mut self, w: usize, h: usize) -> bool {
+        let (Some((x, y)), Some(anchor)) = (self.pointer, self.press) else {
+            return false;
+        };
+        if self.sel.is_none() || w < MIN_COLS || h < MIN_ROWS {
+            return false;
+        }
+        let layout = chat_layout_with(w, h, self.composer_rows(w, h));
+        let bottom = layout.chat_y + layout.chat_h.saturating_sub(1);
+        let (up, out) = if y < layout.chat_y {
+            (true, layout.chat_y - y)
+        } else if y > bottom {
+            (false, y - bottom)
+        } else {
+            return false;
+        };
+        let every = Duration::from_millis((120 / out.min(4) as u64).max(25));
+        if self.edge_scrolled.is_some_and(|t| t.elapsed() < every) {
+            return false;
+        }
+        self.edge_scrolled = Some(Instant::now());
+        let before = self.scroll;
+        if up {
+            self.scroll += 1;
+        } else {
+            self.scroll = self.scroll.saturating_sub(1);
+        }
+        self.clamp_scroll(w, h);
+        if self.scroll == before {
+            return false;
+        }
+        if let Some(head) = self.at(x, y, w, h, true) {
+            self.sel = Some((anchor, head));
+        }
+        true
+    }
+
+    /// Select the word (a run of non-blank characters) at `at`.
+    pub(crate) fn select_word(&mut self, at: At, w: usize, h: usize) {
+        let layout = chat_layout_with(w, h, self.composer_rows(w, h));
+        let lines = self.transcript(layout.page_w, None);
+        let Some(line) = lines.get(at.line) else { return };
+        let cells = cells(&line.shown());
+        let Some(i) = cells.iter().position(|&(_, c0, cw)| at.col < c0 + cw) else { return };
+        if cells[i].0.is_whitespace() {
+            return;
+        }
+        let mut a = i;
+        while a > 0 && !cells[a - 1].0.is_whitespace() {
+            a -= 1;
+        }
+        let mut b = i;
+        while b + 1 < cells.len() && !cells[b + 1].0.is_whitespace() {
+            b += 1;
+        }
+        self.sel = Some((At { line: at.line, col: cells[a].1 }, At { line: at.line, col: cells[b].1 }));
+    }
+
+    /// The selected text, wrapped paragraphs joined back into lines.
+    pub(crate) fn selected_text(&self, w: usize, h: usize) -> String {
+        let layout = chat_layout_with(w, h, self.composer_rows(w, h));
+        let lines = self.transcript(layout.page_w, None);
+        let mut out = String::new();
+        let mut first = true;
+        for (i, line) in lines.iter().enumerate() {
+            let Some((a, b)) = self.selected_cols(i) else { continue };
+            // A bubble's edge and the waiting dots carry no text.
+            if line.cap.is_some() || line.waiting {
+                continue;
+            }
+            let part: String = cells(&line.shown())
+                .into_iter()
+                .filter(|&(_, c0, cw)| c0 + cw > a && c0 <= b)
+                .map(|(ch, _, _)| ch)
+                .collect();
+            if first {
+                out.push_str(&part);
+                first = false;
+            } else if let (Some(sep), true) = (line.join, a == 0) {
+                // A continuation row's hanging indent or quote gutter is layout.
+                let part = part.trim_start();
+                let part = part.strip_prefix("▏ ").unwrap_or(part);
+                let trimmed = out.trim_end_matches(' ').len();
+                out.truncate(trimmed);
+                out.push_str(sep);
+                out.push_str(part);
+            } else {
+                out.push('\n');
+                out.push_str(&part);
+            }
+        }
+        // Indentation every line shares is the layout's, not the text's.
+        let rows: Vec<&str> = out.lines().map(str::trim_end).collect();
+        let indent = rows
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| r.len() - r.trim_start_matches(' ').len())
+            .min()
+            .unwrap_or(0);
+        let rows: Vec<&str> = rows.iter().map(|r| r.get(indent..).unwrap_or("")).collect();
+        rows.join("\n").trim_matches('\n').to_string()
+    }
+
+    pub(crate) fn copy_selection(&mut self, w: usize, h: usize) {
+        let text = self.selected_text(w, h);
+        if text.is_empty() {
+            self.sel = None;
+            return;
+        }
+        clip::copy(&text);
+        self.copied = Some((Instant::now(), text.chars().count()));
+    }
+
     pub(crate) fn clamp_scroll(&mut self, w: usize, h: usize) {
         if w < MIN_COLS || h < MIN_ROWS {
             return;
@@ -444,11 +742,11 @@ impl Chat {
                 // same shape as the windows: you can see at a glance who
                 // spoke, with no labels.
                 ChatRole::User => {
-                    let rows = wrap_md(&message.text, width.saturating_sub(6));
-                    let bw = rows.iter().map(|(l, _)| super::width(l)).max().unwrap_or(0) + 5;
+                    let rows = wrap_md_rows(&message.text, width.saturating_sub(6));
+                    let bw = rows.iter().map(|(l, _, _)| super::width(l)).max().unwrap_or(0) + 5;
                     let bw = bw.min(width);
                     out.push(ChatLine::edge("▄", bw));
-                    for (line, md) in rows {
+                    for (line, md, cont) in rows {
                         let (style, rich) = md_ink(md, TEXT_BOLD);
                         let mut row = if rich {
                             ChatLine::marked_rich("▎  ", ACCENT_BOLD, line, style)
@@ -456,19 +754,16 @@ impl Chat {
                             ChatLine::marked("▎  ", ACCENT_BOLD, line, style)
                         };
                         row.bubble = Some(bw);
-                        out.push(row);
+                        out.push(row.joined(cont, md));
                     }
                     out.push(ChatLine::edge("▀", bw));
                 }
                 ChatRole::Assistant => {
                     self.push_reasoning(&mut out, message.thinking.as_deref(), width, false);
-                    for (line, md) in wrap_md(&message.text, width) {
+                    for (line, md, cont) in wrap_md_rows(&message.text, width) {
                         let (style, rich) = md_ink(md, TEXT);
-                        out.push(if rich {
-                            ChatLine::rich(line, style)
-                        } else {
-                            ChatLine::plain(line, style)
-                        });
+                        let row = if rich { ChatLine::rich(line, style) } else { ChatLine::plain(line, style) };
+                        out.push(row.joined(cont, md));
                     }
                     // The turn's numbers sit quietly under the reply they belong to.
                     if let Some(detail) = &message.detail {
@@ -476,19 +771,14 @@ impl Chat {
                     }
                 }
                 ChatRole::Notice => {
-                    for line in wrap_chat(&message.text, width) {
-                        out.push(ChatLine::plain(line, FAINT));
+                    for (line, md, cont) in wrap_md_rows(&message.text, width) {
+                        out.push(ChatLine::plain(line, FAINT).joined(cont, md));
                     }
                 }
                 ChatRole::Error => {
-                    let rows = wrap_chat(&message.text, width.saturating_sub(2));
-                    for (n, line) in rows.into_iter().enumerate() {
-                        out.push(ChatLine::marked(
-                            if n == 0 { "! " } else { "  " },
-                            RED,
-                            line,
-                            RED,
-                        ));
+                    let rows = wrap_md_rows(&message.text, width.saturating_sub(2));
+                    for (n, (line, md, cont)) in rows.into_iter().enumerate() {
+                        out.push(ChatLine::marked(if n == 0 { "! " } else { "  " }, RED, line, RED).joined(cont, md));
                     }
                 }
             }
@@ -506,13 +796,10 @@ impl Chat {
                     out.push(ChatLine::waiting());
                 }
             } else {
-                for (line, md) in wrap_md(answer, width) {
+                for (line, md, cont) in wrap_md_rows(answer, width) {
                     let (style, rich) = md_ink(md, TEXT);
-                    out.push(if rich {
-                        ChatLine::rich(line, style)
-                    } else {
-                        ChatLine::plain(line, style)
-                    });
+                    let row = if rich { ChatLine::rich(line, style) } else { ChatLine::plain(line, style) };
+                    out.push(row.joined(cont, md));
                 }
             }
         }
@@ -537,8 +824,8 @@ impl Chat {
         let thinking = thinking.trim_start_matches(['\n', '\r']);
         if self.show_thinking {
             out.push(ChatLine::marked("▾ ", FAINT, "reasoning", FAINT));
-            for line in wrap_chat(thinking, width.saturating_sub(2)) {
-                out.push(ChatLine::marked("▏ ", FAINT, line, GRAY));
+            for (line, md, cont) in wrap_md_rows(thinking, width.saturating_sub(2)) {
+                out.push(ChatLine::marked("▏ ", FAINT, line, GRAY).joined(cont, md));
             }
         } else {
             let what = if live {
@@ -596,11 +883,17 @@ impl Chat {
         // Rows that were already on screen keep their age; only new ones start
         // the fade now. This is why scrolling or a repaint never re-animates.
         let now = Instant::now();
+        // Scrolled back while a reply is written: the new rows arrive below
+        // and the text being read stays where it is.
+        if self.streaming && self.scroll > 0 && lines.len() > self.fade.len() {
+            self.scroll += lines.len() - self.fade.len();
+        }
         if self.fade.len() != lines.len() {
             self.fade.resize_with(lines.len(), || now);
         }
         let max_scroll = lines.len().saturating_sub(layout.chat_h);
-        let scroll = self.scroll.min(max_scroll);
+        self.scroll = self.scroll.min(max_scroll);
+        let scroll = self.scroll;
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(layout.chat_h);
 
@@ -628,6 +921,7 @@ impl Chat {
         }
 
         let raised_fg = motion::fg(RAISED_RGB);
+        let sel_bg = motion::bg(SELECTED_RGB);
         let t = motion::clock();
         let visible_rows = end - start;
         for (i, line) in lines[start..end].iter().enumerate() {
@@ -655,26 +949,39 @@ impl Chat {
                     }
                     return;
                 }
+                let base_bg = if line.bubble.is_some() { motion::bg(RAISED_RGB) } else { BACKDROP.to_string() };
                 if line.bubble.is_some() {
-                    row.set_bg(&motion::bg(RAISED_RGB));
+                    row.set_bg(&base_bg);
                 }
                 if let Some((glyph, glyph_style)) = line.lead {
                     row.t(&fade_style(glyph_style, alpha), glyph);
                 }
-                if line.rich {
-                    for (text, kind) in inline_runs(&line.text) {
-                        let style = match kind {
-                            Kind::Code => CODE,
-                            Kind::Bold => TEXT_BOLD,
-                            Kind::Italic => ITALIC,
-                            Kind::Link => LINK,
-                            Kind::Url => FAINT,
-                            Kind::Base => line.style,
-                        };
-                        row.t(&fade_style(style, alpha), &text);
+                let picked = self.selected_cols(start + i);
+                let mut col = 0;
+                for (style, text) in line.runs() {
+                    let style = fade_style(style, alpha);
+                    let Some((a, b)) = picked else {
+                        row.t(&style, &text);
+                        continue;
+                    };
+                    // Split the run where the selection starts and ends.
+                    let mut part = String::new();
+                    let mut part_on = false;
+                    for ch in text.chars() {
+                        let on = col >= a && col <= b;
+                        if on != part_on && !part.is_empty() {
+                            row.set_bg(if part_on { &sel_bg } else { &base_bg });
+                            row.t(&style, &std::mem::take(&mut part));
+                        }
+                        part_on = on;
+                        part.push(ch);
+                        col += width(ch.encode_utf8(&mut [0; 4]));
                     }
-                } else if !line.text.is_empty() {
-                    row.t(&fade_style(line.style, alpha), &line.text);
+                    if !part.is_empty() {
+                        row.set_bg(if part_on { &sel_bg } else { &base_bg });
+                        row.t(&style, &part);
+                    }
+                    row.set_bg(&base_bg);
                 }
                 if let Some(bw) = line.bubble {
                     row.pad(text_x + bw);
@@ -781,16 +1088,20 @@ impl Chat {
 
         // Footer: the keys, under the window. Each turn's numbers now sit
         // under its own reply.
-        let hint = if self.streaming {
+        let copied = self.copied.filter(|(t, _)| t.elapsed() < COPIED_FOR);
+        let copied_hint = copied.map(|(_, n)| format!("copied {} characters", with_commas(n)));
+        let hint = if let Some(text) = &copied_hint {
+            text.as_str()
+        } else if self.streaming {
             "generating  ·  esc or ctrl-c stops"
         } else if meta.thinking {
-            "↑↓ scroll  ·  ctrl-t reasoning  ·  /help  ·  ctrl-c quit"
+            "↑↓ scroll  ·  drag to copy  ·  ctrl-t reasoning  ·  /help  ·  ctrl-c quit"
         } else {
-            "↑↓ scroll  ·  /help  ·  ctrl-c quit"
+            "↑↓ scroll  ·  drag to copy  ·  /help  ·  ctrl-c quit"
         };
         {
             let mut row = PaneRow::at(&mut c, layout.footer_y, text_x, BACKDROP);
-            row.t(FAINT, &fit(hint, win.w));
+            row.t(if copied.is_some() { GRAY } else { FAINT }, &fit(hint, win.w));
             // On the right, where the last reply's experts came from: the
             // engine's tiers, as shares of the reads it made.
             if let (false, Some((tps, _, [card, ram, ssd]))) = (self.streaming, self.last) {
@@ -829,4 +1140,17 @@ where
     }
     let mut row = PaneRow::at(c, y, x, BACKDROP);
     f(&mut row);
+}
+
+/// Each character of `text` with the cell it starts at and its width.
+pub(crate) fn cells(text: &str) -> Vec<(char, usize, usize)> {
+    let mut col = 0;
+    text.chars()
+        .map(|ch| {
+            let cw = width(ch.encode_utf8(&mut [0; 4]));
+            let at = (ch, col, cw);
+            col += cw;
+            at
+        })
+        .collect()
 }

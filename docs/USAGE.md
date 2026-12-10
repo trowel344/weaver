@@ -179,8 +179,11 @@ back to a single stacked table of the same metrics.
 The selected model loads behind a loading screen; answers stream into the conversation as
 they are sampled, and the conversation's KV cache is kept for the next turn, so a follow-up
 prefills only the tokens added since the last reply. The chat view is a single borderless
-transcript, scrolling with the arrow keys, per-turn
-speed/context details under each reply, and `/clear`, `/help`, and `/quit` commands. When a
+transcript, scrolling with the arrow keys or the mouse wheel, per-turn
+speed/context details under each reply, and `/clear`, `/help`, and `/quit` commands. Drag
+over text to select it and it is copied when you let go (a double click copies a word);
+dragging past the top or bottom scrolls that way. Hold Shift for the terminal's own
+selection instead. When a
 checkpoint has a reasoning template (Qwen3-family), its thinking is shown in a dim block
 above the answer; `ctrl-t` collapses or expands it. `WEAVER_NO_TUI=1` restores the plain
 line-oriented loop for scripts.

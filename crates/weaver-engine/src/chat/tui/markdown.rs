@@ -139,6 +139,7 @@ pub(crate) fn link_at(rest: &str) -> Option<(&str, &str, usize)> {
     Some((label, url, 1 + mid + 2 + close + 1))
 }
 
+#[cfg(test)]
 pub(crate) fn wrap_chat(text: &str, max: usize) -> Vec<String> {
     wrap_md(text, max).into_iter().map(|(line, _)| line).collect()
 }
@@ -146,7 +147,14 @@ pub(crate) fn wrap_chat(text: &str, max: usize) -> Vec<String> {
 /// Wrap markdown into rows, tagging each with the block it came from. Fence
 /// lines are markup and dropped; their contents are kept verbatim. Inline spans
 /// are split later, per row, by [`inline_runs`].
+#[cfg(test)]
 pub(crate) fn wrap_md(text: &str, max: usize) -> Vec<(String, Md)> {
+    wrap_md_rows(text, max).into_iter().map(|(line, md, _)| (line, md)).collect()
+}
+
+/// [`wrap_md`], also marking each row that only continues the one above it
+/// (a wrapped paragraph or a cut code line), so a copy can join them back.
+pub(crate) fn wrap_md_rows(text: &str, max: usize) -> Vec<(String, Md, bool)> {
     let max = max.max(1);
     let mut out = Vec::new();
     // Model output is untrusted display text. Drop terminal control bytes so a
@@ -171,7 +179,7 @@ pub(crate) fn wrap_md(text: &str, max: usize) -> Vec<(String, Md)> {
         // cut long lines at the width instead of re-flowing words, which
         // collapsed indentation and misaligned columns.
         if in_fence || line.trim_start().starts_with('|') {
-            out.extend(hard_break(line.trim_end(), max).into_iter().map(|row| (row, Md::Code)));
+            out.extend(hard_break(line.trim_end(), max).into_iter().enumerate().map(|(i, row)| (row, Md::Code, i > 0)));
             continue;
         }
         let trimmed = line.trim();
@@ -182,23 +190,23 @@ pub(crate) fn wrap_md(text: &str, max: usize) -> Vec<(String, Md)> {
                 || marks.chars().all(|c| c == '*')
                 || marks.chars().all(|c| c == '_'))
         {
-            out.push(("─".repeat(max), Md::Rule));
+            out.push(("─".repeat(max), Md::Rule, false));
             continue;
         }
         let head = line.trim_start();
         // `### Heading`: the hashes are markup; the row is set bold.
         let hashes = head.chars().take_while(|c| *c == '#').count();
         if (1..=6).contains(&hashes) && head[hashes..].starts_with(' ') {
-            for piece in wrap_words(head[hashes..].trim_start(), max) {
-                out.push((piece, Md::Heading));
+            for (i, piece) in wrap_words(head[hashes..].trim_start(), max).into_iter().enumerate() {
+                out.push((piece, Md::Heading, i > 0));
             }
             continue;
         }
         // `> quoted` keeps its own gutter and loses the marker.
         if let Some(rest) = head.strip_prefix('>') {
             let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            for piece in wrap_words(rest, max.saturating_sub(2)) {
-                out.push((format!("▏ {piece}"), Md::Quote));
+            for (i, piece) in wrap_words(rest, max.saturating_sub(2)).into_iter().enumerate() {
+                out.push((format!("▏ {piece}"), Md::Quote, i > 0));
             }
             continue;
         }
@@ -217,20 +225,20 @@ pub(crate) fn wrap_md(text: &str, max: usize) -> Vec<(String, Md)> {
                 } else {
                     format!("{pad}  ")
                 };
-                out.push((format!("{lead}{piece}"), Md::Prose));
+                out.push((format!("{lead}{piece}"), Md::Prose, i > 0));
             }
             continue;
         }
         // Prose: keep the line's indent (nested lists) on every wrapped row.
         let pieces = wrap_words(line, max.saturating_sub(indent));
         if pieces.is_empty() {
-            out.push((String::new(), Md::Prose));
+            out.push((String::new(), Md::Prose, false));
         } else {
-            out.extend(pieces.into_iter().map(|p| (format!("{pad}{p}"), Md::Prose)));
+            out.extend(pieces.into_iter().enumerate().map(|(i, p)| (format!("{pad}{p}"), Md::Prose, i > 0)));
         }
     }
     if out.is_empty() {
-        out.push((String::new(), Md::Prose));
+        out.push((String::new(), Md::Prose, false));
     }
     out
 }

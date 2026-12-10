@@ -204,7 +204,11 @@ pub(crate) enum MouseKind {
     Click,
     WheelUp,
     WheelDown,
-    /// Any other button, a release, or a drag: nothing on these screens.
+    /// The mouse moved with the left button held (only with [`MouseOn::drag`]).
+    Drag,
+    /// The left button came up.
+    Release,
+    /// Any other button: nothing on these screens.
     Other,
 }
 
@@ -217,8 +221,8 @@ pub(crate) struct Mouse {
 }
 
 /// Mouse reporting (clicks and the wheel, SGR coordinates) while this lives.
-/// Only the start screen and the settings sheet take it: in the chat the
-/// terminal keeps the mouse, so text can be selected and copied as usual.
+/// The chat asks for drags as well ([`MouseOn::drag`]) and does its own text
+/// selection; most terminals still select natively with Shift held.
 pub(crate) struct MouseOn;
 
 impl MouseOn {
@@ -227,11 +231,18 @@ impl MouseOn {
         let _ = io::stdout().flush();
         MouseOn
     }
+
+    /// Clicks, the wheel, and motion while a button is held.
+    pub(crate) fn drag() -> MouseOn {
+        print!("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let _ = io::stdout().flush();
+        MouseOn
+    }
 }
 
 impl Drop for MouseOn {
     fn drop(&mut self) {
-        print!("\x1b[?1006l\x1b[?1000l");
+        print!("\x1b[?1006l\x1b[?1002l\x1b[?1000l");
         let _ = io::stdout().flush();
     }
 }
@@ -246,6 +257,8 @@ pub(crate) fn parse_sgr_mouse(rest: &[u8]) -> Option<(Mouse, usize)> {
     let press = rest[end] == b'M';
     let kind = match (b, press) {
         (0, true) => MouseKind::Click,
+        (0, false) => MouseKind::Release,
+        (32, true) => MouseKind::Drag,
         (64, _) => MouseKind::WheelUp,
         (65, _) => MouseKind::WheelDown,
         _ => MouseKind::Other,

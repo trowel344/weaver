@@ -234,11 +234,51 @@ pub fn default_safety_bytes(available_bytes: u64) -> u64 {
 /// kernel's estimate of what a new allocation can get: it counts the page
 /// cache as reclaimable, which is right — the expert container's 15 GiB of
 /// file cache is not a reason to refuse a 6 GiB KV cache.
+///
+/// Inside a memory limit (a container's `--memory`, a systemd `MemoryMax`), the
+/// host's figure is not what this process can get: a 6 GiB container on a
+/// 15 GiB laptop still sees 10 GiB in `MemAvailable`, and a RAM tier sized
+/// from that is killed by the limit. So it is the smaller of the two.
 pub fn mem_available_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
+    let host = kb * 1024;
+    Some(cgroup_memory().map_or(host, |(_, room)| host.min(room)))
+}
+
+/// The tightest cgroup v2 memory limit over this process (its own group and
+/// every group above it), and the room left under it: `memory.max` less
+/// `memory.current`, with the inactive file cache counted back in, as
+/// `MemAvailable` counts it. `None` with no limit, or on cgroup v1.
+pub fn cgroup_memory() -> Option<(u64, u64)> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/');
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let mut dir = root.join(rel);
+    let mut best: Option<(u64, u64)> = None;
+    loop {
+        if let Some(limit) = cgroup_room(&dir) {
+            if best.map_or(true, |b| limit.1 < b.1) {
+                best = Some(limit);
+            }
+        }
+        if dir == root || !dir.pop() || !dir.starts_with(root) {
+            break;
+        }
+    }
+    best
+}
+
+/// `(memory.max, room)` of one cgroup directory, when it has a limit.
+fn cgroup_room(dir: &std::path::Path) -> Option<(u64, u64)> {
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+    let max: u64 = read("memory.max")?.trim().parse().ok()?; // "max" means none
+    let current: u64 = read("memory.current")?.trim().parse().ok()?;
+    let inactive: u64 = read("memory.stat")
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("inactive_file ")).and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(0);
+    Some((max, max.saturating_sub(current).saturating_add(inactive).min(max)))
 }
 
 /// Headroom the host-RAM expert tier always leaves to everything else.

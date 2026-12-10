@@ -5,7 +5,36 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
-## [Unreleased]
+## [0.7.1] — 2026-12-10
+
+### Added
+
+- **Select and copy in the chat.** Drag over text to select it; letting go copies it
+  (through `wl-copy`, `xclip` or `xsel`, and OSC 52 for terminals that take it). A
+  double click copies a word. Wrapped paragraphs copy as one line, and markdown
+  markup and the reasoning gutter stay out of the copy. Drag above or below the
+  conversation and it scrolls that way, faster the further out. Shift-drag still
+  gives the terminal's own selection.
+- **The mouse wheel scrolls the chat**, also while a reply is being written; scrolled
+  back, the text you are reading stays put as new lines arrive.
+
+### Fixed
+
+- **Memory limits are respected.** In a container (`docker run --memory`) or under a
+  systemd `MemoryMax`, the RAM expert cache sized itself from the whole machine's free
+  memory and could be killed by the limit. Available memory is now the smaller of the
+  host's and the room under the tightest cgroup v2 limit; `weaver doctor` shows the
+  limit. The 35B under a 9 GiB cap: a 5.4 GiB cache, within it.
+- **`weaver <name>` with `--prompt` or a pipe** passed the words to `--model` as a
+  path and failed (`weaver ornith 35b --prompt …`); it now matches names as the
+  screens do.
+- **Pulled models are named properly**: `models--Qwen--Qwen2.5-0.5B-Instruct` read as
+  "models Qwen Qwen 2.5", and `weaver models` suggested `weaver models 0.5b`. After a
+  pull, weaver now suggests the short name (`weaver qwen 0.5b`); with no models, the
+  suggested first download suits the machine (1 GB on a CPU).
+- `weaver models | head` and the other print commands end quietly instead of
+  panicking on a closed pipe.
+- The README gives the `wget` form of the install line, for systems without `curl`.
 
 ## [0.7.0] — 2026-12-09
 

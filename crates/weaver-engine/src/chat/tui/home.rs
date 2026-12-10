@@ -21,6 +21,11 @@ use std::collections::HashMap;
 /// dropped, and a name that has neither part is left alone.
 pub(crate) fn pretty_name(name: &str) -> (String, String) {
     let name = name.rsplit('/').next().unwrap_or(name);
+    // A Hugging Face cache folder: `models--Qwen--Qwen2.5-0.5B-Instruct`.
+    let name = match name.strip_prefix("models--") {
+        Some(rest) => rest.rsplit("--").next().unwrap_or(rest),
+        None => name,
+    };
     // A sharded GGUF's first file: `…-00001-of-00002`.
     let name = match name.rfind("-of-") {
         Some(i) if i >= 6 && name[i + 4..].chars().all(|c| c.is_ascii_digit()) && name[i - 6..i].starts_with('-') => &name[..i - 6],
@@ -335,9 +340,11 @@ pub(crate) fn find_models(models: &[ModelEntry], query: &str) -> Vec<usize> {
         format!("{} {} {}", norm(&display_name(&e.name)), norm(&e.name), norm(&file))
     };
     // Each query word that begins one of the name's own words.
+    // Words of the name split at spaces, dashes and dots-between-words, so
+    // `0.5B` stays one word (`05b`) and `0.5b` in a query can match it whole.
     let whole = |e: &ModelEntry| {
-        let shown = display_name(&e.name).to_lowercase();
-        let parts: Vec<&str> = shown.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect();
+        let shown = display_name(&e.name);
+        let parts: Vec<String> = shown.split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '·')).map(norm).filter(|p| !p.is_empty()).collect();
         words.iter().filter(|w| parts.iter().any(|p| p.starts_with(w.as_str()))).count()
     };
     let ready = |e: &ModelEntry| !(e.gguf || e.import_name.is_some()) && e.info.is_ok();
@@ -1224,7 +1231,7 @@ impl Setup {
         match m.kind {
             MouseKind::WheelUp => return Some(Key::Up),
             MouseKind::WheelDown => return Some(Key::Down),
-            MouseKind::Other => return None,
+            MouseKind::Other | MouseKind::Drag | MouseKind::Release => return None,
             MouseKind::Click => {}
         }
         let hit = self.hits.borrow().iter().rev().find(|h| h.y == m.y && (h.x0..h.x1).contains(&m.x)).copied()?;
