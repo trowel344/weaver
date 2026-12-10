@@ -1055,6 +1055,12 @@ pub fn gqa_layer_prefill(
         return false;
     }
     let lg = |q: &Q4Dev| q.2.trailing_zeros() as i32;
+    // Room for the whole chunk first: a mirror that has to grow part-way
+    // through can find the card full, and a decline then is fatal.
+    if !super::kv_reserve_device(key, epoch, k_host, v_host, prior, *stable, prior + n, nkv, hd) {
+        declined("attention kv reserve", -1);
+        return false;
+    }
     let mut sub = sub_rows();
     let mut r0 = 0;
     while r0 < n {

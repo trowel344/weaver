@@ -1,6 +1,6 @@
 [package]
 name = "weaver-pager"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "MoE expert pager: pinned blob store and stage-decoupled NVMe->VRAM ring"

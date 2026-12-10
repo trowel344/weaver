@@ -2067,8 +2067,13 @@ impl ExpertSource for Q4Paged {
         }
         // Only what is neither resident nor already on its way, and never more
         // than half the cache: a speculative read must not push out the slots
-        // the current layer is still computing from.
-        let budget = self.cap / 2;
+        // the current layer is still computing from. Nor more than what is
+        // left once a whole layer (every expert of it, plus the staging
+        // window) has its room: on a small card (2 GB: ~80 slots) half the
+        // cache reserved for the next layer left the current one's chunks
+        // without a free slot.
+        let layer_need = self.n_experts + self.stage_m;
+        let budget = (self.cap / 2).min(self.cap.saturating_sub(layer_need));
         let mut todo = Vec::new();
         for &e in experts {
             if todo.len() >= budget {
@@ -2689,6 +2694,35 @@ mod tests {
         let a = moe_block(&p, &x, 2, 8, 0, &mut plain);
         let b = moe_block(&p, &x, 2, 8, 0, &mut ahead);
         assert_eq!(a, b, "read-ahead changed the numbers");
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn a_small_cache_keeps_room_for_a_whole_layer_after_a_lookahead() {
+        // A 2 GB card: fewer slots than two layers' experts. The look-ahead for
+        // the next layer used to reserve half the cache, and the current layer,
+        // announced in full, then found no free slot ("every slot is reserved").
+        if !gpu::init() {
+            return;
+        }
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-small-cache-{}.bin", std::process::id()));
+        let (hidden, inter, ne, nl) = (32usize, 32usize, 6usize, 3usize);
+        let layout = Layout::new(hidden, inter, 32);
+        write_q4_container(&tmp, &fixture(hidden, inter, ne, nl), 32).unwrap();
+        let mut paged = Q4Paged::new(Container::open(&tmp, layout.blob_bytes()).unwrap(), layout, ne, 8, true);
+        assert!(paged.on_gpu(), "device tier expected");
+        let all: Vec<u32> = (0..ne as u32).collect();
+        paged.prefetch_layer(1, &all);
+        assert!(paged.spec.len() <= 8 - ne, "the look-ahead took {} of 8 slots", paged.spec.len());
+        // Every expert of the current layer still gets a slot.
+        paged.begin_layer(0, &all);
+        let mut rem = all.clone();
+        while let Some(e) = paged.next_ready(0, &mut rem) {
+            let _ = paged.expert(0, e as usize);
+        }
+        assert!(rem.is_empty());
+        drop(paged);
         std::fs::remove_file(&tmp).ok();
     }
 

@@ -30,7 +30,7 @@ pub use kernels::{
 };
 pub use pf::*;
 pub use kv::{
-    attn_bytes, attn_decode, attn_kernel_ms, kv_append_device, kv_decode_append, kv_decode_append_next, kv_plan,
+    attn_bytes, attn_decode, attn_kernel_ms, kv_append_device, kv_reserve_device, kv_decode_append, kv_decode_append_next, kv_plan,
     kv_plan_tokens, kv_reserve, kv_view, mirror_bytes, set_attn_kernel, DevKvView,
 };
 pub use prefill::{

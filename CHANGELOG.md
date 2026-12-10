@@ -5,6 +5,22 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
+## [0.7.2] — 2026-12-10
+
+### Added
+
+- **Lower-end GPUs.** A 35B mixture of experts now runs with as little as 2 GB of free
+  VRAM, long prompts included. Measured on the 35B by holding VRAM back on an 8 GB card
+  (decode, tok/s, cold / 8k context): 6 GB free 21.3 / 21.5, 4 GB 19.8 / 17.6,
+  3 GB 19.0 / 15.6, 2 GB 17.0 / 14.3. With 6 GB of VRAM and an 8 GB machine, 14.4 cold.
+  Below about 1.5 GB free, weaver says so and why.
+  - A long prompt on a 2-6 GB card reserves the GPU's attention memory for the whole
+    prompt up front, and reads it on the host when that does not fit, instead of
+    stopping part-way.
+  - On a small card the next-layer read-ahead leaves room for the whole current layer.
+- `bench_a2` sizes its RAM tier the way `weaver` does (respecting cgroup limits) and
+  exits when it has no cache slots instead of waiting.
+
 ## [0.7.1] — 2026-12-10
 
 ### Added

@@ -731,6 +731,13 @@ pub fn moe_block_rs(
     }
     let wanted: Vec<u32> = (0..e).filter(|x| !buckets[*x].is_empty()).map(|x| x as u32).collect();
     crate::pftrace::add(13, tb);
+    // A small card (2 GB) holds fewer expert slots than one prefill chunk
+    // touches in a layer. This path announces the whole layer at once, so it
+    // would ask for slots the pager does not have; decline before anything is
+    // added and let the caller's path run the layer in slot-sized chunks.
+    if wanted.len() > experts.layer_capacity().unwrap_or(usize::MAX) {
+        return false;
+    }
     let tpg = std::time::Instant::now();
     experts.begin_layer(layer, &wanted);
     let tail = REWARM_TAIL.min(n);

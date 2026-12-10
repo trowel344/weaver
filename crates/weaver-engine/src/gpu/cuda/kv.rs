@@ -404,6 +404,32 @@ pub fn attn_decode(
 ///
 /// False (and nothing appended to the host buffers) when there is no device or
 /// no room; the caller then appends on the host as before.
+/// Make the layer's mirror hold `total` positions before a prefill starts
+/// appending its sub-batches. Growing it later, part-way through a prompt, can
+/// find the card full (the expert cache takes what is free), and by then the
+/// cache already holds part of the chunk, so the only way out is a crash.
+/// Reserving first turns that into a clean decline at the start, which the
+/// caller answers with the host path. False when the card cannot hold it.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_reserve_device(
+    key: usize,
+    epoch: u64,
+    k_host: &KvBuf,
+    v_host: &KvBuf,
+    prior: usize,
+    stable: usize,
+    total: usize,
+    nkv: usize,
+    hd: usize,
+) -> bool {
+    if !attn_on() || !super::init() || nkv == 0 || hd == 0 {
+        return false;
+    }
+    let reserve = kv_plan_tokens().max(total);
+    let mut map = kv_map().lock().expect("kv lock");
+    sync(&mut map, key, epoch, k_host, v_host, prior, stable, total, reserve, nkv, hd).is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn kv_append_device(
     key: usize,

@@ -119,11 +119,11 @@ fn busy_load() -> f64 {
 /// this box has 15 GB total.
 /// What `/proc/meminfo` says is free, in MiB. The RAM tier has to be sized from
 /// this rather than from total RAM: the dense f32 half is 5.8 GB of the 15 GB.
+/// What the app sees: the host's MemAvailable, or less under a cgroup limit
+/// (a container, a systemd `MemoryMax`), so runs in a capped scope are sized
+/// the way `weaver` would size them.
 fn mem_available_mib() -> Option<f64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb / 1024.0)
+    weaver_engine::budget::mem_available_bytes().map(|b| b as f64 / MIB)
 }
 
 fn rss_mib() -> f64 {
@@ -336,7 +336,9 @@ fn main() {
         (gib * (1u64 << 30) as f64 / layout.blob_bytes() as f64) as usize
     };
     if slots == 0 {
+        // Carrying on waits forever for a slot that never frees.
         eprintln!("bench_a2: no cache slots at all; this run cannot page");
+        std::process::exit(2);
     }
     let container = Container::open(&container_path, layout.blob_bytes()).expect("open container");
     // Optional: what the kernels cost on their own, with the drive and the cache
