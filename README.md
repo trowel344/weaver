@@ -66,7 +66,8 @@ free; `WEAVER_RAM_GIB=0` turns that off.
 
 - Linux x86_64 with AVX2.
 - An NVIDIA GPU, RTX 30-series or newer, for speed. 2 GB of free VRAM is enough for a 35B
-  mixture of experts (17 tok/s); more VRAM is faster. The CPU build runs everything, slowly.
+  mixture of experts (17 tok/s); more VRAM is faster. The CPU build runs everything: the
+  same 35B at about 9 tok/s on a 16 GB laptop with no GPU.
 - An NVMe SSD for models bigger than memory.
 
 Built and measured on an RTX 4060 Laptop (8 GB), 15 GB RAM, NVMe.

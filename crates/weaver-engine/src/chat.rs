@@ -692,6 +692,15 @@ impl Session {
                 // explicit `=0` still wins. Set before the load: the bf16 switch
                 // is read once, on first use.
                 default_on("WEAVER_HOST_BF16");
+                // The CPU build reads the dense half from RAM every token, so
+                // its 4-bit payload is a quarter of the traffic and leaves the
+                // RAM tier more room: 35B on the CPU, 4.5 -> 6.7 tok/s (tier
+                // 4.4 -> 5.9 GiB). Only with a solved payload: without one it
+                // would be round-to-nearest at load, which the GPU path also
+                // avoids by default.
+                if !use_gpu && dense.join("dense_payload.wvq4").exists() {
+                    default_on("WEAVER_DENSE_Q4");
+                }
                 if use_gpu {
                     default_on("WEAVER_DENSE_Q4");
                     // A dense half with no solved payload cannot be 4-bit until
@@ -880,8 +889,10 @@ impl Session {
                 // 6 GiB froze this box) and hands slots back when free memory
                 // drops under that.
                 let ram_gib = std::env::var("WEAVER_RAM_GIB").unwrap_or_else(|_| "auto".into());
+                // Without a card the tier is the CPU build's cache: its 64
+                // working slots are less than one token's experts.
                 let ram_slots = match ram_gib {
-                    v if use_gpu && v != "0" => {
+                    v if v != "0" => {
                         let avail = crate::budget::mem_available_bytes().unwrap_or(0);
                         // The host KV grows into the headroom as the prompt
                         // arrives, so what it will still take comes off first:

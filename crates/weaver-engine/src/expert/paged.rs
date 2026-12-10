@@ -1050,6 +1050,15 @@ impl Q4Paged {
     /// and keeps headroom); zero is a no-op, so one-tier behaviour stays the
     /// default. Ignored on the host tier, whose cache already is RAM.
     pub fn with_ram(mut self, cap: usize) -> Self {
+        // The CPU build: its slots are a small working set (64) and every miss
+        // was a drive read, 535 MB a token on the 35B. The tier sits behind
+        // them, inclusive: a drive read also lands a copy here, and a miss
+        // that finds one copies 1.6 MB from RAM instead of reading the SSD.
+        if cap > 0 && matches!(self.tier, Tier::Host) {
+            self.ram = Some(RamTier::new(self.layout.blob_bytes(), cap));
+            self.exclusive = false;
+            return self;
+        }
         if cap > 0 && matches!(self.tier, Tier::Device { .. }) {
             self.ram = Some(RamTier::new(self.layout.blob_bytes(), cap));
             // Exclusive by default: 35B at 99.6k real text, 6 GiB, 19.5 tok/s against
@@ -1086,6 +1095,76 @@ impl Q4Paged {
     /// Settled blobs held in the RAM tier.
     pub fn ram_resident(&self) -> usize {
         self.ram.as_ref().map(|r| r.resident.iter().flatten().count()).unwrap_or(0)
+    }
+
+    /// Fill host slot `slot` with `(layer, expert)`: from the RAM tier when it
+    /// holds a copy, else from the drive, keeping a copy in the tier.
+    fn host_fill(&mut self, slot: usize, layer: usize, expert: usize, tick: u64) {
+        if !self.ram_fill(slot, layer, expert, tick) {
+            self.disk_fill(layer, &[(slot, expert)], tick);
+        }
+    }
+
+    /// Copy `(layer, expert)` into host slot `slot` from the RAM tier. False
+    /// when the tier does not hold it.
+    fn ram_fill(&mut self, slot: usize, layer: usize, expert: usize, tick: u64) -> bool {
+        let blob = self.layout.blob_bytes();
+        let hit = self.ram.as_mut().and_then(|r| {
+            r.find(layer, expert).map(|rs| {
+                r.touch(rs, tick);
+                r.addr(rs)
+            })
+        });
+        let Some(src) = hit else { return false };
+        // SAFETY: the RAM slot holds this blob and nothing writes it here.
+        let from = unsafe { std::slice::from_raw_parts(src as *const u8, blob) };
+        self.host_slots[slot].as_mut_slice()[..blob].copy_from_slice(from);
+        self.stats.ram_hits += 1;
+        true
+    }
+
+    /// Read `(slot, expert)` pairs of `layer` from the drive, all at once (an
+    /// NVMe drive serves a handful of reads in about the time of one), and keep
+    /// a copy of each in the RAM tier.
+    fn disk_fill(&mut self, layer: usize, todo: &[(usize, usize)], tick: u64) {
+        let n_experts = self.n_experts;
+        let container = &self.container;
+        let mut want: Vec<Option<u32>> = vec![None; self.host_slots.len()];
+        for &(s, e) in todo {
+            want[s] = Some((layer * n_experts + e) as u32);
+        }
+        let jobs: Vec<(u32, &mut AlignedBuf)> = self
+            .host_slots
+            .iter_mut()
+            .zip(want)
+            .filter_map(|(buf, idx)| idx.map(|i| (i, buf)))
+            .collect();
+        let read = |idx: u32, buf: &mut AlignedBuf| {
+            container
+                .read_blob(idx, buf)
+                .unwrap_or_else(|e| panic!("read expert blob {idx} (layer {layer}): {e}"))
+        };
+        let bytes: usize = if jobs.len() == 1 {
+            jobs.into_iter().map(|(i, b)| read(i, b)).sum()
+        } else {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = jobs.into_iter().map(|(i, b)| sc.spawn(move || read(i, b))).collect();
+                hs.into_iter().map(|h| h.join().expect("expert read thread")).sum()
+            })
+        };
+        self.stats.bytes_read += bytes as u64;
+        self.stats.misses += todo.len() as u64;
+        let blob = self.layout.blob_bytes();
+        for &(s, e) in todo {
+            if let Some(r) = self.ram.as_mut() {
+                if let Some(rs) = r.claim(layer, e, tick) {
+                    // SAFETY: a claimed slot is ours until released.
+                    let to = unsafe { std::slice::from_raw_parts_mut(r.addr(rs) as *mut u8, blob) };
+                    to.copy_from_slice(&self.host_slots[s].as_slice()[..blob]);
+                    r.release(rs);
+                }
+            }
+        }
     }
 
     pub fn blob_index(&self, layer: usize, expert: usize) -> u32 {
@@ -1149,14 +1228,7 @@ impl Q4Paged {
         let idx = self.blob_index(layer, expert);
 
         if matches!(self.tier, Tier::Host) {
-            let bytes = self
-                .container
-                .read_blob(idx, &mut self.host_slots[slot])
-                .unwrap_or_else(|e| {
-                    panic!("read expert blob {idx} (layer {layer} expert {expert}): {e}")
-                });
-            self.stats.bytes_read += bytes as u64;
-            self.stats.misses += 1;
+            self.host_fill(slot, layer, expert, tick);
             self.reserved[slot] = false;
             self.resident[slot] = Some((layer, expert, 0, tick));
             return slot;
@@ -1820,14 +1892,10 @@ impl Q4Paged {
                     }
                 }
                 Tier::Host => {
-                    // The host tier is the correctness path and has no reader
-                    // threads; read ahead synchronously so the logic stays one
-                    // code path and a CPU build can test it.
-                    let n = self
-                        .container
-                        .read_blob(idx, &mut self.host_slots[slot])
-                        .unwrap_or_else(|err| panic!("prefetch read blob {idx}: {err}"));
-                    self.stats.bytes_read += n as u64;
+                    // The host tier has no reader threads; read ahead
+                    // synchronously so the logic stays one code path.
+                    let (l, e) = (idx as usize / self.n_experts, idx as usize % self.n_experts);
+                    self.host_fill(slot, l, e, self.tick);
                     self.reserved[slot] = false;
                 }
             }
@@ -1924,6 +1992,87 @@ impl ExpertSource for Q4Paged {
         ys: &mut [f32],
     ) -> bool {
         let l = self.layout;
+        // The CPU build: the layer's experts through the AVX2, threaded
+        // `cpu_experts::mlp_sum` (what the GPU build uses for RAM-served
+        // experts), instead of one single-threaded generic MLP per expert. On by
+        // default: here there is no launch to batch, only faster arithmetic.
+        if matches!(self.tier, Tier::Host) {
+            if ids.is_empty()
+                || (l.hidden, l.inter) != (hidden, inter)
+                || x.len() < hidden
+                || ys.len() < ids.len() * hidden
+                || ids.len() > self.cap
+                || !crate::cpu_experts::enabled()
+            {
+                return false;
+            }
+            // Every blob first, pinned so loading the next cannot evict one this
+            // layer still needs: a working slot (hit, or read from the drive),
+            // or a RAM-tier slot computed in place (no 1.6 MB copy; 87% of a
+            // token's experts on the 35B), held busy until the sum is done.
+            enum At {
+                Slot(usize),
+                Ram(usize, u64),
+            }
+            let mut at = Vec::with_capacity(ids.len());
+            let mut disk = Vec::new();
+            for &e in ids {
+                self.tick += 1;
+                let (tick, e) = (self.tick, e as usize);
+                if let Some(s) = self.find(layer, e) {
+                    self.touch(s);
+                    self.note_hit(s);
+                    self.reserved[s] = true;
+                    at.push(At::Slot(s));
+                    continue;
+                }
+                let ram = self.ram.as_mut().and_then(|r| {
+                    r.find(layer, e).map(|rs| {
+                        r.touch(rs, tick);
+                        r.acquire(rs);
+                        (rs, r.addr(rs))
+                    })
+                });
+                if let Some((rs, addr)) = ram {
+                    self.stats.ram_hits += 1;
+                    at.push(At::Ram(rs, addr));
+                    continue;
+                }
+                let s = self.victim();
+                self.resident[s] = Some((layer, e, 0, tick));
+                self.reserved[s] = true;
+                disk.push((s, e));
+                at.push(At::Slot(s));
+            }
+            if !disk.is_empty() {
+                let tick = self.tick;
+                self.disk_fill(layer, &disk, tick);
+            }
+            let pool = crate::cpu_experts::pool();
+            let bb = l.blob_bytes();
+            let t = std::time::Instant::now();
+            for (i, a) in at.iter().enumerate() {
+                let blob: &[u8] = match *a {
+                    At::Slot(s) => &self.host_slots[s].as_slice()[..bb],
+                    // SAFETY: the RAM slot holds this blob and is busy (not
+                    // evictable, not written) until released below.
+                    At::Ram(_, addr) => unsafe { std::slice::from_raw_parts(addr as *const u8, bb) },
+                };
+                crate::cpu_experts::mlp_sum(pool, &[(blob, 1.0)], &l, x, &mut ys[i * hidden..(i + 1) * hidden]);
+            }
+            crate::cpu_experts::note(ids.len(), t.elapsed().as_nanos() as u64);
+            for a in at {
+                match a {
+                    At::Slot(s) => self.reserved[s] = false,
+                    At::Ram(rs, _) => {
+                        if let Some(r) = self.ram.as_mut() {
+                            r.release(rs);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         if ids.len() < 2
             || !self.on_gpu()
             || (l.hidden, l.inter) != (hidden, inter)
@@ -2694,6 +2843,71 @@ mod tests {
         let a = moe_block(&p, &x, 2, 8, 0, &mut plain);
         let b = moe_block(&p, &x, 2, 8, 0, &mut ahead);
         assert_eq!(a, b, "read-ahead changed the numbers");
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    /// One expert's MLP on `x` through the generic (pre-fast-path) routine.
+    fn generic_mlp(p: &mut Q4Paged, layer: usize, e: usize, x: &[f32], hidden: usize, inter: usize) -> Vec<f32> {
+        match p.expert(layer, e) {
+            ExpertWeights::Q4(q) => crate::moe::expert_mlp_q4_rows(x, 1, &q, hidden, inter),
+            _ => panic!("a 4-bit pager handed back a non-4-bit expert"),
+        }
+    }
+
+    #[test]
+    fn cpu_tier_serves_an_evicted_expert_from_ram() {
+        // The CPU build keeps 64 working slots; an expert pushed out of them
+        // must come back from the RAM tier, not from the drive, unchanged.
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-cpu-ram-{}.bin", std::process::id()));
+        let (hidden, inter, ne, nl) = (32usize, 32usize, 6usize, 2usize);
+        let layout = Layout::new(hidden, inter, 32);
+        write_q4_container(&tmp, &fixture(hidden, inter, ne, nl), 32).unwrap();
+        let open = |cap| Q4Paged::new(Container::open(&tmp, layout.blob_bytes()).unwrap(), layout, ne, cap, false);
+        let mut paged = open(2).with_ram(16);
+        let mut plain = open(8);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i % 5) as f32 - 2.0) * 0.3).collect();
+        for e in 0..3 {
+            generic_mlp(&mut paged, 0, e, &x, hidden, inter);
+        }
+        let misses = paged.stats().misses;
+        assert_eq!(misses, 3);
+        let again = generic_mlp(&mut paged, 0, 0, &x, hidden, inter);
+        assert_eq!(paged.stats().misses, misses, "an evicted expert was read from the drive again");
+        assert_eq!(paged.stats().ram_hits, 1);
+        assert_eq!(again, generic_mlp(&mut plain, 0, 0, &x, hidden, inter));
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn cpu_fast_path_matches_the_generic_expert_mlp() {
+        if !crate::cpu_experts::enabled() {
+            return;
+        }
+        let mut tmp = std::env::temp_dir();
+        tmp.push(format!("weaver-engine-cpu-fast-{}.bin", std::process::id()));
+        let (hidden, inter, ne, nl) = (32usize, 32usize, 6usize, 2usize);
+        let layout = Layout::new(hidden, inter, 32);
+        write_q4_container(&tmp, &fixture(hidden, inter, ne, nl), 32).unwrap();
+        let open = |cap| Q4Paged::new(Container::open(&tmp, layout.blob_bytes()).unwrap(), layout, ne, cap, false);
+        // Four working slots. The first pass reads [1, 3, 4] from the drive,
+        // [0, 2, 5] then pushes them out, and the last pass computes them
+        // straight from the RAM tier.
+        let mut paged = open(4).with_ram(16);
+        let mut plain = open(8);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        for ids in [[1u32, 3, 4], [0, 2, 5], [1, 3, 4]] {
+            let mut ys = vec![0.0f32; ids.len() * hidden];
+            assert!(paged.expert_mlp_batch(1, &ids, &x, hidden, inter, &mut ys));
+            for (i, &e) in ids.iter().enumerate() {
+                let want = generic_mlp(&mut plain, 1, e as usize, &x, hidden, inter);
+                for (a, b) in ys[i * hidden..(i + 1) * hidden].iter().zip(&want) {
+                    assert!((a - b).abs() <= 1e-4 * (1.0 + b.abs()), "expert {e}: {a} vs {b}");
+                }
+            }
+        }
+        assert!(paged.stats().ram_hits > 0, "the second pass should hit the RAM tier");
+        assert!(paged.reserved.iter().all(|r| !r), "a working slot stayed pinned");
         std::fs::remove_file(&tmp).ok();
     }
 

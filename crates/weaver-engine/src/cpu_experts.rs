@@ -217,6 +217,9 @@ struct Shared {
 /// A fixed set of worker threads that run `n` indexed tasks of one closure.
 pub struct Pool {
     sh: Arc<Shared>,
+    /// One job at a time: the job slot and its counters are shared, so a
+    /// second submitter mid-job would overwrite them. Held for a whole `run`.
+    turn: Mutex<()>,
     workers: usize,
     joins: Vec<std::thread::JoinHandle<()>>,
 }
@@ -298,7 +301,7 @@ impl Pool {
                 }
             }));
         }
-        Pool { sh, workers, joins }
+        Pool { sh, turn: Mutex::new(()), workers, joins }
     }
 
     pub fn workers(&self) -> usize {
@@ -306,7 +309,21 @@ impl Pool {
     }
 
     /// Run `f(0..n)` across the workers and this thread; returns when all are done.
+    /// Waits its turn if another thread is running a job.
     pub fn run(&self, n: usize, f: &Task<'_>) {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        self.run_now(n, f);
+    }
+
+    /// [`Self::run`] unless another thread's job is running, in which case
+    /// nothing runs and this returns false (the caller has its own path).
+    pub fn try_run(&self, n: usize, f: &Task<'_>) -> bool {
+        let Ok(_turn) = self.turn.try_lock() else { return false };
+        self.run_now(n, f);
+        true
+    }
+
+    fn run_now(&self, n: usize, f: &Task<'_>) {
         if n == 0 {
             return;
         }
@@ -437,9 +454,73 @@ pub fn mlp_sum(pool: &Pool, blobs: &[(&[u8], f32)], l: &Layout, x: &[f32], y: &m
     }
 }
 
+/// Rows of a dense 4-bit projection per pool task.
+const GEMV_ROWS: usize = 64;
+
+/// `out = W x` for a dense 4-bit projection (`q`: `rows * cols / 2` nibbles,
+/// `s`: `ceil(cols / group)` scales per row), on the CPU through the AVX2 row
+/// kernel and the persistent pool. The CPU build's dense half went through a
+/// scalar table-lookup kernel that spawned fresh threads for every call (the
+/// 35B's ~250 projections a token): the main share of its decode time.
+/// False, with `out` untouched, when this CPU or the shape is not one the
+/// kernel takes, or another thread has the pool; the caller then uses the
+/// scalar path.
+pub fn gemv(q: &[u8], s: &[f32], rows: usize, cols: usize, group: usize, x: &[f32], out: &mut [f32]) -> bool {
+    let ng = cols.div_ceil(group);
+    if !avx2()
+        || cols % 16 != 0
+        || group % 32 != 0
+        || q.len() < rows * cols / 2
+        || s.len() < rows * ng
+        || x.len() < cols
+        || out.len() < rows
+    {
+        return false;
+    }
+    let px = Prepared::new(&x[..cols], group);
+    let rb = cols / 2;
+    let op = out.as_mut_ptr() as usize;
+    let px = &px;
+    pool().try_run(rows.div_ceil(GEMV_ROWS), &move |c| {
+        let (r0, r1) = (c * GEMV_ROWS, ((c + 1) * GEMV_ROWS).min(rows));
+        for r in r0..r1 {
+            let d = row_dot(&q[r * rb..(r + 1) * rb], &s[r * ng..(r + 1) * ng], cols, group, x, px);
+            // SAFETY: each r is written by exactly one task.
+            unsafe { *(op as *mut f32).add(r) = d };
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_gemv_matches_the_scalar_kernel() {
+        let (rows, cols, group) = (300usize, 256usize, 32usize);
+        let mut st = 7u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let ng = cols / group;
+        let mut q = vec![0u8; rows * cols / 2];
+        let mut sc = vec![0f32; rows * ng];
+        for r in 0..rows {
+            let row: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+            q4::quantize_row(&row, group, &mut q[r * cols / 2..(r + 1) * cols / 2], &mut sc[r * ng..(r + 1) * ng]);
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+        let mut want = vec![0f32; rows];
+        q4::gemv(&q, &sc, rows, cols, group, &x, &mut want, 1);
+        let mut got = vec![0f32; rows];
+        if !gemv(&q, &sc, rows, cols, group, &x, &mut got) {
+            return; // no AVX2 here
+        }
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() <= 1e-4 * (1.0 + b.abs()), "{a} vs {b}");
+        }
+    }
 
     fn blob(l: &Layout, seed: u64) -> Vec<u8> {
         let mut st = seed;

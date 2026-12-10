@@ -5,6 +5,22 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
+## [0.7.3] — 2026-12-10
+
+### Added
+
+- **The CPU build is about 12× faster on MoE models.** The 35B on a 16 GB laptop with
+  no GPU (i7-13620H): 0.7 tok/s in 0.7.2, 8.7 now. With 12 GB of RAM 5.8, with 8 GB 2.8.
+  - Experts get a RAM cache in the CPU build too, sized and guarded the way the GPU
+    build's is (3 GiB always left free, memory handed back under pressure). Before,
+    every token read every expert from the drive (0% hits; now 88%).
+  - A layer's experts run through the AVX2, multithreaded expert kernel the GPU build
+    already used for RAM-served experts, straight from the RAM cache (no copy), and a
+    layer's drive reads go out together.
+  - The dense half's 4-bit projections run on the same AVX2 kernel and thread pool,
+    instead of a scalar kernel that started new threads for every projection.
+  - A prompt's rows use the same path: a 23-token prompt answers after 9.7 s, not 16.4.
+
 ## [0.7.2] — 2026-12-10
 
 ### Added

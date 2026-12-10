@@ -1145,6 +1145,27 @@ pub fn moe_block(
             batched = true;
         }
     }
+    // The CPU build's prompt: each row's experts through the same fast path
+    // as decode, instead of one generic single-threaded MLP per expert (a
+    // 23-token prompt on the 35B took 13 s). The source's answer depends only
+    // on the layer's shape, never the row, so the first row decides.
+    if !batched && n > 1 && !experts.device_tier() {
+        let mut ys = vec![0.0f32; p.top_k * hidden];
+        for (r, (sel, w)) in routes.iter().enumerate() {
+            let ys = &mut ys[..sel.len() * hidden];
+            if !experts.expert_mlp_batch(layer, sel, &x[r * hidden..(r + 1) * hidden], hidden, p.inter, ys) {
+                assert!(r == 0, "expert source declined row {r} of a layer it accepted");
+                break;
+            }
+            let o = &mut out[r * hidden..(r + 1) * hidden];
+            for (i, &wt) in w.iter().enumerate() {
+                for (ov, yv) in o.iter_mut().zip(&ys[i * hidden..(i + 1) * hidden]) {
+                    *ov += wt * *yv;
+                }
+            }
+            batched = r + 1 == n;
+        }
+    }
 
     // Arrival order: `next_ready` returns whichever expert's bytes landed first,
     // so compute overlaps the reads still in flight. Float sums depend on their

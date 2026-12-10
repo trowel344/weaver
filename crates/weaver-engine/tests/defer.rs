@@ -56,6 +56,11 @@ impl ExpertSource for Blind {
     fn expert(&mut self, layer: usize, expert: usize) -> ExpertWeights<'_> {
         self.0.expert(layer, expert)
     }
+    // The same arithmetic as the pager it wraps (the CPU tier computes a
+    // layer's experts here): the two sources may differ only in deferral.
+    fn expert_mlp_batch(&mut self, layer: usize, ids: &[u32], x: &[f32], hidden: usize, inter: usize, ys: &mut [f32]) -> bool {
+        self.0.expert_mlp_batch(layer, ids, x, hidden, inter, ys)
+    }
     fn begin_layer(&mut self, layer: usize, experts: &[u32]) {
         self.0.begin_layer(layer, experts)
     }

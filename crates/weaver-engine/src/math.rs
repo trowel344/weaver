@@ -988,7 +988,9 @@ pub fn matvec_w(w: &W, rows: usize, cols: usize, x: &[f32], bias: Option<&[f32]>
             }
             // No card, or the card refused: the same nibbles, expanded inside the
             // dot product on the host.
-            weaver_pager::q4::gemv(&q.q, &q.s, rows, cols, q.group, xv, out, threads());
+            if !crate::cpu_experts::gemv(&q.q, &q.s, rows, cols, q.group, xv, out) {
+                weaver_pager::q4::gemv(&q.q, &q.s, rows, cols, q.group, xv, out, threads());
+            }
             add_bias(out, rows, bias);
         }
     }
@@ -1401,12 +1403,24 @@ mod tests {
                     for i in 0..n {
                         let mut want = vec![0.0f32; rows];
                         matvec_w(wk, rows, cols, &xs[i * cols..(i + 1) * cols], b, &mut want);
-                        assert_eq!(
-                            &got[i * rows..(i + 1) * rows],
-                            &want[..],
-                            "{name} {rows}x{cols} n={n} bias={} row {i}",
-                            b.is_some()
-                        );
+                        let got = &got[i * rows..(i + 1) * rows];
+                        if name.starts_with("q4") {
+                            // One row at 4 bits runs on the AVX2 kernel and the
+                            // batch on the scalar one: the same products, summed
+                            // in another order (as on a card, where the two are
+                            // different kernels too). The rounding grows with
+                            // the terms summed, not the result: scale by sqrt(cols).
+                            let tol = 1e-5 * ((cols as f32) / 64.0).sqrt().max(1.0);
+                            for (g, w) in got.iter().zip(&want) {
+                                assert!(
+                                    (g - w).abs() <= tol * (1.0 + w.abs()),
+                                    "{name} {rows}x{cols} n={n} bias={} row {i}: {g} vs {w}",
+                                    b.is_some()
+                                );
+                            }
+                        } else {
+                            assert_eq!(got, &want[..], "{name} {rows}x{cols} n={n} bias={} row {i}", b.is_some());
+                        }
                     }
                 }
             }
