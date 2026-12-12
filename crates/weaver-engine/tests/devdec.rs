@@ -1043,6 +1043,10 @@ fn faster_q4_gemms_throughput_and_error() {
     ] {
         for &outliers in &[false, true] {
             for mode in [1, 2] {
+                // w4a8 runs on int8 `mma` at k32: sm_80 and newer only.
+                if mode == 2 && !weaver_engine::gpu::has_sm80() {
+                    continue;
+                }
                 let iters = if rows * cols * n > 1 << 30 { 8 } else { 20 };
                 let (a, b, e) = weaver_engine::gpu::q4_gemm_selftest_mode(rows, cols, n, group, iters, mode, outliers)
                     .expect("selftest ran");
@@ -1064,5 +1068,71 @@ fn faster_q4_gemms_throughput_and_error() {
                 assert!(e[3] < 0.2, "mode {mode} {rows}x{cols}: max error {} of rms", e[3]);
             }
         }
+    }
+}
+
+/// A second card as an expert tier (`Q4Paged::with_peer`), here the same card
+/// under its own stream and arena so the path runs on one GPU: experts card 0
+/// evicts move there and are computed there, and every step's logits match the
+/// host reference as closely as card 0 alone does.
+#[test]
+fn peer_experts_computed_on_a_second_card_match_the_host() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    let dir = hybrid_wide();
+    let t = toks(40, 64, 9);
+    let mut outs: Vec<Vec<Vec<f32>>> = Vec::new();
+    let mut files = Vec::new();
+    // (device decode, card-0 slots, second card, filled at load): host
+    // reference, card 0 alone, the second card fed only by card 0's
+    // evictions, and the second card filled at load. 9 slots for 4 layers x 8
+    // experts: most requests miss card 0.
+    let cases = [(false, 64usize, false, false), (true, 9, false, false), (true, 9, true, false), (true, 9, true, true)];
+    for (k, &(device, slots, peer, fill)) in cases.iter().enumerate() {
+        let l = Model::load(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+        let mut m = l.model;
+        assert!(m.upload_to_gpu() > 0);
+        m.shed_dense_to_q4();
+        m.set_device_decode(device);
+        let c = m.cfg.clone();
+        let res = l.experts.expect("experts");
+        let mut path = std::env::temp_dir();
+        path.push(format!("weaver-devdec-peer-{}-{k}.bin", std::process::id()));
+        let cont = write_q4_container(&path, &res, 32).expect("container");
+        files.push(path);
+        let mut q = Q4Paged::new(cont, Layout::new(c.hidden, c.moe_intermediate, 32), c.n_experts, slots, true);
+        if peer {
+            std::env::set_var("WEAVER_PEER_GIB", "0.01");
+            std::env::set_var("WEAVER_PEER_FILL", if fill { "1" } else { "0" });
+            q = q.with_peer(weaver_engine::gpu::chosen_card());
+            std::env::remove_var("WEAVER_PEER_GIB");
+            std::env::remove_var("WEAVER_PEER_FILL");
+            assert!(q.peer_slots() > 0, "the second tier did not open");
+            if fill {
+                // Let the loader land everything, so decode meets a full card.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+        let mut o = vec![m.forward(&t[..5], &mut q)];
+        for i in 5..t.len() {
+            o.push(m.forward(&t[i..i + 1], &mut q));
+        }
+        if peer {
+            assert!(q.peer_hits > 0, "case {k}: no expert was computed on the second card");
+            if !fill {
+                assert!(q.peer_moves > 0, "nothing card 0 evicted moved to the second card");
+            }
+        }
+        outs.push(o);
+    }
+    for k in 1..outs.len() {
+        for (i, a) in outs[0].iter().enumerate() {
+            close(&outs[k][i], a, &format!("case {k} vs host, step {i}"));
+        }
+    }
+    for f in files {
+        std::fs::remove_file(f).ok();
     }
 }

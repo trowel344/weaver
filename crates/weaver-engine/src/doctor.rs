@@ -177,22 +177,33 @@ pub fn run() -> Result<(), String> {
     let p = crate::gpu::probe();
     let mut gpu_ok = false;
     match (&p.name, &p.error) {
+        (Some(name), _) if p.devices > 1 => {
+            // Several cards: one line each, the one Weaver runs on marked.
+            let chosen = crate::gpu::chosen_card();
+            let cards = crate::gpu::cards();
+            for c in &cards {
+                let free = c.free_bytes.map(|f| format!(", {} free", gib(f))).unwrap_or_default();
+                let mark = if c.index == chosen { "  <- used" } else { "" };
+                push(
+                    "gpu",
+                    format!("{}: {}, sm_{}{}, {}{free}{mark}", c.index, c.name, c.sm.0, c.sm.1, gib(c.total_bytes)),
+                    !c.usable(),
+                );
+            }
+            gpu_ok = cards.iter().any(|c| c.index == chosen && c.usable());
+            if !gpu_ok {
+                notes.push(format!(
+                    "GPU {chosen} cannot run the GPU path (it needs sm_75 or newer: RTX 20-series, GTX 16-series, T4 or later); pick another with --device N."
+                ));
+            }
+            let _ = name;
+        }
         (Some(name), _) => {
-            let sm_ok = p.sm.0 >= 8;
-            push(
-                "gpu",
-                format!(
-                    "{name}, sm_{}{}, {}{}",
-                    p.sm.0,
-                    p.sm.1,
-                    gib(p.total_bytes),
-                    if p.devices > 1 { format!(" ({} devices; Weaver uses the first)", p.devices) } else { String::new() }
-                ),
-                !sm_ok,
-            );
+            let sm_ok = p.sm.0 * 10 + p.sm.1 >= 75;
+            push("gpu", format!("{name}, sm_{}{}, {}", p.sm.0, p.sm.1, gib(p.total_bytes)), !sm_ok);
             if !sm_ok {
                 notes.push(format!(
-                    "{name} is sm_{}{}; the GPU path needs sm_80 or newer (RTX 30-series, A100 or later). Weaver will run on the CPU.",
+                    "{name} is sm_{}{}; the GPU path needs sm_75 or newer (RTX 20-series, GTX 16-series, T4 or later). Weaver will run on the CPU.",
                     p.sm.0, p.sm.1
                 ));
             }
@@ -205,7 +216,7 @@ pub fn run() -> Result<(), String> {
                     "The CUDA runtime reports \"{e}\". If this machine has an NVIDIA card, install or update its driver (`nvidia-smi` should list the card)."
                 ));
             } else {
-                notes.push("This is the CPU-only build. On an NVIDIA RTX 30-series or newer, install the CUDA build (install.sh picks it when `nvidia-smi` finds a card).".into());
+                notes.push("This is the CPU-only build. On an NVIDIA RTX 20-series, GTX 16-series or newer, install the CUDA build (install.sh picks it when `nvidia-smi` finds a card).".into());
             }
         }
         (None, None) => push("gpu", "none".into(), false),

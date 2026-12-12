@@ -16,6 +16,43 @@
 //! So the rule is: anything a caller can see has to exist on both sides, and
 //! the CPU side always says no.
 
+pub fn bind_thread() {}
+
+pub fn peer_init(_dev: i32) -> bool {
+    false
+}
+pub fn peer_free_bytes() -> Option<u64> {
+    None
+}
+pub fn peer_alloc(_bytes: usize) -> Option<u64> {
+    None
+}
+pub fn peer_copy_in(_dst: u64, _src: &[u8]) -> bool {
+    false
+}
+pub fn peer_from_main(_dst: u64, _src: u64, _bytes: usize) -> bool {
+    false
+}
+pub fn peer_moe(_x0: u64, _tab: &[[u64; 6]], _w: &[f32], _hidden: usize, _inter: usize, _group: usize) -> bool {
+    false
+}
+pub fn peer_join(_acc: u64, _hidden: usize) -> bool {
+    false
+}
+
+pub fn has_sm80() -> bool {
+    false
+}
+
+/// No cards in a CPU-only build.
+pub fn cards() -> Vec<super::Card> {
+    Vec::new()
+}
+
+pub fn chosen_card() -> i32 {
+    0
+}
+
 /// CPU-only builds: every entry point reports "no GPU", so callers fall back.
 pub fn probe() -> super::Probe {
     super::Probe {

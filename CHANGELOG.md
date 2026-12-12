@@ -5,6 +5,37 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
+## [0.8.0] — 2026-12-11
+
+### Added
+
+- **Older NVIDIA cards run on the GPU.** RTX 20-series, GTX 16-series and Tesla T4
+  (`sm_75`, Turing) now take the GPU path instead of the CPU one; the installer picks the
+  GPU build for them. On those cards the opt-in 8-bit GEMM and the TF32 GatedDeltaNet
+  scan are not used, and prompt attention at head size 256 (the Qwen3.5 family) runs on
+  the CPU, because it needs more shared memory than they have. Checked on a Tesla T4:
+  the test suite passes and the output matches this laptop's (Qwen3-30B-A3B mean NLL
+  3.1513 against 3.1506).
+- **Several GPUs.** `weaver doctor` lists every card and marks the one in use. Weaver
+  runs on the card with the most free memory unless `--device N` (or
+  `WEAVER_GPU_DEVICE`) picks one.
+- **A second GPU as an expert tier.** Its memory holds more experts, and it computes
+  the ones it holds, so only activations cross between the cards. At load a background
+  thread fills it from the drive. On two Tesla T4s with Ornith-1.5-35B-A3B, decode after
+  warm-up went from 41-46 to 47-49 tok/s with identical output; a short chat runs at the
+  same speed. The gain is small there because one T4 already holds 81% of the experts.
+  `WEAVER_PEER_DEVICE`, `WEAVER_PEER_GIB`, `WEAVER_PEER_FILL` (see docs/USAGE.md).
+
+### Fixed
+
+- Prompt attention that a card cannot launch (too little shared memory) is refused
+  before the layer appends anything, so the host path takes over cleanly instead of
+  stopping the program; a refused launch setting no longer leaves an error behind that
+  the next GPU step reported as its own.
+- With `--device`, the pager's reader threads used card 0 regardless.
+- The RAM-limit test failed inside a memory-limited container; the GPU self-test of the
+  opt-in 8-bit GEMM no longer runs where that GEMM cannot.
+
 ## [0.7.3] — 2026-12-10
 
 ### Added

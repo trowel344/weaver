@@ -123,6 +123,13 @@ pub fn mirror_bytes(width: KvWidth, cap: usize, nkv: usize, hd: usize) -> usize 
 }
 
 /// The device code for a width; the same numbering `weaver_gpu.cu` uses.
+/// Whether this card's shared memory takes the prefill attention at head size
+/// `hd` over a cache of `width` (head size 256 does not fit sm_75's 64 KB).
+pub fn fa_fits(hd: usize, width: KvWidth) -> bool {
+    let c = code(width);
+    c >= 0 && unsafe { super::ffi::wg_fa_fits(hd as i32, c) } != 0
+}
+
 fn code(width: KvWidth) -> i32 {
     match width {
         KvWidth::F32 => 0,

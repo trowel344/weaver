@@ -9,7 +9,7 @@ weaver
 ```
 
 The installer picks the CUDA build when it finds an NVIDIA GPU with compute
-capability 8.0 or newer (RTX 30-series and later) and the CPU build otherwise, checks
+capability 7.5 or newer (RTX 20-series, GTX 16-series, T4 and later) and the CPU build otherwise, checks
 the download against its SHA-256, and puts `weaver`, `pack_q4` and `loopedtrans_pack` in
 `~/.local/bin`.
 The CUDA build has the CUDA runtime linked in, so it needs only the NVIDIA driver
@@ -84,11 +84,14 @@ blobs are skipped.
 Weaver is research software tuned for one machine, and every number in this repository
 was measured on it. What it was built and tested on:
 
-- **GPU:** NVIDIA RTX 4060 Laptop, 8 GiB (Ada, `sm_89`). The release binary also
-  carries code for `sm_80`/`86`/`90` and PTX for newer cards; those run but are
-  untested. A source build targets `sm_89` unless `WEAVER_CUDA_ARCHS` says otherwise
-  (`WEAVER_CUDA_ARCHS=80,86,89,90 cargo build --release`). Cards older than `sm_80`
-  fall back to the CPU path.
+- **GPU:** NVIDIA RTX 4060 Laptop, 8 GiB (Ada, `sm_89`), and two Tesla T4s (Turing,
+  `sm_75`, 15 GiB each) on Kaggle for the older-card and multi-GPU paths. The release
+  binary also carries code for `sm_80`/`86`/`90` and PTX for newer cards; those run but
+  are untested. A source build targets `sm_89` unless `WEAVER_CUDA_ARCHS` says otherwise
+  (`WEAVER_CUDA_ARCHS=75,80,86,89,90 cargo build --release`). Cards older than `sm_75`
+  fall back to the CPU path. On `sm_75` the 8-bit GEMM and the TF32 GatedDeltaNet scan
+  are not used, and prompt attention at head size 256 (the Qwen3.5 family) runs on the
+  CPU: it needs more shared memory than those cards have.
 - **RAM / disk:** 15 GiB of RAM and an NVMe drive. The large MoE models stream experts
   from disk with `O_DIRECT`, so a fast SSD matters more than anything else.
 - **Software:** Linux and the NVIDIA driver for the prebuilt binary. Building from
@@ -103,6 +106,29 @@ every feature still runs, just slowly. That is a design rule (below), checked in
 Face and packs it if it is a mixture of experts; `bench/MODELS.md` lists the ones
 measured here and the manual packing commands. The correctness suite needs small fixtures in `target/hf/`, which
 `bench/ref_logits.py` builds (it needs Python with `torch` and `transformers`).
+
+## Several GPUs
+
+With more than one NVIDIA card, `weaver doctor` lists them all and marks the one Weaver
+runs on. By default that is the card with the most free memory (a desktop's display card
+usually has less); `--device N` or `WEAVER_GPU_DEVICE=N` picks one.
+
+A second usable card becomes more room for experts, and it computes the experts it
+holds: only each token's activations cross between the cards, a few kilobytes per
+layer. At load a background thread fills it with experts read from the drive, so once
+it is full a model that fits across both cards reads nothing from the drive. Settings:
+
+- `WEAVER_PEER_DEVICE=N` picks the second card, `off` turns it off (default: the
+  emptiest other card that can run the GPU path);
+- `WEAVER_PEER_GIB=G` caps the memory it uses (default: all it has free but 768 MiB);
+- `WEAVER_PEER_FILL=0` skips the fill at load (the card then takes only what the main
+  card evicts).
+
+Measured on two Tesla T4s (15 GiB each) with Ornith-1.5-35B-A3B: decode after warm-up
+went from 41-46 to 47-49 tok/s, with the same output. That gain is small because one T4
+already holds 81% of the experts; the second card matters most where one card holds
+little of the model and RAM cannot cover the rest. A short chat runs at the same speed
+either way while the fill is still going.
 
 ## Building from source
 

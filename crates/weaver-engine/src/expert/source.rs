@@ -78,6 +78,14 @@ pub trait ExpertSource {
         None
     }
 
+    /// Experts of `layer` that a second card holds and computes in place
+    /// (`gpu::peer_moe`): each id with its `[gate q, gate s, up q, up s, down q,
+    /// down s]` addresses there and its quantization group. They are not
+    /// announced to the main card. Sources without a second card hold none.
+    fn peer_take(&mut self, _layer: usize, _experts: &[u32]) -> Vec<(u32, [u64; 6], usize)> {
+        Vec::new()
+    }
+
     /// Hand back the next expert whose weights are ready, blocking only when none
     /// are.
     ///

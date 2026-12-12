@@ -400,6 +400,10 @@ fn main() {
     });
     let prefetch_m: usize = if router_m.is_some() { 0 } else { pf.parse().unwrap_or(0) };
     let mut experts = experts.with_ram(ram_cap).with_prefetch(prefetch_m);
+    if let Some(dev) = gpu::peer_card() {
+        experts = experts.with_peer(dev);
+        eprintln!("  peer: {} slots on GPU {dev}", experts.peer_slots());
+    }
     if let Some(m) = router_m {
         experts = experts.with_router_prefetch(m);
     }
@@ -876,6 +880,15 @@ fn main() {
     let disk_gbs = d.bytes_read as f64 / dt / 1e9;
     let vram = gpu::mem_info().map(|(f, t)| (t - f) as f64 / MIB).unwrap_or(0.0);
 
+    if experts.peer_slots() > 0 {
+        println!(
+            "A2PEER slots={} computed_there={} moved_there={} per_token={:.1}",
+            experts.peer_slots(),
+            experts.peer_hits,
+            experts.peer_moves,
+            experts.peer_hits as f64 / decode.max(1) as f64
+        );
+    }
     if weaver_engine::cpu_experts::enabled() {
         let (n, calls, ns) = weaver_engine::cpu_experts::counts();
         println!(

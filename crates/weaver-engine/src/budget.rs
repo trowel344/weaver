@@ -1029,7 +1029,13 @@ mod tests {
         // back between the three reads. 64 MiB is far below anything the
         // budget decides on.
         let slack = 64 << 20;
-        let (lo, hi) = (before.min(after), before.max(after));
+        let (mut lo, mut hi) = (before.min(after), before.max(after));
+        // Inside a memory-limited cgroup (a container, a notebook service) the
+        // engine reports the room under the limit when that is smaller.
+        if let Some((_, room)) = cgroup_memory() {
+            lo = lo.min(room);
+            hi = hi.min(room);
+        }
         assert!(
             avail + slack >= lo && avail <= hi + slack,
             "engine read {avail} outside direct reads [{lo}, {hi}]"

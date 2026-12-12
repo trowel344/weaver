@@ -1977,6 +1977,22 @@ mod imp {
                             }
                             false
                         } else {
+                            // A second card's experts go first, queued at once, so
+                            // both cards compute together (`gpu::peer_moe`); card 0
+                            // then runs the rest as before and adds the peer's sum at
+                            // the end. Deferred experts stay deferred.
+                            let peer: Vec<(u32, [u64; 6], usize)> = {
+                                let cand: Vec<u32> = wanted.iter().copied().filter(|e| !late_ids.contains(e)).collect();
+                                experts.peer_take(i, &cand)
+                            };
+                            if let Some(&(_, _, pg)) = peer.first() {
+                                let tab: Vec<[u64; 6]> = peer.iter().map(|p| p.1).collect();
+                                let pw: Vec<f32> = peer.iter().map(|p| wt_of(p.0)).collect();
+                                if !crate::gpu::peer_moe(b.normed, &tab, &pw, hidden, inter, pg) {
+                                    return None;
+                                }
+                            }
+                            let wanted: Vec<u32> = wanted.iter().copied().filter(|e| !peer.iter().any(|p| p.0 == *e)).collect();
                         let resident: Vec<bool> =
                                 wanted.iter().map(|&e| experts.is_resident(i, e as usize) == Some(true)).collect();
                             // CPU experts (on by default; `WEAVER_CPU_EXPERTS=0`): what the RAM tier holds is
@@ -2119,6 +2135,9 @@ mod imp {
                                 if !expert_one(ew, wt_of(ex), inter, hidden, b, pin_in, in_y, &mut nfall, &xn, &mut mk) {
                                     return None;
                                 }
+                            }
+                            if !peer.is_empty() && !crate::gpu::peer_join(b.x, hidden) {
+                                return None;
                             }
                             shared_in
                         };

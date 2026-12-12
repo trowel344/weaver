@@ -32,6 +32,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+// sm_75 (Turing: RTX 20 / GTX 16 / T4) lacks `cp.async`, the k16 half-precision
+// and k32 int8 `mma` shapes, and TF32. On that pass the helpers below fall back:
+// synchronous copies, two k8 `mma`s per k16, and the int8 and TF32 kernels are
+// never launched (the host picks the fp16 GEMM and the recurrent scan).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define WG_SM75 1
+#else
+#define WG_SM75 0
+#endif
+
+// The card's compute capability as major * 10 + minor, set by `wg_init`.
+static int g_sm = 0;
+// Shared memory one block may opt in to on that card, set by `wg_init`.
+static size_t g_smem_optin = 0;
+// The card `wg_init` chose, or -1 before it ran.
+static int g_dev = -1;
+
 // --- allocation failures must not poison later error checks ---------------------
 //
 // A failed cudaMalloc is not sticky, but it stays pending in the runtime's
@@ -94,10 +111,55 @@ static int wg_streams(void) {
 
 extern "C" {
 
+// Put the calling thread on the card `wg_init` chose. The current device is
+// per thread: a helper thread that never set it talks to card 0, which with
+// `--device 1` opens a second context there and routes its copies the long way.
+void wg_bind_thread(void) {
+    if (g_dev >= 0) cudaSetDevice(g_dev);
+}
+
+// Whether the card has sm_80's tensor-core shapes (int8 k32, TF32, cp.async).
+int wg_has_sm80(void) { return g_sm >= 80; }
+
 int wg_count(void) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
     return n;
+}
+
+
+// Card `i`: its name, compute capability, memory, and free memory. Free memory
+// needs a context on the card, so it is measured only on a card this process
+// is not using yet, and that context is released again (`cudaDeviceReset` on
+// the active card would free every buffer the engine holds). -1 when unknown.
+int wg_device_info(int i, char *name, int name_len, int *major, int *minor, long long *total,
+                   long long *free_bytes) {
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, i) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    snprintf(name, (size_t)name_len, "%s", p.name);
+    *major = p.major;
+    *minor = p.minor;
+    *total = (long long)p.totalGlobalMem;
+    *free_bytes = -1;
+    if (i == g_dev) {
+        size_t f = 0, t = 0;
+        if (cudaMemGetInfo(&f, &t) == cudaSuccess) *free_bytes = (long long)f;
+        return 0;
+    }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (cudaSetDevice(i) == cudaSuccess) {
+        size_t f = 0, t = 0;
+        if (cudaMemGetInfo(&f, &t) == cudaSuccess) *free_bytes = (long long)f;
+        cudaDeviceReset();
+    }
+    cudaGetLastError();
+    if (g_dev >= 0) cudaSetDevice(g_dev);
+    else cudaSetDevice(prev);
+    return 0;
 }
 
 /* What `weaver doctor` reports: driver and runtime versions, and device 0's
@@ -153,16 +215,21 @@ int wg_init(int device) {
         return -1;
     }
     if (device >= n) device = 0;
-    // The kernels use cp.async and int8 mma (sm_80+). An older card would
-    // fail at its first launch; refusing it here sends the engine to the CPU path.
+    // The kernels need sm_75 (tensor-core `mma` at k8, `ldmatrix`); sm_80 and
+    // newer get `cp.async`, k16/k32 `mma` and TF32. An older card would fail at
+    // its first launch; refusing it here sends the engine to the CPU path.
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return -1;
-    if (prop.major < 8) {
-        fprintf(stderr, "weaver: %s is sm_%d%d; the GPU path needs sm_80 or newer, using the CPU\n",
+    if (prop.major * 10 + prop.minor < 75) {
+        fprintf(stderr, "weaver: %s is sm_%d%d; the GPU path needs sm_75 or newer, using the CPU\n",
                 prop.name, prop.major, prop.minor);
         return -1;
     }
-    return (int)cudaSetDevice(device);
+    g_sm = prop.major * 10 + prop.minor;
+    g_smem_optin = prop.sharedMemPerBlockOptin;
+    const cudaError_t set = cudaSetDevice(device);
+    if (set == cudaSuccess) g_dev = device;
+    return (int)set;
 }
 
 int wg_mem_info(long long *free_bytes, long long *total_bytes) {
@@ -1245,12 +1312,27 @@ int wg_gemv_q4_many(int n, const void *qb, const void *sb, const int *rows, int 
 #define GM_BK 32
 #define GM_LD (GM_BK + 8)  // halves per smem row: 80 B, conflict-free fragment loads
 
+// sm_75 has `mma` at k8 only: a k16 product is the k8 product of its first
+// half (a0, a1, b0: columns 0-7) plus that of its second (a2, a3, b1).
+__device__ __forceinline__ void wg_mma1688(float *c, uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
 __device__ __forceinline__ void wg_mma16816(float *c, const uint32_t *a, const uint32_t *b) {
+#if WG_SM75
+    wg_mma1688(c, a[0], a[1], b[0]);
+    wg_mma1688(c, a[2], a[3], b[1]);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
         "{%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 __device__ __forceinline__ uint32_t wg_h2bits(__half2 h) {
@@ -1447,13 +1529,27 @@ __global__ __launch_bounds__(128) void wg_gemm_tc(const void *__restrict__ wv,
 #define G2_BK 64
 #define G2_LD (G2_BK + 8)  // halves per smem row: 144 B, the same conflict-free offset pattern
 
+// On sm_75 the copies are plain synchronous loads and stores: the double
+// buffer then fills in order, and the commit and wait have nothing to do.
 __device__ __forceinline__ void g2_cp16(void *smem, const void *gmem) {
+#if WG_SM75
+    *(uint4 *)smem = *(const uint4 *)gmem;
+#else
     const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+#endif
 }
-__device__ __forceinline__ void g2_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void g2_commit() {
+#if !WG_SM75
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 template <int N>
-__device__ __forceinline__ void g2_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void g2_wait() {
+#if !WG_SM75
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 // Four packed bytes (eight nibbles, low first) -> four half2 of nibble - 8, exact.
 __device__ __forceinline__ uint4 g2_deq8(unsigned int w) {
@@ -1645,30 +1741,54 @@ __global__ __launch_bounds__(256) void wg_gemm_q4v2(const void *__restrict__ wv,
 #define G3_LDB 80  // bytes per int8 smem row: 20 words, conflict-free for a 4-byte fragment read
 
 __device__ __forceinline__ void g2_cp8(void *smem, const void *gmem) {
+#if WG_SM75
+    *(uint2 *)smem = *(const uint2 *)gmem;
+#else
     const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
+#endif
 }
 
+// int8 `mma` at k32 is sm_80+; on sm_75 the w4a8 GEMM is never chosen
+// (`wg_gemm_mode`), so this is unreachable there.
 __device__ __forceinline__ void wg_mma_s8(int *c, const uint32_t *a, const uint32_t *b) {
+#if WG_SM75
+    __trap();
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
         "{%0,%1,%2,%3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 __device__ __forceinline__ void wg_mma_s8_init(int *d, const uint32_t *a, const uint32_t *b, int init) {
+#if WG_SM75
+    __trap();
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
         "{%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(init));
+#endif
 }
 __device__ __forceinline__ void wg_mma_f16(uint32_t *c, const uint32_t *a, const uint32_t *b) {
+#if WG_SM75
+    // Two k8 products, as in `wg_mma16816`.
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, "
         "{%0,%1};\n"
         : "+r"(c[0]), "+r"(c[1])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 // Eight nibbles (low first) -> eight (q / 8) fp16, exact: 0x5800 | n is 128 + n/8.
@@ -2030,6 +2150,7 @@ static int wg_gemm_mode(void) {
     if (mode < 0) {
         const char *e = getenv("WEAVER_GEMM_MODE");
         mode = !e ? 0 : !strcmp(e, "f16acc") ? 1 : !strcmp(e, "w4a8") ? 2 : 0;
+        if (mode == 2 && g_sm < 80) mode = 0;  // int8 `mma` at k32 is sm_80+
     }
     return mode;
 }
@@ -2249,6 +2370,7 @@ extern "C" int wg_gemm_q4_selftest_mode(int rows, int cols, int n, int log2group
                                         int outliers, float *ms_v2, float *ms_new, double *err) {
     if (rows <= 0 || cols <= 0 || n <= 0 || cols % G2_BK || (1 << log2group) % 32) return -2;
     if (mode != 1 && mode != 2) return -2;
+    if (mode == 2 && g_sm < 80) return -2;  // int8 `mma` at k32: sm_80+
     if (wg_streams() != 0) return -1;
     const int ngroups = (cols + (1 << log2group) - 1) >> log2group;
     const long wn = (long)rows * cols / 8, sn = (long)rows * ngroups, xn = (long)n * cols,
@@ -4553,11 +4675,12 @@ static int wg_gdn_scan_cfg(int dk, int dv, int *cw, int *ks, int *threads, size_
     const int per = 2 * dk + c;
     if ((per + 2 + th - 1) / th > 4) return -2;
     const size_t sm = ((size_t)dk * c + 2 * (size_t)(per + 2) + (size_t)k * c + c) * sizeof(float);
-    if (sm > 99 * 1024) return -2;
+    if (sm > 99 * 1024 || (g_smem_optin && sm > g_smem_optin)) return -2;  // over this card's limit
     static size_t smem_set = 0;
     if (sm > 48 * 1024 && smem_set < sm) {
         if (cudaFuncSetAttribute(wg_gdn_scan, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)sm) != cudaSuccess) {
+            cudaGetLastError();  // a pending error would fail the caller's next launch
             return -1;
         }
         smem_set = sm;
@@ -4747,6 +4870,10 @@ __device__ __forceinline__ void wg_mma3x(FC &c, const FA &a, const FB &b) {
 __global__ __launch_bounds__(256) void wg_gdn_chunk_scan(
     const float *__restrict__ ws, float *__restrict__ obuf, float *__restrict__ state, int nseg,
     int nvh, int nch) {
+#if WG_SM75
+    // TF32 is sm_80+; `wg_gdn_chunk_ok` keeps sm_75 on the recurrent scan.
+    __trap();
+#else
     using namespace nvcuda;
     extern __shared__ __align__(32) float sm[];
     float *S = sm, *Dm = S + GC_D * 32, *D2 = Dm + GC_C * 32, *Tq = D2 + GC_C * 32;
@@ -4825,6 +4952,7 @@ __global__ __launch_bounds__(256) void wg_gdn_chunk_scan(
         __syncthreads();
     }
     for (int e = tid; e < GC_D * 32; e += 256) st[(size_t)(e >> 5) * GC_D + (e & 31)] = S[e];
+#endif
 }
 
 static float *g_gc_ws = NULL;
@@ -4833,6 +4961,7 @@ static size_t g_gc_wscap = 0;
 // Whether the chunked scan takes this shape (and the card has its workspace).
 // WEAVER_GDN_CHUNK=0 turns it off.
 static bool wg_gdn_chunk_ok(int dk, int dv, int cd, int nkh, int nvh) {
+    if (g_sm < 80) return false;  // its scan runs on TF32 tensor cores
     const char *env = getenv("WEAVER_GDN_CHUNK");  // read per call: tests flip it
     const bool on = !(env && env[0] == '0');
     if (!on || dk != GC_D || dv != GC_D || (cd & 3) || nkh <= 0 || nvh % nkh) return false;
@@ -4840,6 +4969,7 @@ static bool wg_gdn_chunk_ok(int dk, int dv, int cd, int nkh, int nvh) {
     if (!attr) {
         if (cudaFuncSetAttribute(wg_gdn_chunk_prep, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)GC_PREP_SMEM) != cudaSuccess) {
+            cudaGetLastError();
             return false;
         }
         attr = true;
@@ -5032,6 +5162,17 @@ constexpr int wg_fa_smem() {
 }
 
 __device__ __forceinline__ void wg_cp_async(void *smem, const void *gmem, int bytes, bool pred) {
+#if WG_SM75
+    // A predicated-off `cp.async` zero-fills; so does this.
+    if (bytes == 16) {
+        *(uint4 *)smem = pred ? *(const uint4 *)gmem : make_uint4(0, 0, 0, 0);
+    } else if (bytes == 8) {
+        *(uint2 *)smem = pred ? *(const uint2 *)gmem : make_uint2(0, 0);
+    } else {
+        *(unsigned *)smem = pred ? *(const unsigned *)gmem : 0u;
+    }
+    return;
+#endif
     const unsigned int sa = (unsigned int)__cvta_generic_to_shared(smem);
     const int sz = pred ? bytes : 0;
     if (bytes == 16) {
@@ -5042,8 +5183,16 @@ __device__ __forceinline__ void wg_cp_async(void *smem, const void *gmem, int by
         asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(sa), "l"(gmem), "r"(sz));
     }
 }
-__device__ __forceinline__ void wg_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void wg_cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void wg_cp_commit() {
+#if !WG_SM75
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void wg_cp_wait_all() {
+#if !WG_SM75
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
 
 // SPLIT = 1: 8 warps. Warp w serves query rows (w & 3) * 16 and the key half
 // (w >> 2) of every 32-key tile; the two halves keep separate online-softmax
@@ -5364,6 +5513,9 @@ static int wg_fa_run(const float *q_host, int n, int qpos0, const KT *k_host, co
             cudaFuncSetAttribute(wg_fa_prefill<HD, KT, 1>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  wg_fa_smem<HD, KT>()) != cudaSuccess) {
+            // More than this card allows (head size 256 on sm_75). Clear the
+            // error: left pending, the caller's next launch would report it.
+            cudaGetLastError();
             return -1;
         }
         attr = true;
@@ -5492,6 +5644,29 @@ static int wg_fa_dispatch(const float *q, int n, int qpos0, const void *k, const
                                          vss, dev, nh, nkv, stride, scale, gated, out, qsub, seg, q_dev, out_dev);
     }
     return -2;
+}
+
+// Shared memory the prefill attention needs at this head size and KV width,
+// against what one block may have on this card (`sharedMemPerBlockOptin`:
+// 64 KB on sm_75, 99 KB on sm_86/89, 227 KB on sm_90). Asked before a layer
+// appends anything: past the append there is no way back to the host path.
+template <int HD>
+static size_t wg_fa_need(int kvtype) {
+    switch (kvtype) {
+        case 0: return wg_fa_smem<HD, float>();
+        case 1: return wg_fa_smem<HD, __half>();
+        case 2: return wg_fa_smem<HD, uint16_t>();
+        case 3: return wg_fa_smem<HD, int8_t>();
+        default: return (size_t)-1;
+    }
+}
+
+extern "C" int wg_fa_fits(int hd, int kvtype) {
+    const size_t need = hd == 64    ? wg_fa_need<64>(kvtype)
+                        : hd == 128 ? wg_fa_need<128>(kvtype)
+                        : hd == 256 ? wg_fa_need<256>(kvtype)
+                                    : (size_t)-1;
+    return g_smem_optin == 0 || need <= g_smem_optin;
 }
 
 extern "C" {
@@ -6458,6 +6633,225 @@ extern "C" int wg_d_wsum(float *x, const float *ys, const float *w, int n, int h
                          const float *c_last) {
     wg_d_wsum_kernel<<<(hidden + 255) / 256, 256, 0, g_stream>>>(x, ys, w, n, hidden, c_last);
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// A second card ("the peer") as an expert tier that computes in place.
+//
+// The peer holds experts card 0 has no room for, and runs them where they are:
+// a token's normed row (hidden floats) goes over, the weighted sum of those
+// experts comes back, ~8 KB each way per layer instead of 1.6 MB per expert.
+// Its work is queued on its own stream before card 0 computes its own experts,
+// so the two cards run at once; `wg_peer_join` makes card 0's stream wait for
+// the peer's sum and adds it in.
+//
+// The peer runs the same `wg_d_*` steps as card 0. They launch on `g_stream`,
+// so while queuing peer work `g_stream` is pointed at the peer's stream (this
+// is single-threaded: only the decode thread calls these). The peer may be
+// card 0 itself (`WEAVER_PEER_DEVICE=<own card>`): a separate stream and
+// arena on one card, which exercises every copy and wait without a second
+// GPU.
+// ---------------------------------------------------------------------------
+static int g_peer = -1;
+static cudaStream_t g_ps = NULL;       // on the peer
+static cudaEvent_t g_pev_done = NULL;  // on the peer: its sum has landed on card 0
+static cudaEvent_t g_pev_x = NULL;     // on card 0: the row is ready to send
+static cudaEvent_t g_pev_tab = NULL;   // on the peer: the last tables have been copied
+static unsigned long long *g_ptab_host = NULL;  // pinned: the copies are asynchronous
+static float *g_pw_host = NULL;
+static int g_ptab_host_m = 0;
+static float *g_px = NULL, *g_pgu = NULL, *g_ph = NULL, *g_pys = NULL, *g_py = NULL, *g_pw = NULL;
+static unsigned long long *g_ptab = NULL;
+static int g_pcap_m = 0, g_pcap_hidden = 0, g_pcap_inter = 0;
+static float *g_py0 = NULL;  // on card 0: the peer's sum
+static int g_py0_cap = 0;
+
+static inline void wg_on_peer(void) { cudaSetDevice(g_peer); }
+static inline void wg_on_main(void) { cudaSetDevice(g_dev); }
+
+extern "C" int wg_peer_init(int dev) {
+    if (g_dev < 0) return -1;
+    if (g_peer >= 0) return g_peer == dev ? 0 : -1;
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || dev < 0 || dev >= n) return -1;
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.major * 10 + prop.minor < 75) return -1;
+    if (cudaSetDevice(dev) != cudaSuccess) return -1;
+    if (dev != g_dev) cudaDeviceEnablePeerAccess(g_dev, 0);  // direct copies where the board allows
+    cudaGetLastError();
+    if (cudaStreamCreateWithFlags(&g_ps, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g_pev_done, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&g_pev_tab, cudaEventDisableTiming) != cudaSuccess) {
+        wg_on_main();
+        return -1;
+    }
+    wg_on_main();
+    if (dev != g_dev) cudaDeviceEnablePeerAccess(dev, 0);
+    cudaGetLastError();
+    if (cudaEventCreateWithFlags(&g_pev_x, cudaEventDisableTiming) != cudaSuccess) return -1;
+    g_peer = dev;
+    return 0;
+}
+
+extern "C" int wg_peer_device(void) { return g_peer; }
+
+// Free memory on the peer, for sizing its arena.
+extern "C" int wg_peer_mem_info(long long *free_bytes, long long *total_bytes) {
+    if (g_peer < 0) return -1;
+    wg_on_peer();
+    size_t f = 0, t = 0;
+    const cudaError_t e = cudaMemGetInfo(&f, &t);
+    wg_on_main();
+    if (e != cudaSuccess) return -1;
+    *free_bytes = (long long)f;
+    *total_bytes = (long long)t;
+    return 0;
+}
+
+extern "C" void *wg_peer_alloc(size_t bytes) {
+    if (g_peer < 0) return NULL;
+    wg_on_peer();
+    void *p = NULL;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        p = NULL;
+    }
+    wg_on_main();
+    return p;
+}
+
+// Host bytes into peer memory (a blob read from the RAM tier or the drive).
+extern "C" int wg_peer_copy_in(void *dst, const void *src, size_t bytes) {
+    if (g_peer < 0) return -1;
+    wg_on_peer();
+    const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_ps);
+    const cudaError_t w = e == cudaSuccess ? cudaStreamSynchronize(g_ps) : e;
+    wg_on_main();
+    return w == cudaSuccess ? 0 : -1;
+}
+
+// Card 0 memory into peer memory: an expert card 0 evicts moves over instead
+// of being dropped. Synchronous, ordered after everything queued on card 0's
+// stream (the slot's last readers), so the slot may be refilled afterwards.
+extern "C" int wg_peer_from_main(void *dst, const void *src, size_t bytes) {
+    if (g_peer < 0) return -1;
+    // The peer slot being overwritten may still be read by the last queued
+    // peer work: wait for it (recorded at the end of every `wg_peer_moe`).
+    if (g_ptab_host_m > 0 && cudaStreamWaitEvent(g_stream, g_pev_done, 0) != cudaSuccess) return -1;
+    if (cudaMemcpyPeerAsync(dst, g_peer, src, g_dev, bytes, g_stream) != cudaSuccess) return -1;
+    return cudaStreamSynchronize(g_stream) == cudaSuccess ? 0 : -1;
+}
+
+static int wg_peer_grow(int m, int hidden, int inter) {
+    if (m <= g_pcap_m && hidden <= g_pcap_hidden && inter <= g_pcap_inter) return 0;
+    m = m > g_pcap_m ? m : g_pcap_m;
+    hidden = hidden > g_pcap_hidden ? hidden : g_pcap_hidden;
+    inter = inter > g_pcap_inter ? inter : g_pcap_inter;
+    cudaFree(g_px); cudaFree(g_pgu); cudaFree(g_ph); cudaFree(g_pys); cudaFree(g_py); cudaFree(g_pw);
+    cudaFree(g_ptab);
+    g_px = g_pgu = g_ph = g_pys = g_py = g_pw = NULL;
+    g_ptab = NULL;
+    g_pcap_m = g_pcap_hidden = g_pcap_inter = 0;
+    if (cudaMalloc(&g_px, (size_t)hidden * 4) != cudaSuccess ||
+        cudaMalloc(&g_pgu, (size_t)2 * m * inter * 4) != cudaSuccess ||
+        cudaMalloc(&g_ph, (size_t)m * inter * 4) != cudaSuccess ||
+        cudaMalloc(&g_pys, (size_t)m * hidden * 4) != cudaSuccess ||
+        cudaMalloc(&g_py, (size_t)hidden * 4) != cudaSuccess ||
+        cudaMalloc(&g_pw, (size_t)m * 4) != cudaSuccess ||
+        cudaMalloc(&g_ptab, (size_t)6 * m * 8) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    g_pcap_m = m;
+    g_pcap_hidden = hidden;
+    g_pcap_inter = inter;
+    return 0;
+}
+
+// Queue `m` peer-resident experts on the row `x0` (card 0, `hidden` floats,
+// produced on card 0's stream). `tab` is host memory, per expert
+// `[gate_q, gate_s, up_q, up_s, down_q, down_s]` addresses on the peer; `w`
+// their routing weights. Returns at once; `wg_peer_join` collects the sum.
+extern "C" int wg_peer_moe(const float *x0, const unsigned long long *tab, const float *w, int m,
+                           int hidden, int inter, int log2group) {
+    if (g_peer < 0 || m <= 0) return -1;
+    if (g_py0_cap < hidden) {
+        cudaFree(g_py0);
+        g_py0 = NULL;
+        g_py0_cap = 0;
+        if (cudaMalloc(&g_py0, (size_t)hidden * 4) != cudaSuccess) {
+            cudaGetLastError();
+            return -1;
+        }
+        g_py0_cap = hidden;
+    }
+    if (cudaEventRecord(g_pev_x, g_stream) != cudaSuccess) return -1;
+    // The last call's tables must have left the host buffers before they are
+    // rewritten (the copies are asynchronous); that was early in its queue.
+    if (g_ptab_host_m > 0 && cudaEventSynchronize(g_pev_tab) != cudaSuccess) return -1;
+    if (g_ptab_host_m < m) {
+        cudaFreeHost(g_ptab_host);
+        cudaFreeHost(g_pw_host);
+        g_ptab_host = NULL;
+        g_pw_host = NULL;
+        g_ptab_host_m = 0;
+        if (cudaMallocHost(&g_ptab_host, (size_t)6 * m * 8) != cudaSuccess ||
+            cudaMallocHost(&g_pw_host, (size_t)m * 4) != cudaSuccess) {
+            cudaGetLastError();
+            return -1;
+        }
+        g_ptab_host_m = m;
+    }
+    unsigned long long *lay = g_ptab_host;
+    memcpy(g_pw_host, w, (size_t)m * 4);
+    // The tables in the order the grouped launches read them (as devdec lays
+    // out its own): gate/up interleaved q, then their s, then down q, down s.
+    for (int e = 0; e < m; ++e) {
+        const unsigned long long *t = tab + 6 * e;
+        lay[2 * e] = t[0];
+        lay[2 * e + 1] = t[2];
+        lay[2 * m + 2 * e] = t[1];
+        lay[2 * m + 2 * e + 1] = t[3];
+        lay[4 * m + e] = t[4];
+        lay[5 * m + e] = t[5];
+    }
+    wg_on_peer();
+    int rc = wg_peer_grow(m, hidden, inter);
+    cudaStream_t s0 = g_stream;
+    if (rc == 0) {
+        g_stream = g_ps;
+        rc = (cudaStreamWaitEvent(g_ps, g_pev_x, 0) == cudaSuccess &&
+              cudaMemcpyPeerAsync(g_px, g_peer, x0, g_dev, (size_t)hidden * 4, g_ps) == cudaSuccess &&
+              cudaMemcpyAsync(g_ptab, lay, (size_t)6 * m * 8, cudaMemcpyHostToDevice, g_ps) == cudaSuccess &&
+              cudaMemcpyAsync(g_pw, g_pw_host, (size_t)m * 4, cudaMemcpyHostToDevice, g_ps) == cudaSuccess &&
+              cudaEventRecord(g_pev_tab, g_ps) == cudaSuccess &&
+              cudaMemsetAsync(g_py, 0, (size_t)hidden * 4, g_ps) == cudaSuccess)
+                 ? 0
+                 : -1;
+        if (rc == 0) rc = wg_d_q4_grouped(g_ptab, g_ptab + 2 * m, 2 * m, inter, hidden, log2group, g_px, g_pgu);
+        if (rc == 0) rc = wg_d_silu_mul_pairs(g_pgu, g_ph, m, inter);
+        if (rc == 0) rc = wg_d_q4_grouped_x(g_ptab + 4 * m, g_ptab + 5 * m, m, hidden, inter, log2group, g_ph, g_pys);
+        if (rc == 0) rc = wg_d_wsum(g_py, g_pys, g_pw, m, hidden, NULL);
+        if (rc == 0 && cudaMemcpyPeerAsync(g_py0, g_dev, g_py, g_peer, (size_t)hidden * 4, g_ps) != cudaSuccess) rc = -1;
+        if (rc == 0 && cudaEventRecord(g_pev_done, g_ps) != cudaSuccess) rc = -1;
+        g_stream = s0;
+    }
+    wg_on_main();
+    if (rc != 0) cudaGetLastError();
+    return rc;
+}
+
+__global__ void wg_peer_add_kernel(float *acc, const float *y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) acc[i] += y[i];
+}
+
+// Card 0's stream waits for the peer's sum and adds it into `acc` (card 0).
+extern "C" int wg_peer_join(float *acc, int hidden) {
+    if (g_peer < 0 || !g_py0) return -1;
+    if (cudaStreamWaitEvent(g_stream, g_pev_done, 0) != cudaSuccess) return -1;
+    wg_peer_add_kernel<<<(hidden + 255) / 256, 256, 0, g_stream>>>(acc, g_py0, hidden);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 // The GatedDeltaNet decode step, split across blocks: grid (value heads, value
@@ -10473,6 +10867,11 @@ __global__ void pf_kv_put_q4_kernel(const float *k, const float *v, unsigned cha
 #define AM_LD 136
 
 __device__ __forceinline__ void pf_mma(float *c, const unsigned *a, unsigned b0, unsigned b1) {
+#if WG_SM75
+    wg_mma1688(c, a[0], a[1], b0);
+    wg_mma1688(c, a[2], a[3], b1);
+    return;
+#endif
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])

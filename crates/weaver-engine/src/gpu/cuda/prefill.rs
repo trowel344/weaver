@@ -520,6 +520,10 @@ pub fn attn_prefill_with(
     if n == 0 || qsub == 0 || seg == 0 || !super::init() || !matches!(hd, 64 | 128 | 256) || nkv == 0 || nh % nkv != 0 {
         return false;
     }
+    if !super::fa_fits(hd, k.width()) {
+        declined("attention shared memory", -1);
+        return false;
+    }
     let len = qpos0 + n;
     let kv_elems = len * nkv * hd;
     if q.len() < n * nh * stride || out.len() < n * nh * hd || k.len() < kv_elems || v.len() < kv_elems {
@@ -830,6 +834,10 @@ pub fn attn_prefill_mirror(
     if n == 0 || !super::init() || !matches!(hd, 64 | 128 | 256) || nkv == 0 || nh % nkv != 0 {
         return false;
     }
+    if !super::fa_fits(hd, view.width) {
+        declined("attention (mirror) shared memory", -1);
+        return false;
+    }
     if view.len < qpos0 + n || q.len() < n * nh * stride || out.len() < n * nh * hd {
         return false;
     }
@@ -1055,6 +1063,12 @@ pub fn gqa_layer_prefill(
         return false;
     }
     let lg = |q: &Q4Dev| q.2.trailing_zeros() as i32;
+    // An attention this card cannot launch would fail after the append (head
+    // size 256 on sm_75): ask first, while declining is still clean.
+    if !super::fa_fits(hd, k_host.width()) {
+        declined("attention shared memory", -1);
+        return false;
+    }
     // Room for the whole chunk first: a mirror that has to grow part-way
     // through can find the card full, and a decline then is fatal.
     if !super::kv_reserve_device(key, epoch, k_host, v_host, prior, *stable, prior + n, nkv, hd) {

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "weaver-engine"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "weaver-model",
  "weaver-pager",
@@ -12,8 +12,8 @@ dependencies = [
 
 [[package]]
 name = "weaver-model"
-version = "0.7.3"
+version = "0.8.0"
 
 [[package]]
 name = "weaver-pager"
-version = "0.7.3"
+version = "0.8.0"

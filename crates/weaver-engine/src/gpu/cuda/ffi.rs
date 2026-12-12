@@ -14,6 +14,33 @@
 extern "C" {
     pub(crate) fn wg_init(device: i32) -> i32;
     pub(crate) fn wg_count() -> i32;
+    pub(crate) fn wg_has_sm80() -> i32;
+    pub(crate) fn wg_fa_fits(hd: i32, kvtype: i32) -> i32;
+    pub(crate) fn wg_bind_thread();
+    pub(crate) fn wg_peer_init(dev: i32) -> i32;
+    pub(crate) fn wg_peer_mem_info(free_bytes: *mut i64, total_bytes: *mut i64) -> i32;
+    pub(crate) fn wg_peer_alloc(bytes: usize) -> *mut u8;
+    pub(crate) fn wg_peer_copy_in(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_peer_from_main(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
+    pub(crate) fn wg_peer_moe(
+        x0: *const f32,
+        tab: *const u64,
+        w: *const f32,
+        m: i32,
+        hidden: i32,
+        inter: i32,
+        log2group: i32,
+    ) -> i32;
+    pub(crate) fn wg_peer_join(acc: *mut f32, hidden: i32) -> i32;
+    pub(crate) fn wg_device_info(
+        i: i32,
+        name: *mut std::ffi::c_char,
+        name_len: i32,
+        major: *mut i32,
+        minor: *mut i32,
+        total: *mut i64,
+        free_bytes: *mut i64,
+    ) -> i32;
     pub(crate) fn wg_probe(
         name: *mut std::ffi::c_char,
         name_len: i32,

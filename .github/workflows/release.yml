@@ -4,7 +4,7 @@ name: Release
 # them to a GitHub release:
 #
 #   weaver-x86_64-linux-cuda.tar.gz   CUDA runtime linked in statically; needs only
-#                                     the NVIDIA driver. sm_80/86/89/90 + PTX.
+#                                     the NVIDIA driver. sm_75/80/86/89/90 + PTX.
 #   weaver-x86_64-linux-cpu.tar.gz    no GPU code at all.
 #
 # Asset names carry no version, so releases/latest/download/<name> always works.
@@ -43,7 +43,7 @@ jobs:
 
       - name: Build
         env:
-          WEAVER_CUDA_ARCHS: "80,86,89,90"
+          WEAVER_CUDA_ARCHS: "75,80,86,89,90"
           # .cargo/config.toml builds for the local CPU (target-cpu=native), which on
           # a runner could mean AVX-512 and a binary that dies with SIGILL on a
           # user's machine. Release binaries target x86-64-v3: AVX2 + FMA, 2013 on.

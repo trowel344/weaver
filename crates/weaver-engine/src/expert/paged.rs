@@ -464,6 +464,105 @@ impl Pool {
 /// With a GPU, the cache is device slots and host memory only ever holds one
 /// staging buffer per reader. Without one, the cache is host slots — slower, but
 /// the CPU path must always work (GOALS.md hard limit 3).
+/// Expert slots on a second card, computed where they sit (`gpu::peer_moe`).
+/// With card 0 it forms one cache with no copies twice: what card 0 evicts
+/// moves here, and a decode miss that finds its expert here costs a few KB of
+/// activations each way instead of a 1.6 MB read.
+struct PeerTier {
+    base: u64,
+    blob: usize,
+    /// `(layer, expert, last_tick)`. A slot the loader is still filling holds
+    /// its expert with tick `u64::MAX` (never the eviction choice) and is not
+    /// in `index` until its bytes have landed.
+    resident: Vec<Option<(usize, usize, u64)>>,
+    index: HashMap<(usize, usize), usize>,
+    /// The loader's reports: `(slot, layer, expert)` once a blob has landed.
+    landed: Option<Receiver<(usize, usize, usize)>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    loader: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for PeerTier {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.loader.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl PeerTier {
+    /// Take what the loader has finished into the index.
+    fn drain(&mut self) {
+        let Some(rx) = self.landed.as_ref() else { return };
+        let mut done = false;
+        loop {
+            match rx.try_recv() {
+                Ok((slot, layer, expert)) => {
+                    if self.index.contains_key(&(layer, expert)) {
+                        // A demotion got there first: the slot is spare.
+                        self.resident[slot] = None;
+                    } else {
+                        self.resident[slot] = Some((layer, expert, 0));
+                        self.index.insert((layer, expert), slot);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            // Slots the loader never reached (it stopped early) are free again.
+            for r in self.resident.iter_mut() {
+                if matches!(r, Some((_, _, u64::MAX))) {
+                    *r = None;
+                }
+            }
+            self.landed = None;
+        }
+    }
+
+    fn find(&self, layer: usize, expert: usize) -> Option<usize> {
+        self.index.get(&(layer, expert)).copied()
+    }
+
+    fn addr(&self, slot: usize) -> u64 {
+        self.base + (slot * self.blob) as u64
+    }
+
+    fn touch(&mut self, slot: usize, tick: u64) {
+        if let Some(r) = self.resident[slot].as_mut() {
+            r.2 = tick;
+        }
+    }
+
+    /// An empty slot, else the least recently used, now holding `(layer, expert)`.
+    fn claim(&mut self, layer: usize, expert: usize, tick: u64) -> usize {
+        let slot = self.resident.iter().position(|r| r.is_none()).unwrap_or_else(|| {
+            // The loader's pending slots carry tick u64::MAX: never chosen while
+            // a filled one exists.
+            self.resident
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.map_or(0, |x| x.2))
+                .map_or(0, |(i, _)| i)
+        });
+        if matches!(self.resident[slot], Some((_, _, u64::MAX))) {
+            // Every slot is still being filled: nothing to give up yet.
+            return usize::MAX;
+        }
+        if let Some((l, e, _)) = self.resident[slot] {
+            self.index.remove(&(l, e));
+        }
+        self.resident[slot] = Some((layer, expert, tick));
+        self.index.insert((layer, expert), slot);
+        slot
+    }
+}
+
 enum Tier {
     Host,
     Device {
@@ -493,6 +592,11 @@ pub struct Q4Paged {
     host_slots: Vec<AlignedBuf>,
     /// Optional host-RAM tier between the drive and VRAM (`with_ram`).
     ram: Option<RamTier>,
+    /// Optional second card (`with_peer`).
+    peer: Option<PeerTier>,
+    /// Experts computed on the second card, and those moved there.
+    pub peer_hits: u64,
+    pub peer_moves: u64,
     /// Exclusive RAM tier (the default; `WEAVER_RAM_MODE=inclusive` restores the old
     /// copy-on-read tier): a blob lives in VRAM or
     /// in RAM, not both. VRAM evictions are demoted into RAM, promotions empty
@@ -658,6 +762,8 @@ impl Q4Paged {
                 let bf = map_file.clone();
                 let out = done_tx.clone();
                 joins.push(thread::spawn(move || {
+                    // On the chosen card, before the pin and the copy stream.
+                    gpu::bind_thread();
                     let mut buf = AlignedBuf::new(blob);
                     // SAFETY: declared after `buf`, so it is dropped first and
                     // the pages are unlocked before the buffer is freed, on
@@ -772,6 +878,9 @@ impl Q4Paged {
             tier,
             host_slots,
             ram: None,
+            peer: None,
+            peer_hits: 0,
+            peer_moves: 0,
             exclusive: false,
             // LRU by default, measured: at 1280 slots the same 16-step decode ran
             // 68.9% hits with LRU and 36.9% with aging-LFU. Frequency pinning keeps
@@ -1066,6 +1175,102 @@ impl Q4Paged {
             self.exclusive = std::env::var("WEAVER_RAM_MODE").map(|v| v != "inclusive").unwrap_or(true);
         }
         self
+    }
+
+    /// A second card as an expert tier: its memory (`gpu::peer_budget`) for
+    /// slots, computed there. Card `dev` may be the main card itself (a separate
+    /// arena, for testing the path on one GPU). A no-op off the GPU path or when
+    /// the card cannot be opened.
+    pub fn with_peer(mut self, dev: i32) -> Self {
+        if !self.on_gpu() || !gpu::peer_init(dev) {
+            return self;
+        }
+        let blob = self.layout.blob_bytes();
+        let bytes = gpu::peer_budget(gpu::peer_free_bytes().unwrap_or(0));
+        let n = ((bytes / blob as u64) as usize).min(self.n_layers * self.n_experts);
+        if n == 0 {
+            return self;
+        }
+        let Some(base) = gpu::peer_alloc(n * blob) else { return self };
+        let mut tier = PeerTier {
+            base,
+            blob,
+            resident: vec![None; n],
+            index: HashMap::new(),
+            landed: None,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            loader: None,
+        };
+        // Fill it now, in the background, instead of only with what card 0
+        // evicts (which, at a 99% hit rate, is almost nothing: measured 0.3
+        // experts a token on the 35B). Two cards that hold the whole model
+        // then read nothing from the drive once this is done. Layers are
+        // filled back to front: card 0 meets the front layers first, so it
+        // takes those on demand while the loader works from the other end.
+        // `WEAVER_PEER_FILL=0` keeps the eviction-only behaviour.
+        if std::env::var("WEAVER_PEER_FILL").map(|v| v != "0").unwrap_or(true) {
+            let total = self.n_layers * self.n_experts;
+            let plan: Vec<(usize, u32)> = (0..total.min(n))
+                .map(|k| (k, (total - 1 - k) as u32))
+                .collect();
+            for &(slot, idx) in &plan {
+                let (l, e) = (idx as usize / self.n_experts, idx as usize % self.n_experts);
+                tier.resident[slot] = Some((l, e, u64::MAX));
+            }
+            let (tx, rx) = channel();
+            let (container, stop, ne) = (Arc::clone(&self.container), Arc::clone(&tier.stop), self.n_experts);
+            let loader = thread::Builder::new().name("weaver-peer-fill".into()).spawn(move || {
+                let mut buf = AlignedBuf::new(blob);
+                for (slot, idx) in plan {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if container.read_blob(idx, &mut buf).is_err()
+                        || !gpu::peer_copy_in(base + (slot * blob) as u64, &buf.as_slice()[..blob])
+                    {
+                        return;
+                    }
+                    if tx.send((slot, idx as usize / ne, idx as usize % ne)).is_err() {
+                        return;
+                    }
+                }
+            });
+            if let Ok(h) = loader {
+                tier.landed = Some(rx);
+                tier.loader = Some(h);
+            } else {
+                tier.resident.iter_mut().for_each(|r| *r = None);
+            }
+        }
+        self.peer = Some(tier);
+        self
+    }
+
+    pub fn peer_slots(&self) -> usize {
+        self.peer.as_ref().map_or(0, |p| p.resident.len())
+    }
+
+    /// Card 0 is about to refill `slot`, which holds `(layer, expert)`: move the
+    /// expert to the second card instead of dropping it.
+    fn demote_to_peer(&mut self, slot: usize, layer: usize, expert: usize) {
+        let src = self.dev_base(slot);
+        let tick = self.tick;
+        let Some(p) = self.peer.as_mut() else { return };
+        p.drain();
+        if p.find(layer, expert).is_some() {
+            return;
+        }
+        let ps = p.claim(layer, expert, tick);
+        if ps == usize::MAX {
+            return;
+        }
+        if gpu::peer_from_main(p.addr(ps), src, p.blob) {
+            self.peer_moves += 1;
+        } else {
+            // The copy failed: the slot must not claim an expert it lacks.
+            p.resident[ps] = None;
+            p.index.remove(&(layer, expert));
+        }
     }
 
     /// Switch the RAM tier between inclusive (false) and exclusive (true).
@@ -1552,6 +1757,9 @@ impl Q4Paged {
             }
             let slot = self.victim();
             let old = self.resident[slot];
+            if let Some((ol, oe, _, _)) = old {
+                self.demote_to_peer(slot, ol, oe);
+            }
             self.reserved[slot] = true;
             self.resident[slot] = Some((layer, e, 0, tick));
             let dst = self.dev_base(slot);
@@ -1904,6 +2112,41 @@ impl Q4Paged {
 }
 
 impl ExpertSource for Q4Paged {
+    fn peer_take(&mut self, layer: usize, experts: &[u32]) -> Vec<(u32, [u64; 6], usize)> {
+        match self.peer.as_mut() {
+            Some(p) => p.drain(),
+            None => return Vec::new(),
+        }
+        let l = self.layout;
+        let mut out = Vec::new();
+        for &e in experts {
+            if self.find(layer, e as usize).is_some() {
+                continue; // on the main card already
+            }
+            self.tick += 1;
+            let tick = self.tick;
+            let Some(p) = self.peer.as_mut() else { break };
+            if let Some(slot) = p.find(layer, e as usize) {
+                p.touch(slot, tick);
+                let b = p.addr(slot);
+                out.push((
+                    e,
+                    [
+                        b + l.gate_q() as u64,
+                        b + l.gate_s() as u64,
+                        b + l.up_q() as u64,
+                        b + l.up_s() as u64,
+                        b + l.down_q() as u64,
+                        b + l.down_s() as u64,
+                    ],
+                    l.group,
+                ));
+            }
+        }
+        self.peer_hits += out.len() as u64;
+        out
+    }
+
     fn hidden(&self) -> usize {
         self.layout.hidden
     }

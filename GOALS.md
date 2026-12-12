@@ -15,7 +15,9 @@ serve that sentence or to prove it isn't lying.
 1. **Architecture-agnostic.** Config-driven only. A new family works with zero
    model-specific code paths. No `if model_name == ...`, ever.
 2. **This box only.** RTX 4060 Laptop 8 GiB, 15 GiB DDR4, Gen4 ×8, Linux. No portability
-   work, no multi-GPU, no other arches.
+   work, no multi-GPU, no other arches. *Lifted 2026-12-10 for `sm_75` and multi-GPU:
+   both are tested on Kaggle's two Tesla T4s (free tier), every number here is still
+   from this box unless it says otherwise.*
 3. **The CPU path always works.** Every feature degrades cleanly on a machine with no
    CUDA. No feature may require the GPU to be *present*, only to be *fast*.
 

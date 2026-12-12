@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/trowel344/weaver/master/install.sh | sh
 #
-# Picks the CUDA build when an NVIDIA GPU (sm_80 or newer) is present and the CPU
+# Picks the CUDA build when an NVIDIA GPU (sm_75 or newer) is present and the CPU
 # build otherwise, checks the download against its SHA-256, and puts `weaver`,
 # `pack_q4` and `loopedtrans_pack` (the packers `weaver pull` / `weaver import`
 # run) in ~/.local/bin. Nothing runs as root and nothing outside that
@@ -49,7 +49,8 @@ fi
 command -v sha256sum >/dev/null 2>&1 || die "needs sha256sum (coreutils)"
 command -v tar >/dev/null 2>&1 || die "needs tar"
 
-# GPU: the kernels need compute capability 8.0 or newer (RTX 30-series and later).
+# GPU: the kernels need compute capability 7.5 or newer (RTX 20-series, GTX 16-series,
+# T4 and later).
 gpu=""
 if [ "$VARIANT" = auto ]; then
     VARIANT=cpu
@@ -59,12 +60,13 @@ if [ "$VARIANT" = auto ]; then
             gpu=${line%,*}
             cap=$(printf '%s' "${line##*,}" | tr -d ' ')
             major=${cap%%.*}
-            case "$major" in
+            minor=${cap#*.}
+            case "$major$minor" in
                 ''|*[!0-9]*) VARIANT=cuda ;;  # an old nvidia-smi without compute_cap: let the engine decide
-                *) if [ "$major" -ge 8 ]; then VARIANT=cuda; fi ;;
+                *) if [ "$major" -gt 7 ] || { [ "$major" -eq 7 ] && [ "$minor" -ge 5 ]; }; then VARIANT=cuda; fi ;;
             esac
             if [ "$VARIANT" = cpu ]; then
-                say "Found $gpu (compute $cap); Weaver's GPU path needs 8.0 or newer, so installing the CPU build."
+                say "Found $gpu (compute $cap); Weaver's GPU path needs 7.5 or newer, so installing the CPU build."
             fi
         elif nvidia-smi >/dev/null 2>&1; then
             VARIANT=cuda

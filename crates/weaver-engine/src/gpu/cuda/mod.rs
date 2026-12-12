@@ -30,7 +30,7 @@ pub use kernels::{
 };
 pub use pf::*;
 pub use kv::{
-    attn_bytes, attn_decode, attn_kernel_ms, kv_append_device, kv_reserve_device, kv_decode_append, kv_decode_append_next, kv_plan,
+    attn_bytes, attn_decode, attn_kernel_ms, fa_fits, kv_append_device, kv_reserve_device, kv_decode_append, kv_decode_append_next, kv_plan,
     kv_plan_tokens, kv_reserve, kv_view, mirror_bytes, set_attn_kernel, DevKvView,
 };
 pub use prefill::{
@@ -72,15 +72,116 @@ pub fn probe() -> super::Probe {
     }
 }
 
+/// Run this thread's CUDA calls on the chosen card. Every helper thread that
+/// touches the GPU calls it first: the current device is per thread.
+pub fn bind_thread() {
+    if init() {
+        unsafe { ffi::wg_bind_thread() }
+    }
+}
+
+// --- a second card as an expert tier (see `wg_peer_moe`) -------------------
+
+/// Open card `dev` as the expert tier beside the main card. `dev` may be the
+/// main card itself (a separate stream and arena: tests the path on one GPU).
+pub fn peer_init(dev: i32) -> bool {
+    init() && unsafe { ffi::wg_peer_init(dev) } == 0
+}
+
+/// Free memory on the peer card, once it is open.
+pub fn peer_free_bytes() -> Option<u64> {
+    let (mut f, mut t) = (0i64, 0i64);
+    (unsafe { ffi::wg_peer_mem_info(&mut f, &mut t) } == 0).then_some(f.max(0) as u64)
+}
+
+pub fn peer_alloc(bytes: usize) -> Option<u64> {
+    let p = unsafe { ffi::wg_peer_alloc(bytes) };
+    (!p.is_null()).then_some(p as u64)
+}
+
+/// Host bytes into peer memory.
+pub fn peer_copy_in(dst: u64, src: &[u8]) -> bool {
+    unsafe { ffi::wg_peer_copy_in(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
+}
+
+/// Main-card memory into peer memory, after the main stream's queued work.
+pub fn peer_from_main(dst: u64, src: u64, bytes: usize) -> bool {
+    unsafe { ffi::wg_peer_from_main(dst as *mut u8, src as *const u8, bytes) == 0 }
+}
+
+/// Queue the experts `tab` (per expert: gate q/s, up q/s, down q/s addresses on
+/// the peer) on the main-card row `x0`, weighted by `w`. Returns at once.
+pub fn peer_moe(x0: u64, tab: &[[u64; 6]], w: &[f32], hidden: usize, inter: usize, group: usize) -> bool {
+    if tab.is_empty() || tab.len() != w.len() || !group.is_power_of_two() {
+        return false;
+    }
+    unsafe {
+        ffi::wg_peer_moe(
+            x0 as *const f32,
+            tab.as_ptr() as *const u64,
+            w.as_ptr(),
+            tab.len() as i32,
+            hidden as i32,
+            inter as i32,
+            group.trailing_zeros() as i32,
+        ) == 0
+    }
+}
+
+/// The main stream waits for the peer's sum and adds it into `acc`.
+pub fn peer_join(acc: u64, hidden: usize) -> bool {
+    unsafe { ffi::wg_peer_join(acc as *mut f32, hidden as i32) == 0 }
+}
+
+/// Whether the card in use has sm_80's tensor-core shapes. False on sm_75
+/// (RTX 20, GTX 16, T4), where the int8 GEMM and the TF32 scan are not run.
+pub fn has_sm80() -> bool {
+    init() && unsafe { ffi::wg_has_sm80() } != 0
+}
+
 /// Device count, 0 when there is no usable GPU.
 pub fn device_count() -> i32 {
     unsafe { wg_count() }
 }
 
+/// Every card the runtime sees. Measuring a card's free memory opens and
+/// closes a context on it, so with one card nothing is measured here.
+pub fn cards() -> Vec<super::Card> {
+    let n = device_count();
+    (0..n)
+        .filter_map(|i| {
+            let mut name = [0 as std::ffi::c_char; 256];
+            let (mut major, mut minor, mut total, mut free) = (0, 0, 0i64, -1i64);
+            let rc = unsafe {
+                ffi::wg_device_info(i, name.as_mut_ptr(), name.len() as i32, &mut major, &mut minor, &mut total, &mut free)
+            };
+            (rc == 0).then(|| super::Card {
+                index: i,
+                name: unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned(),
+                sm: (major, minor),
+                total_bytes: total.max(0) as u64,
+                free_bytes: (free >= 0).then_some(free as u64),
+            })
+        })
+        .collect()
+}
+
 static READY: OnceLock<bool> = OnceLock::new();
+static CHOSEN: OnceLock<i32> = OnceLock::new();
+
+/// The card the engine runs on (see [`super::choose_card`]).
+pub fn chosen_card() -> i32 {
+    *CHOSEN.get_or_init(|| {
+        let wanted = super::wanted_card();
+        if wanted.is_some() || device_count() <= 1 {
+            return wanted.unwrap_or(0);
+        }
+        super::choose_card(&cards(), None)
+    })
+}
 
 pub fn init() -> bool {
-    *READY.get_or_init(|| unsafe { wg_init(0) == 0 })
+    *READY.get_or_init(|| unsafe { wg_init(chosen_card()) == 0 })
 }
 
 pub fn last_error() -> String {

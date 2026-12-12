@@ -130,6 +130,7 @@ MODEL
   --tokenizer DIR    tokenizer.json directory (defaults to the checkpoint)
   --slots N          expert cache slots (packed checkpoints)
   --no-gpu           force the CPU path
+  --device N         use GPU N (default: the one with the most free memory)
   WEAVER_DENSE_Q4=1  put the dense half at 4 bits (on by default for packed
                      checkpoints); reads the cached payload when one exists
   WEAVER_DENSE_PAYLOAD=FILE  same as --dense-payload
@@ -332,6 +333,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--no-think" => o.no_think = true,
             "--no-gpu" => o.no_gpu = true,
+            // Which card, by CUDA's numbering (`weaver doctor` lists them). The
+            // choice is read once, when the GPU first starts: set it here,
+            // before anything has.
+            "--device" => {
+                let d: usize = number(&value(args, i, "--device")?, "--device")?;
+                std::env::set_var("WEAVER_GPU_DEVICE", d.to_string());
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag {other}"));
             }
@@ -920,6 +929,20 @@ impl Session {
                 };
                 let mut paged =
                     Q4Paged::new(cont, layout, c.n_experts, slots, use_gpu).with_ram(ram_slots);
+                // A second card, when there is one: more experts held, and
+                // computed where they sit (`WEAVER_PEER_DEVICE`, `WEAVER_PEER_GIB`).
+                if use_gpu {
+                    if let Some(dev) = gpu::peer_card() {
+                        paged = paged.with_peer(dev);
+                        if paged.peer_slots() > 0 {
+                            note!(
+                                "  experts: + {} slots on GPU {dev} ({:.1} GiB), computed there",
+                                paged.peer_slots(),
+                                (paged.peer_slots() * layout.blob_bytes()) as f64 / (1u64 << 30) as f64
+                            );
+                        }
+                    }
+                }
                 if ram_slots > 0 {
                     note!(
                         "  experts: + {ram_slots} ram slots ({:.1} GiB)",
