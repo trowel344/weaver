@@ -5,7 +5,10 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-14
+
+Qwen4 runs leaner and faster on a 16 GB machine, and `weaver serve` gains a chat page
+and Ollama's API.
 
 ### Added
 
@@ -19,7 +22,6 @@ what actually passes.
 - **Plainer words.** Network failures say what went wrong instead of a curl exit code;
   the out-of-GPU-memory error says what to try; the settings say what each one does
   ("low = predictable, high = creative"); an unknown option points at `weaver help`.
-
 - `WEAVER_RAM_HEADROOM_MIB` sets the headroom the RAM expert tier leaves the rest of
   the machine (default 3072). Lower it only under a memory limit of your own (a cgroup
   or container), where the limit is already the guard.
@@ -30,7 +32,12 @@ what actually passes.
 - The `auto` RAM expert tier takes at most a quarter of the machine's RAM. On a 15 GiB
   laptop it used to take ~5.6 GiB, and a 16k Qwen4 chat then peaked at 8.1 GiB of
   anonymous memory and thrashed the box. An explicit `WEAVER_RAM_GIB` is still the
-  user's ceiling.
+  user's ceiling. Checked: a 16k-token Qwen4 prompt inside an 11 GiB limit now peaks
+  at 6.6 GiB.
+- Long-context Qwen4 can run faster inside a memory limit of its own: with the cache at
+  4.74 GiB and `WEAVER_CPU_PROMOTE=0`, 100k tokens of real text decode at 19.3 tok/s,
+  up from 14.7, with 93.7% of experts served without the drive (was 87.2%). The recipe
+  is in `docs/USAGE.md` ("Qwen4 at long context").
 
 ### Fixed
 

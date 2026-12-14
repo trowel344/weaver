@@ -130,6 +130,39 @@ already holds 81% of the experts; the second card matters most where one card ho
 little of the model and RAM cannot cover the rest. A short chat runs at the same speed
 either way while the fill is still going.
 
+## Qwen4 at long context
+
+Qwen4-35B-A3B runs from either of its GGUF forms: one file, or the split pair
+(`model.gguf` + `model-00002-of-00002.gguf`, the n-gram table) that some quantizations
+ship as. Import either with `weaver import`; the n-gram file is found beside it.
+
+By default the RAM expert cache takes at most a quarter of the machine's RAM, which
+keeps a 16 GB laptop responsive: a 16k-token prompt on the IQ3_XXS split GGUF, inside
+an 11 GiB memory limit, ran with a 3.8 GiB cache and peaked at 6.6 GiB of process memory
+(8.1 GiB before the cap, which thrashed the box).
+
+For the most speed at long context, run weaver inside a memory limit of its own and
+let the cache use what the limit leaves:
+
+```bash
+systemd-run --user --scope -q -p MemoryMax=11G -p MemorySwapMax=2G -- \
+  env WEAVER_RAM_GIB=5 WEAVER_RAM_HEADROOM_MIB=512 WEAVER_CPU_PROMOTE=0 \
+  weaver --model <qwen4 model> --ctx 100352
+```
+
+The limit, not weaver's 3 GiB of headroom, then protects the rest of the machine.
+Measured on this box (RTX 4060 Laptop 8 GiB, 15 GiB RAM) at 100k tokens of real text,
+Q4_K_M with 4-bit experts and 8-bit KV, 128 decode steps (`bench_a2`, the same engine):
+
+| RAM cache / settings | decode tok/s | served without the drive |
+|---|---|---|
+| ~1.9 GiB (the starting point) | 14.68 | 87.2% |
+| 3.0 GiB | 15.87 | 89.4% |
+| 4.27 GiB | 18.64 | 93.2% |
+| 4.74 GiB, `WEAVER_CPU_PROMOTE=0` | **19.31** | **93.7%** |
+
+Quality (mean NLL) stayed in the checkpoint's band throughout.
+
 ## Serving: a chat page, and apps
 
 `weaver serve` starts a local server (`--port`, default 8080; `--host`, default
@@ -285,10 +318,11 @@ Most of these exist because a measurement forced one.
 | `WEAVER_ATTN_GPU=0` | Force the host attention scan, so the two paths stay comparable inside one binary. |
 | `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |
 | `WEAVER_CTX=<n>` | The context length the KV cache is sized for. The width is chosen from it and the memory available. |
-| `WEAVER_KV_WIDTH=f32\|f16\|bf16` | Override the KV cache's width. The automatic choice is right on this box; this is for one that is not. |
+| `WEAVER_KV_WIDTH=f32\|f16\|bf16\|i8` | Override the KV cache's width. The automatic choice is right on this box; this is for one that is not. |
 | `WEAVER_RAM_HEADROOM_MIB=N` | The headroom the RAM tier leaves the rest of the box, in MiB (default 3072). Lower it only when this process already runs under its own memory limit (a cgroup or container): the limit is then the guard and the default headroom is counted twice. Qwen4-35B-A3B, i8 KV, inside an 11 GiB cgroup: at a 100k planned context and a 16k prompt, a 4.5 GiB tier (1 GiB headroom) decoded 24.3 tok/s against 22.6 at 3 GiB; at 100k of real text the 3 GiB tier decoded 15.9 tok/s at 89.4% disk-free. |
 | `WEAVER_RAM_GIB=auto\|N\|0` | Host-RAM tier for experts. `auto` by default for packed checkpoints; `N` caps it at N GiB, `0` turns it off. Exclusive: an expert evicted from VRAM moves into RAM and leaves it when promoted back, so the two tiers hold different experts. Whatever is asked for, it never takes more than available memory minus 3 GiB, and says so when it clamps; `auto` is also capped at a quarter of the machine's RAM (on a 15 GiB laptop that is 3.75 GiB, not the ~5.6 it used to take - which left no room for the desktop and the container's page cache and made a 16k chat thrash); it fills lazily, and if free memory later drops under 3 GiB (a long prefill, other programs) it hands slots back to the OS. On the 35B at 99.6k of real text: 6 GiB took decode 12.5 -> 19.5 tok/s (95% of expert requests served without the drive); with a desktop running, the clamp gave 3.6 GiB and 16.2 tok/s. |
 | `WEAVER_CPU_EXPERTS=0` | With the RAM tier on (the default), the experts it holds are computed on the CPU instead of copied to the card; on by default where the CPU has AVX2+FMA, `=0` turns it off. 35B at 99.6k: 18 -> 24 tok/s; at 8k: 25 -> 41; an agent session through `weaver serve` to 60k tokens: 13.5 -> 17.0 tok/s. Uses `WEAVER_CPU_EXPERT_THREADS` workers (default 6) plus the decode thread. Quality within run-to-run noise. Which experts run on the CPU follows what the RAM tier holds, so with `WEAVER_RAM_GIB=auto` two runs can differ in the last bits; for bit-identical runs under `WEAVER_DETERMINISTIC=1`, give the tier a fixed size (`WEAVER_RAM_GIB=4`) or set this to 0. |
+| `WEAVER_CPU_PROMOTE=0\|1\|2` | What happens to an expert the CPU computed from the RAM tier: `1` (default) also copies it to the card in the background, `0` leaves it in RAM only, `2` copies it on its second CPU-served hit. `0` keeps card slots for experts the drive must supply: Qwen4-35B-A3B at 100k of real text with a 4.74 GiB tier, 18.6 -> 19.3 tok/s. |
 | `WEAVER_RELEASE_HOST=0` | Keep the dense half's host pages. By default a packed checkpoint drops them once the card runs the whole token (nothing reads them again), which is RAM the expert tier gets: about 1 GiB on the 35B. |
 | `WEAVER_FA_SPLIT=0` | Prefill attention with the old four-warp kernel. The default splits each key tile across two warps (4% faster at 96k; logits move by rounding only). `WEAVER_FA_DEQ=0` also restores the old int8 widening (the new one is bit-identical). |
 | `WEAVER_EMBED_MAP=0` | Keep the untied token table as ordinary memory. By default a packed checkpoint writes it once to `embed_bf16.cache` beside the dense half and maps it, so the kernel can reclaim the 0.95 GiB a row-per-token lookup barely touches. A read-only model folder simply skips it. |
