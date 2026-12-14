@@ -47,6 +47,7 @@ mod gguf_tests;
 pub mod gptq;
 pub mod gptq_solve;
 pub mod loopedtrans;
+pub mod memguard;
 pub mod qwen4;
 pub mod kvtier;
 // The device decode's helpers are reached only through CUDA paths; a CPU

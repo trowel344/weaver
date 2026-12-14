@@ -21,6 +21,7 @@ fn default_on(name: &str) {
 }
 
 fn main() {
+    weaver_engine::memguard::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         eprintln!("usage: bench_dense <model dir> <ids file> <n> [logits out]");

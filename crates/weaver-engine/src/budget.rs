@@ -345,7 +345,7 @@ pub fn auto_ram_cap() -> u64 {
 }
 
 /// `/proc/meminfo`'s `MemTotal`, in bytes.
-fn mem_total_bytes() -> Option<u64> {
+pub fn mem_total_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;

@@ -94,6 +94,7 @@ impl Terminal {
         }
 
         present::invalidate();
+        crate::memguard::FULLSCREEN.store(true, std::sync::atomic::Ordering::SeqCst);
         print!("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
         // A terminal window is rarely a whole number of cells, and the pixels
         // left over at the right and bottom show the terminal's own background
@@ -159,6 +160,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         present::invalidate();
+        crate::memguard::FULLSCREEN.store(false, std::sync::atomic::Ordering::SeqCst);
         print!("\x1b]111\x1b\\\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
         if let Some(mut log) = self.log.take() {

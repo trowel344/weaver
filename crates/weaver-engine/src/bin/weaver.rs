@@ -49,6 +49,15 @@ fn main() {
         println!("weaver {} (build {})", env!("CARGO_PKG_VERSION"), env!("WEAVER_BUILD"));
         return;
     }
+    // Everything below may load a model. The guard stops weaver with a message
+    // before it runs the machine out of memory, instead of the kernel freezing
+    // the desktop and then killing it (`weaver_engine::memguard`).
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("models" | "list" | "ls" | "doctor" | "help" | "update" | "upgrade")
+    ) {
+        weaver_engine::memguard::start();
+    }
     let res = match args.first().map(|s| s.as_str()) {
         // Bare `weaver` is the chat loop; its options can follow directly.
         None => weaver_engine::chat::run(Vec::new()),

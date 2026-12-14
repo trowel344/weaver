@@ -5,6 +5,23 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
+## [0.9.2] — 2026-12-14
+
+### Added
+
+- **A memory guard.** Weaver checks free memory ten times a second (the machine's, or
+  its container's limit) and, when it falls under a floor (4% of RAM, at least 512 MiB)
+  while weaver holds at least 1 GB, stops with a message that says what to try, instead
+  of the system swapping until the desktop freezes and the kernel kills it. Weaver also
+  raises its own `oom_score_adj`, so if the kernel has to kill something it takes weaver
+  and not the desktop. The journal on the development laptop held ~45 such kills between
+  2026-11-22 and today, each at 6-12.6 GB and each from a different sizing bug; the guard
+  catches the next one whatever its cause. Checked: with Qwen4-35B-A3B answering and
+  another program filling memory, weaver stopped with the message and nothing was killed;
+  a 16k-token Qwen4 prompt and normal `weaver serve` chats ran untouched (free memory
+  never under 5.5 GB). `WEAVER_MEM_GUARD=0` turns it off, `WEAVER_MEM_FLOOR_MIB` sets
+  the floor.
+
 ## [0.9.1] — 2026-12-14
 
 ### Fixed

@@ -233,6 +233,7 @@ fn native_bench(dense: &std::path::Path, prompt: usize, decode: usize) {
 }
 
 fn main() {
+    weaver_engine::memguard::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dense = PathBuf::from(args.first().cloned().unwrap_or_else(|| {
         eprintln!("usage: bench_a2 <dense dir> <container> [cache_gib|auto] [prompt] [decode]");

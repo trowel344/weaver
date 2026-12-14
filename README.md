@@ -59,7 +59,8 @@ weaver doctor                            # GPU, driver, memory, disks: what will
 ```
 
 Long context: `--ctx 32768`. Spare RAM is used as an expert cache, always leaving 3 GiB
-free; `WEAVER_RAM_GIB=0` turns that off.
+free; `WEAVER_RAM_GIB=0` turns that off. If the computer still runs low on memory, weaver
+stops itself with a message rather than letting the system freeze.
 [All commands and settings](docs/USAGE.md)
 
 ## Requirements
