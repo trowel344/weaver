@@ -435,6 +435,28 @@ fn a_dense_directory_beside_an_expert_container_is_listed_as_packed() {
 }
 
 #[test]
+fn an_imported_model_with_a_packed_form_is_listed_packed() {
+    // `weaver import` of a mixture of experts: the source config at the top,
+    // the packed form in `dense/` + `experts.q4`. Listed as a plain checkpoint,
+    // the picker and `weaver serve` read the whole GGUF into RAM.
+    let root = scratch("imported");
+    checkpoint(&root.join("qwen4"));
+    checkpoint(&root.join("qwen4/dense"));
+    fs::write(root.join("qwen4/experts.q4"), b"").expect("experts.q4");
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    scan_root(&root, 4, &mut out, &mut seen);
+
+    assert_eq!(out.len(), 1, "listed once");
+    assert_eq!(out[0].name, "qwen4");
+    let (dense, experts) = out[0].packed.as_ref().expect("listed packed");
+    assert!(dense.ends_with("qwen4/dense"));
+    assert!(experts.ends_with("qwen4/experts.q4"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn ollama_models_are_listed_until_they_are_imported() {
     let root = std::env::temp_dir().join(format!("weaver-ollama-list-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);

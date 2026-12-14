@@ -216,6 +216,17 @@ pub(crate) fn push_checkpoint(
     if !hf_snapshot_is_current(dir) {
         return true;
     }
+    // An imported mixture of experts keeps its source config at the top and its
+    // packed form in `dense/` beside `experts.q4`. Load the packed form, as
+    // `--model` does (`locate::resolve`): listed as a plain checkpoint, the
+    // picker and `weaver serve` read the whole GGUF into RAM, and Qwen4-35B-A3B
+    // grew past 11 GB of anonymous memory and was OOM-killed.
+    let inner = dir.join("dense");
+    let beside = dir.join("experts.q4");
+    if inner.join("config.json").is_file() && beside.is_file() {
+        push_packed(out, seen, inner, beside);
+        return true;
+    }
     let packed = dir
         .file_name()
         .and_then(|s| s.to_str())

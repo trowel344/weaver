@@ -5,6 +5,19 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
+## [0.9.1] — 2026-12-14
+
+### Fixed
+
+- **Qwen4 no longer runs the machine out of memory from the model picker or
+  `weaver serve`.** An imported model keeps its source config beside its packed form
+  (`dense/` + `experts.q4`), and the list both of them use took it for an unpacked
+  checkpoint, so choosing Qwen4-35B-A3B read the whole GGUF into RAM: past 11 GB in under
+  a minute, then killed by the system. They now load the packed form, as `--model`
+  always did. Checked through `weaver serve` inside an 11 GiB limit: both Qwen4
+  checkpoints answer, peaking at 6.4-7.4 GiB. The Q4_K_M import, missing from the list
+  before, is listed again.
+
 ## [0.9.0] — 2026-12-14
 
 Qwen4 runs leaner and faster on a 16 GB machine, and `weaver serve` gains a chat page
