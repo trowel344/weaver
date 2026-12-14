@@ -209,6 +209,20 @@ fn native_bench(dense: &std::path::Path, prompt: usize, decode: usize) {
     println!("A2TTFT ms={ttft:.0} prompt={prompt}");
     let (rb, rh, rs) = experts.ram_stats();
     println!("A2RAM bytes_mib={:.0} hits={rh} saved={rs}", rb as f64 / MIB);
+    let (cap, filled, min_avail) = experts.ram_detail();
+    let st = experts.stats();
+    println!(
+        "A2IO misses={} mb={:.1} mb_per_tok={:.1} wait_ms_per_tok={:.1} ram_hit_rate={:.4} cache_hit_rate={:.4} ram_cap_mib={:.0} filled={} min_avail_mib={:.0}",
+        st.misses,
+        st.bytes_read as f64 / MIB,
+        st.bytes_read as f64 / MIB / n,
+        st.wait_ns as f64 / 1e6 / n,
+        if st.accesses() > 0 { st.ram_hits as f64 / st.accesses() as f64 } else { 0.0 },
+        st.cache_hit_rate(),
+        cap as f64 / MIB,
+        filled,
+        min_avail as f64 / MIB
+    );
     println!(
         "A2RESULT decode_tok_s={:.2} decode_ms={:.0} steps={decode} native_hit_rate={:.4} vram_used_mib={:.0}",
         decode as f64 / secs,

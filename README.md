@@ -49,7 +49,7 @@ weaver qwen 4b                           # start a model by any part of its name
 weaver models                            # the models you have
 weaver update                            # update weaver (--check only looks)
 weaver --prompt "Why is the sky blue?"   # one answer, then exit
-weaver serve --port 8080                 # OpenAI-compatible API at /v1/chat/completions
+weaver serve                             # chat in your browser at localhost:8080, plus OpenAI and Ollama APIs
 weaver pull <org/name>                   # download (and pack) a model
 weaver pull <org/name>-GGUF:Q4_K_M       # or one file of a GGUF repo
 weaver import model.gguf                 # use a GGUF you already have

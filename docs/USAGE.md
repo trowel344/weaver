@@ -130,6 +130,26 @@ already holds 81% of the experts; the second card matters most where one card ho
 little of the model and RAM cannot cover the rest. A short chat runs at the same speed
 either way while the fill is still going.
 
+## Serving: a chat page, and apps
+
+`weaver serve` starts a local server (`--port`, default 8080; `--host`, default
+127.0.0.1, so only this computer can reach it). Nothing it is sent leaves the machine.
+
+- **In a browser:** open `http://127.0.0.1:8080/` for a chat page: pick a model, ask,
+  watch the answer stream in, stop it, copy code. Conversations stay in the browser.
+- **OpenAI's API** at `/v1/chat/completions` and `/v1/models`, streaming and tool calls
+  included, for coding agents and anything built on OpenAI's client libraries.
+- **Ollama's API** at `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`
+  and `/api/version`, so apps written for Ollama (Open WebUI, Continue, notes and editor
+  plugins) work when pointed at weaver. Most of them assume Ollama's port:
+  `weaver serve --port 11434`, or set the app's Ollama address to weaver's. Weaver manages
+  its own models, so pulling, deleting and embeddings through that API are not offered
+  (`weaver pull` and `weaver models` do the first two).
+
+One model is loaded at a time, the one the first request asks for; later requests for
+another are answered by it unless the server runs with `WEAVER_SERVE_SWITCH=1`, which
+swaps models per request (slow: each swap loads a model).
+
 ## Building from source
 
 ```bash
@@ -266,7 +286,8 @@ Most of these exist because a measurement forced one.
 | `WEAVER_KV_TIER=<dir>` | Enable the tiered KV cache (RAM -> VRAM -> SSD) for long conversations. |
 | `WEAVER_CTX=<n>` | The context length the KV cache is sized for. The width is chosen from it and the memory available. |
 | `WEAVER_KV_WIDTH=f32\|f16\|bf16` | Override the KV cache's width. The automatic choice is right on this box; this is for one that is not. |
-| `WEAVER_RAM_GIB=auto\|N\|0` | Host-RAM tier for experts. `auto` by default for packed checkpoints; `N` caps it at N GiB, `0` turns it off. Exclusive: an expert evicted from VRAM moves into RAM and leaves it when promoted back, so the two tiers hold different experts. Whatever is asked for, it never takes more than available memory minus 3 GiB, and says so when it clamps; it fills lazily, and if free memory later drops under 3 GiB (a long prefill, other programs) it hands slots back to the OS. On the 35B at 99.6k of real text: 6 GiB took decode 12.5 -> 19.5 tok/s (95% of expert requests served without the drive); with a desktop running, the clamp gave 3.6 GiB and 16.2 tok/s. |
+| `WEAVER_RAM_HEADROOM_MIB=N` | The headroom the RAM tier leaves the rest of the box, in MiB (default 3072). Lower it only when this process already runs under its own memory limit (a cgroup or container): the limit is then the guard and the default headroom is counted twice. Qwen4-35B-A3B, i8 KV, inside an 11 GiB cgroup: at a 100k planned context and a 16k prompt, a 4.5 GiB tier (1 GiB headroom) decoded 24.3 tok/s against 22.6 at 3 GiB; at 100k of real text the 3 GiB tier decoded 15.9 tok/s at 89.4% disk-free. |
+| `WEAVER_RAM_GIB=auto\|N\|0` | Host-RAM tier for experts. `auto` by default for packed checkpoints; `N` caps it at N GiB, `0` turns it off. Exclusive: an expert evicted from VRAM moves into RAM and leaves it when promoted back, so the two tiers hold different experts. Whatever is asked for, it never takes more than available memory minus 3 GiB, and says so when it clamps; `auto` is also capped at a quarter of the machine's RAM (on a 15 GiB laptop that is 3.75 GiB, not the ~5.6 it used to take - which left no room for the desktop and the container's page cache and made a 16k chat thrash); it fills lazily, and if free memory later drops under 3 GiB (a long prefill, other programs) it hands slots back to the OS. On the 35B at 99.6k of real text: 6 GiB took decode 12.5 -> 19.5 tok/s (95% of expert requests served without the drive); with a desktop running, the clamp gave 3.6 GiB and 16.2 tok/s. |
 | `WEAVER_CPU_EXPERTS=0` | With the RAM tier on (the default), the experts it holds are computed on the CPU instead of copied to the card; on by default where the CPU has AVX2+FMA, `=0` turns it off. 35B at 99.6k: 18 -> 24 tok/s; at 8k: 25 -> 41; an agent session through `weaver serve` to 60k tokens: 13.5 -> 17.0 tok/s. Uses `WEAVER_CPU_EXPERT_THREADS` workers (default 6) plus the decode thread. Quality within run-to-run noise. Which experts run on the CPU follows what the RAM tier holds, so with `WEAVER_RAM_GIB=auto` two runs can differ in the last bits; for bit-identical runs under `WEAVER_DETERMINISTIC=1`, give the tier a fixed size (`WEAVER_RAM_GIB=4`) or set this to 0. |
 | `WEAVER_RELEASE_HOST=0` | Keep the dense half's host pages. By default a packed checkpoint drops them once the card runs the whole token (nothing reads them again), which is RAM the expert tier gets: about 1 GiB on the 35B. |
 | `WEAVER_FA_SPLIT=0` | Prefill attention with the old four-warp kernel. The default splits each key tile across two warps (4% faster at 96k; logits move by rounding only). `WEAVER_FA_DEQ=0` also restores the old int8 widening (the new one is bit-identical). |

@@ -342,7 +342,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 i += 1;
             }
             other if other.starts_with('-') => {
-                return Err(format!("unknown flag {other}"));
+                return Err(format!("unknown option {other}; `weaver help` lists them"));
             }
             other => positional.push(other.to_string()),
         }
@@ -881,10 +881,11 @@ impl Session {
                 if use_gpu && opts.slots.is_none() && slots < min_slots {
                     let free = gpu::mem_info().map_or(0, |m| m.0) as f64 / (1u64 << 30) as f64;
                     return Err(format!(
-                        "not enough free VRAM for the expert cache: {slots} slots, at least {min_slots} \
-                         needed ({free:.2} GiB free after the dense half). Another program may be \
-                         using the card (nvidia-smi shows it); close it, or use --ctx to plan a \
-                         shorter context."
+                        "the GPU has too little free memory left for this model: {free:.2} GB after \
+                         its core weights, room for {slots} of the {min_slots} expert slots it needs. \
+                         Another program may be using the GPU (`nvidia-smi` lists them): close it and \
+                         try again, plan a shorter conversation with --ctx 4096, or run on the CPU \
+                         with --no-gpu."
                     ));
                 }
                 let cont = Container::open(container, layout.blob_bytes())

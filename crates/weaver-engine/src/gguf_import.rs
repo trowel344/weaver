@@ -78,8 +78,11 @@ pub fn import(gguf: &Path, out_dir: &Path) -> Result<ImportReport, String> {
     }
     let needs_ngram = arch == "qwen4exp" && g.tensor("per_layer_token_embd.weight").is_none();
     let companion = if needs_ngram {
-        let dir = src.parent().unwrap_or_else(|| Path::new("."));
-        match crate::qwen4::ngram_file(dir, &src, &g)? {
+        // Keep the caller's directory and filename here. `src` is canonicalized
+        // above, and a cache symlink points at a hash-named blob whose directory
+        // does not contain Qwen4's adjacent split n-gram GGUF.
+        let dir = gguf.parent().unwrap_or_else(|| Path::new("."));
+        match crate::qwen4::ngram_file(dir, gguf, &g)? {
             Some(p) => Some(fs::canonicalize(&p).unwrap_or(p)),
             None => return Err(crate::qwen4::ngram_missing(dir, &src, &g)),
         }
@@ -278,7 +281,12 @@ fn config_json(g: &Gguf, arch: &str) -> Result<String, String> {
         "qwen35" => ("qwen3_5", "Qwen3_5ForConditionalGeneration", true),
         "qwen35moe" => ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration", true),
         "qwen4exp" => ("qwen4_exp", "Qwen4ExpForConditionalGeneration", false),
-        a => return Err(format!("gguf architecture `{a}` is not supported")),
+        a => {
+            return Err(format!(
+                "this GGUF holds a `{a}` model, which weaver cannot run yet. It runs the Llama, Qwen 2, \
+                 Qwen 3, Qwen 3.5 and Qwen 4 families, dense and mixture-of-experts."
+            ))
+        }
     };
 
     let mut t = Obj::default();

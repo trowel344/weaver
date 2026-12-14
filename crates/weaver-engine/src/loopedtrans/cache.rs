@@ -259,7 +259,12 @@ impl RamTiers {
             return;
         }
         let avail = mem_available().unwrap_or(0) as u64;
-        let room = (avail.saturating_sub(crate::budget::RAM_TIER_HEADROOM) as usize).min(wanted);
+        let mut room = avail.saturating_sub(crate::budget::ram_tier_headroom()) as usize;
+        if wanted == usize::MAX {
+            // `auto`: fill what is free, but never more than a quarter of the box.
+            room = room.min(crate::budget::auto_ram_cap() as usize);
+        }
+        let room = room.min(wanted);
         let off: Vec<usize> = pools.iter().map(|p| p.count.saturating_sub(p.slots.len())).collect();
         let total: f64 = pools.iter().zip(&off).map(|(p, &n)| (p.slot_bytes * n) as f64).sum();
         if total == 0.0 {
@@ -359,7 +364,7 @@ impl RamTier {
     /// tier state, so the background fill can build one off the cache's lock.
     fn make_chunk(bytes: usize) -> Option<(weaver_pager::align::AlignedBuf, u64)> {
         let avail = mem_available()? as u64;
-        if avail < crate::budget::RAM_TIER_HEADROOM + bytes as u64 + REGROW_MARGIN {
+        if avail < crate::budget::ram_tier_headroom() + bytes as u64 + REGROW_MARGIN {
             return None;
         }
         let mut buf = weaver_pager::align::AlignedBuf::lazy(bytes);
@@ -402,8 +407,9 @@ impl RamTier {
         if let Some(avail) = mem_available() {
             let avail = avail as u64;
             self.min_avail = self.min_avail.min(avail);
-            if avail < crate::budget::RAM_TIER_HEADROOM {
-                let mut deficit = (crate::budget::RAM_TIER_HEADROOM - avail) as usize + (128 << 20);
+            let head = crate::budget::ram_tier_headroom();
+            if avail < head {
+                let mut deficit = (head - avail) as usize + (128 << 20);
                 while deficit > 0 && !self.chunks.is_empty() {
                     let c = self.chunks.len() - 1;
                     let first = c * self.per_chunk;

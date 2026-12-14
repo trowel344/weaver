@@ -1099,8 +1099,8 @@ impl Setup {
     /// [`SHEET_ROWS`] numbers them.
     pub(crate) fn sheet_rows(&self) -> Vec<(&'static str, Vec<(&'static str, String, String)>)> {
         let ctx_note = match self.models.get(self.model_sel).and_then(|m| m.info.as_ref().ok()).and_then(|i| i.max_ctx) {
-            Some(max) => format!("this model takes up to {}", ctx_label(max)),
-            None => "tokens kept in memory".to_string(),
+            Some(max) => format!("it can remember up to {}", ctx_label(max)),
+            None => "how much of the chat it remembers".to_string(),
         };
         let toggle = |on: bool| if on { "◂ on ▸".to_string() } else { "◂ off ▸".to_string() };
         let device = match (self.device, self.cuda) {
@@ -1118,20 +1118,20 @@ impl Setup {
         };
         vec![
             ("REPLIES", vec![
-                ("Thinking", "reason before answering".into(), toggle(!self.opts.no_think)),
-                ("Temperature", "low stays literal, high varies".into(), format!("◂ {:.2} ▸", self.opts.temperature)),
-                ("Top-p", "how much of the tail to sample".into(), format!("◂ {:.2} ▸", self.opts.top_p)),
-                ("Reply limit", "tokens per reply, thinking included".into(), format!("◂ {} ▸", with_commas(self.opts.max_new))),
+                ("Thinking", "think it through before answering".into(), toggle(!self.opts.no_think)),
+                ("Temperature", "low = predictable, high = creative".into(), format!("◂ {:.2} ▸", self.opts.temperature)),
+                ("Top-p", "lower = safer word choices".into(), format!("◂ {:.2} ▸", self.opts.top_p)),
+                ("Reply limit", "longest reply, in tokens (~¾ word)".into(), format!("◂ {} ▸", with_commas(self.opts.max_new))),
                 ("System prompt", "↵ to edit".into(), system),
             ]),
             ("MEMORY", vec![
                 ("Context", ctx_note, format!("◂ {} ▸", ctx_label(self.opts.ctx))),
-                ("RAM cache", "spare RAM for experts, 3 GB kept free".into(), ram),
-                ("CPU experts", "compute RAM-held experts on the CPU".into(), toggle(self.cpu_experts)),
+                ("RAM cache", "use spare RAM to run faster".into(), ram),
+                ("CPU experts", "let the CPU help with what's in RAM".into(), toggle(self.cpu_experts)),
             ]),
             ("RUN", vec![
-                ("Device", "where the model runs".into(), device.to_string()),
-                ("Seed", "fixed repeats replies; ↵ sets it".into(), if self.seed_fixed { self.opts.seed.to_string() } else { "random".into() }),
+                ("Device", "GPU is fast, CPU works anywhere".into(), device.to_string()),
+                ("Seed", "same seed, same reply; ↵ sets it".into(), if self.seed_fixed { self.opts.seed.to_string() } else { "random".into() }),
             ]),
         ]
     }

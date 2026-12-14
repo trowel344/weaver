@@ -5,6 +5,40 @@ versioning; this is pre-1.0 software, so the engine interface and the on-disk
 formats may still change between minor releases. `GOALS.md` is the authority on
 what actually passes.
 
+## [Unreleased]
+
+### Added
+
+- **A chat page in the browser.** `weaver serve` shows one at its address
+  (`http://127.0.0.1:8080/`): pick a model, ask, watch the answer stream in, stop it,
+  copy code, and see the speed in words a second. Monochrome, one self-contained page,
+  nothing fetched from the internet.
+- **Ollama's API.** `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps` and
+  `/api/version`, streaming and tool calls included, so apps written for Ollama work when
+  pointed at weaver (`weaver serve --port 11434` takes Ollama's port).
+- **Plainer words.** Network failures say what went wrong instead of a curl exit code;
+  the out-of-GPU-memory error says what to try; the settings say what each one does
+  ("low = predictable, high = creative"); an unknown option points at `weaver help`.
+
+- `WEAVER_RAM_HEADROOM_MIB` sets the headroom the RAM expert tier leaves the rest of
+  the machine (default 3072). Lower it only under a memory limit of your own (a cgroup
+  or container), where the limit is already the guard.
+
+### Changed
+
+- `GET /` on `weaver serve` is the chat page; the health check stays at `/health`.
+- The `auto` RAM expert tier takes at most a quarter of the machine's RAM. On a 15 GiB
+  laptop it used to take ~5.6 GiB, and a 16k Qwen4 chat then peaked at 8.1 GiB of
+  anonymous memory and thrashed the box. An explicit `WEAVER_RAM_GIB` is still the
+  user's ceiling.
+
+### Fixed
+
+- Qwen4 GGUFs split into a model file and an n-gram table file
+  (`-00001-of-00002`) load instead of being refused as an unsupported split GGUF, and
+  the n-gram file is found beside the path given even when that path is a symlink into a
+  download cache.
+
 ## [0.8.0] — 2026-12-11
 
 ### Added

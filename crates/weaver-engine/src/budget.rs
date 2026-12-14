@@ -284,6 +284,25 @@ fn cgroup_room(dir: &std::path::Path) -> Option<(u64, u64)> {
 /// Headroom the host-RAM expert tier always leaves to everything else.
 pub const RAM_TIER_HEADROOM: u64 = 3 << 30;
 
+/// [`RAM_TIER_HEADROOM`], or `WEAVER_RAM_HEADROOM_MIB` when set.
+///
+/// The 3 GiB default protects a shared desktop from the tier. When this
+/// process already runs under its own memory limit (a cgroup), that limit is
+/// the protection and the headroom is counted twice, so the override is how a
+/// caller says "the cap is the guard, spend the rest on experts".
+pub fn ram_tier_headroom() -> u64 {
+    ram_tier_headroom_from(std::env::var("WEAVER_RAM_HEADROOM_MIB").ok().as_deref())
+}
+
+/// [`ram_tier_headroom`] on an explicit value: unset or unparseable keeps the
+/// 3 GiB default, so a typo can never turn the guard into zero.
+fn ram_tier_headroom_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|m| m << 20)
+        .unwrap_or(RAM_TIER_HEADROOM)
+}
+
 /// Bytes for the host-RAM expert tier from a `WEAVER_RAM_GIB` value (`auto` or
 /// GiB), never more than `available - RAM_TIER_HEADROOM`.
 ///
@@ -305,12 +324,50 @@ pub fn pending_host_bytes(cfg: &ArchConfig, ctx: usize, width: CacheWidth, resid
     KvGeometry::of(cfg).total_bytes(ctx, width).saturating_sub(resident_cache)
 }
 
+/// The largest `auto` host-RAM tier, as a share of the machine's RAM: a
+/// quarter. A tier is *spare* memory, and the model's own host state, the
+/// container's page cache, the desktop and the allocator all have a claim on
+/// the rest. Taking everything above the 3 GiB headroom read as ~5.6 GiB on a
+/// 15 GiB laptop, and a 16k Qwen4 chat then peaked at 8.1 GiB of anonymous
+/// memory -- most of the box, and the machine thrashed. An explicit
+/// `WEAVER_RAM_GIB` is still the user's ceiling, clamped only by what is free.
+const AUTO_RAM_TIER_FRACTION: u64 = 4;
+
+/// [`auto_ram_cap`] for a machine of `total` bytes (the pure form, for tests).
+fn auto_ram_cap_from(total: u64) -> u64 {
+    total / AUTO_RAM_TIER_FRACTION
+}
+
+/// The `auto` tier's ceiling from this machine's total RAM, or `u64::MAX` when
+/// `/proc/meminfo` cannot be read (the availability clamp still applies).
+pub fn auto_ram_cap() -> u64 {
+    mem_total_bytes().map(auto_ram_cap_from).unwrap_or(u64::MAX)
+}
+
+/// `/proc/meminfo`'s `MemTotal`, in bytes.
+fn mem_total_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
 /// [`ram_tier_bytes`] with `pending` bytes of known future host allocation taken
 /// off what is available first.
 pub fn ram_tier_bytes_after(value: &str, available: u64, pending: u64) -> (u64, u64) {
-    let ceiling = available.saturating_sub(pending).saturating_sub(RAM_TIER_HEADROOM);
-    let requested = if value == "auto" || value.is_empty() {
-        ceiling
+    ram_tier_bytes_capped(value, available, pending, auto_ram_cap())
+}
+
+/// [`ram_tier_bytes_after`] with the `auto` share passed in, so a test does not
+/// depend on the machine it runs on.
+fn ram_tier_bytes_capped(value: &str, available: u64, pending: u64, auto_cap: u64) -> (u64, u64) {
+    let auto = value == "auto" || value.is_empty();
+    let mut ceiling = available.saturating_sub(pending).saturating_sub(ram_tier_headroom());
+    let requested = if auto {
+        // `auto` fills what is free, but never more than its share of the box.
+        let asked = ceiling;
+        ceiling = ceiling.min(auto_cap);
+        asked
     } else {
         (value.parse::<f64>().unwrap_or(0.0).max(0.0) * (1u64 << 30) as f64) as u64
     };
@@ -796,6 +853,19 @@ pub fn human_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_ram_headroom_override_is_a_ceiling_not_a_typo_trap() {
+        // Unset or garbage: the 3 GiB default still protects the box.
+        assert_eq!(ram_tier_headroom_from(None), RAM_TIER_HEADROOM);
+        assert_eq!(ram_tier_headroom_from(Some("lots")), RAM_TIER_HEADROOM);
+        assert_eq!(ram_tier_headroom_from(Some("-1")), RAM_TIER_HEADROOM);
+        // A number is MiB, and 0 is allowed on purpose (a caller under its own
+        // memory limit may want the whole remainder).
+        assert_eq!(ram_tier_headroom_from(Some("1024")), 1 << 30);
+        assert_eq!(ram_tier_headroom_from(Some(" 512 ")), 512 << 20);
+        assert_eq!(ram_tier_headroom_from(Some("0")), 0);
+    }
+
+    #[test]
     fn an_explicit_ram_tier_never_eats_the_headroom() {
         let gib = 1u64 << 30;
         // Plenty spare: the request is granted as asked.
@@ -804,16 +874,27 @@ mod tests {
         assert_eq!(ram_tier_bytes("6", 7 * gib), (4 * gib, 6 * gib));
         // Less than the headroom free: nothing.
         assert_eq!(ram_tier_bytes("6", 2 * gib).0, 0);
-        // auto takes the whole ceiling.
-        assert_eq!(ram_tier_bytes("auto", 10 * gib).0, 7 * gib);
+        // auto takes the whole ceiling, when its share of the box allows it.
+        assert_eq!(ram_tier_bytes_capped("auto", 10 * gib, 0, 8 * gib).0, 7 * gib);
         // Garbage and negatives are off, not a panic.
         assert_eq!(ram_tier_bytes("lots", 10 * gib).0, 0);
         // Known future host growth comes off first: 1 GiB of KV still to come
         // leaves a 6 GiB ask whole at 10 GiB available, but 5 at 9.
         assert_eq!(ram_tier_bytes_after("6", 10 * gib, gib).0, 6 * gib);
         assert_eq!(ram_tier_bytes_after("6", 9 * gib, gib), (5 * gib, 6 * gib));
-        assert_eq!(ram_tier_bytes_after("auto", 4 * gib, 2 * gib).0, 0);
+        assert_eq!(ram_tier_bytes_capped("auto", 4 * gib, 2 * gib, 8 * gib).0, 0);
         assert_eq!(ram_tier_bytes("-2", 10 * gib).0, 0);
+    }
+
+    #[test]
+    fn auto_takes_at_most_a_quarter_of_the_machine() {
+        let gib = 1u64 << 30;
+        assert_eq!(auto_ram_cap_from(16 * gib), 4 * gib);
+        assert_eq!(auto_ram_cap_from(15 * gib), 15 * gib / 4);
+        // auto is held to the share even when more is free...
+        assert_eq!(ram_tier_bytes_capped("auto", 10 * gib, 0, 4 * gib).0, 4 * gib);
+        // ...while an explicit request is the user's ceiling, not the share's.
+        assert_eq!(ram_tier_bytes_capped("6", 10 * gib, 0, 4 * gib), (6 * gib, 6 * gib));
     }
 
     use super::*;

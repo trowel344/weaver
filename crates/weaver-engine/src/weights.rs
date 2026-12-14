@@ -295,8 +295,9 @@ impl Shards {
     }
 }
 
-/// The one `*.gguf` in `dir`, if there is one. A split GGUF (`-00001-of-0000N`)
-/// is refused rather than half read.
+/// The GGUF that supplies model tensors. Qwen4 keeps its n-gram table in a
+/// second GGUF, which its own loader reads separately; other split GGUFs are
+/// refused rather than half read.
 fn find_gguf(dir: &Path) -> io::Result<Option<PathBuf>> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
@@ -304,6 +305,9 @@ fn find_gguf(dir: &Path) -> io::Result<Option<PathBuf>> {
         .filter(|p| p.extension().is_some_and(|x| x == "gguf"))
         .collect();
     v.sort();
+    if v.len() > 1 && matches!(crate::qwen4::Config::from_dir(dir), Ok(Some(_))) {
+        return Ok(crate::qwen4::gguf_path(dir));
+    }
     match v.len() {
         0 => Ok(None),
         1 => Ok(v.pop()),

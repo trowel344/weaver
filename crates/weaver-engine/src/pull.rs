@@ -402,7 +402,7 @@ fn fetch(url: &str, token: Option<&str>) -> Result<(u32, String), String> {
         .map_err(|e| format!("run curl: {e}"))?;
     let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
-        return Err(format!("could not reach Hugging Face (curl exit {})", out.status.code().unwrap_or(-1)));
+        return Err(format!("could not reach Hugging Face{}", curl_hint(out.status.code())));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
@@ -431,13 +431,7 @@ fn download(repo: &str, sha: &str, f: &RepoFile, dir: &Path, token: Option<&str>
         .map_err(|e| format!("run curl: {e}"))?
         .status;
     if !status.success() {
-        let hint = match status.code() {
-            Some(22) => " (HTTP error: a gated model needs its license accepted and HF_TOKEN set)",
-            Some(23) => " (could not write: is the disk full?)",
-            Some(6) | Some(7) | Some(28) | Some(56) => " (network problem; run the same command again to resume)",
-            _ => "",
-        };
-        return Err(format!("download of {} failed, curl exit {}{hint}", f.name, status.code().unwrap_or(-1)));
+        return Err(format!("download of {} failed{}", f.name, curl_hint(status.code())));
     }
     let got = part.metadata().map(|m| m.len()).unwrap_or(0);
     if f.size > 0 && got != f.size {
@@ -535,6 +529,23 @@ fn gib(b: u64) -> String {
     } else {
         format!("{:.0} KiB", (b as f64 / 1024.0).max(1.0))
     }
+}
+
+/// What a curl failure means, in words, with what to try. curl's exit codes
+/// are numbers only a manual explains.
+fn curl_hint(code: Option<i32>) -> String {
+    let words = match code {
+        Some(6) => "the server's name could not be looked up: is this computer online?",
+        Some(7) => "the connection was refused: check the internet connection or a proxy",
+        Some(28) => "the connection timed out: a slow or dropped network; run the same command again to resume",
+        Some(56) | Some(18) => "the connection dropped part-way; run the same command again to resume",
+        Some(35) | Some(60) => "a secure connection could not be made: check the computer's clock, or a proxy that inspects traffic",
+        Some(22) => "the server refused it: a gated model needs its licence accepted on huggingface.co and HF_TOKEN set",
+        Some(23) => "the file could not be written: is the disk full?",
+        Some(c) => return format!(" (curl exit {c})"),
+        None => return String::new(),
+    };
+    format!(": {words} (curl exit {})", code.unwrap_or(-1))
 }
 
 #[cfg(test)]

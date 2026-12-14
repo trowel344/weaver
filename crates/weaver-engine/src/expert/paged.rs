@@ -222,7 +222,7 @@ impl RamTier {
         }
         self.since_check = 0;
         let Some(avail) = probe() else { return };
-        let head = crate::budget::RAM_TIER_HEADROOM;
+        let head = crate::budget::ram_tier_headroom();
         if avail < head {
             self.room = false;
             self.room_flag.store(false, std::sync::atomic::Ordering::Relaxed);

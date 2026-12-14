@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>weaver</title>
+<style>
+:root {
+  --bg: #0a0a0c;
+  --raised: #141518;
+  --line: #222328;
+  --text: #e8e9ec;
+  --soft: #a7aab1;
+  --faint: #6c6f76;
+  --sans: "Inter Display", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: radial-gradient(ellipse at 50% -10%, #17181c 0%, var(--bg) 60%) fixed;
+  color: var(--text);
+  font: 300 15.5px/1.6 var(--sans);
+  letter-spacing: -0.005em;
+  display: flex;
+  flex-direction: column;
+}
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 18px;
+  padding: 22px 28px 10px;
+  max-width: 860px;
+  width: 100%;
+  margin: 0 auto;
+}
+header h1 { font: 400 17px var(--sans); margin: 0; letter-spacing: -0.01em; }
+header .meta { color: var(--faint); font-size: 13px; flex: 1; }
+header select, header button {
+  background: transparent;
+  color: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font: 300 13px var(--sans);
+  cursor: pointer;
+}
+header select:hover, header button:hover { color: var(--text); border-color: #34363d; }
+header select option { background: var(--raised); color: var(--text); }
+main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 28px 20px;
+}
+#log { max-width: 860px; margin: 0 auto; }
+.empty { color: var(--faint); text-align: center; margin-top: 22vh; }
+.empty h2 { color: var(--text); font: 300 26px var(--sans); margin: 0 0 8px; letter-spacing: -0.02em; }
+.turn { margin: 22px 0; }
+.turn.user {
+  background: var(--raised);
+  border-radius: 10px;
+  padding: 10px 16px;
+  margin-left: 12%;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+.turn.assistant p { margin: 0 0 10px; }
+.turn.assistant h3, .turn.assistant h4, .turn.assistant h5 { font-weight: 400; margin: 14px 0 6px; letter-spacing: -0.01em; }
+.turn.assistant h3 { font-size: 18px; }
+.turn.assistant h4, .turn.assistant h5 { font-size: 16px; color: var(--soft); }
+.turn.assistant ul, .turn.assistant ol { margin: 0 0 10px; padding-left: 22px; }
+.turn.assistant li { margin: 2px 0; }
+.turn.assistant hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+.turn.assistant p:last-child { margin-bottom: 0; }
+.turn .note { color: var(--faint); font-size: 12.5px; margin-top: 6px; }
+.turn.error { color: #d4a3a3; }
+details.reasoning { color: var(--faint); margin-bottom: 10px; font-size: 14px; }
+details.reasoning summary { cursor: pointer; list-style: none; }
+details.reasoning summary::before { content: "▸ "; }
+details.reasoning[open] summary::before { content: "▾ "; }
+details.reasoning div { border-left: 1px solid var(--line); padding: 4px 0 4px 12px; margin-top: 6px; white-space: pre-wrap; }
+code { font: 13.5px var(--mono); background: var(--raised); border-radius: 4px; padding: 1px 5px; }
+pre {
+  position: relative;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 10px 0;
+}
+pre code { background: none; padding: 0; font-size: 13px; line-height: 1.5; }
+pre button {
+  position: absolute; top: 6px; right: 6px;
+  background: var(--bg); color: var(--faint);
+  border: 1px solid var(--line); border-radius: 5px;
+  font: 300 12px var(--sans); padding: 2px 8px; cursor: pointer;
+}
+pre button:hover { color: var(--text); }
+footer { padding: 8px 28px 22px; }
+form {
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 8px 8px 8px 16px;
+}
+textarea {
+  flex: 1;
+  resize: none;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: 300 15.5px/1.5 var(--sans);
+  max-height: 220px;
+  padding: 6px 0;
+}
+textarea::placeholder { color: var(--faint); }
+form button {
+  background: var(--text);
+  color: var(--bg);
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 16px;
+  font: 400 14px var(--sans);
+  cursor: pointer;
+}
+form button.stop { background: transparent; color: var(--soft); border: 1px solid var(--line); }
+.hint { max-width: 860px; margin: 8px auto 0; color: var(--faint); font-size: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>weaver</h1>
+  <span class="meta" id="meta"></span>
+  <select id="model" title="Model"></select>
+  <button id="new" title="Start a new conversation">New chat</button>
+</header>
+<main id="scroll"><div id="log"></div></main>
+<footer>
+  <form id="form">
+    <textarea id="input" rows="1" placeholder="Ask anything" autofocus></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+  <div class="hint">Enter sends · Shift+Enter for a new line · runs entirely on this computer</div>
+</footer>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const log = $("log"), input = $("input"), send = $("send"), scroll = $("scroll");
+const KEY = "weaver-chat";
+let messages = JSON.parse(localStorage.getItem(KEY) || "[]");
+let busy = null; // the AbortController of the answer being written
+
+// ---- a small, safe markdown subset: code blocks, inline code, bold, italic, paragraphs
+function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+function inline(s) {
+  return esc(s)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+}
+function render(md) {
+  const out = [];
+  md.split(/```/).forEach((part, i) => {
+    if (i % 2 === 1) {
+      const body = part.replace(/^[^\n]*\n/, ""); // drop the language tag line
+      out.push("<pre><button type=\"button\">copy</button><code>" + esc(body.replace(/\n$/, "")) + "</code></pre>");
+      return;
+    }
+    // Line by line: headings, bullet and numbered lists, paragraphs.
+    let para = [], list = null;
+    const flushPara = () => {
+      if (para.length) out.push("<p>" + para.map(inline).join("<br>") + "</p>");
+      para = [];
+    };
+    const flushList = () => {
+      if (list) out.push(`<${list.tag}>` + list.items.map((t) => "<li>" + inline(t) + "</li>").join("") + `</${list.tag}>`);
+      list = null;
+    };
+    for (const raw of part.split("\n")) {
+      const line = raw.trim();
+      let m;
+      if (!line) { flushPara(); flushList(); continue; }
+      if ((m = line.match(/^(#{1,4})\s+(.*)$/))) {
+        flushPara(); flushList();
+        out.push(`<h${Math.min(m[1].length + 2, 5)}>` + inline(m[2]) + `</h${Math.min(m[1].length + 2, 5)}>`);
+      } else if ((m = line.match(/^[-*•]\s+(.*)$/)) || (m = line.match(/^\d+[.)]\s+(.*)$/))) {
+        const tag = /^\d/.test(line) ? "ol" : "ul";
+        flushPara();
+        if (!list || list.tag !== tag) { flushList(); list = { tag, items: [] }; }
+        list.items.push(m[1]);
+      } else if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) {
+        flushPara(); flushList();
+        out.push("<hr>");
+      } else {
+        flushList();
+        para.push(line);
+      }
+    }
+    flushPara(); flushList();
+  });
+  return out.join("");
+}
+
+function speedNote(stats) {
+  if (!stats || !stats.eval_count || !stats.eval_duration) return "";
+  const tps = stats.eval_count / (stats.eval_duration / 1e9);
+  // Plain words: a token is about three quarters of a word in English.
+  const wps = tps * 0.75;
+  // People read about four words a second.
+  const feel = wps >= 6 ? "faster than you can read" : wps >= 3 ? "about reading speed" : "slower than reading speed";
+  return `${tps.toFixed(1)} tokens a second · about ${Math.round(wps)} words a second, ${feel}`;
+}
+
+function turnEl(m) {
+  const div = document.createElement("div");
+  div.className = "turn " + m.role;
+  if (m.role === "user") {
+    div.textContent = m.content;
+  } else {
+    let html = "";
+    if (m.thinking) html += `<details class="reasoning"><summary>reasoning</summary><div>${esc(m.thinking)}</div></details>`;
+    html += render(m.content || "");
+    if (m.note) html += `<div class="note">${esc(m.note)}</div>`;
+    div.innerHTML = html;
+  }
+  return div;
+}
+
+function draw() {
+  log.innerHTML = "";
+  if (!messages.length) {
+    log.innerHTML = `<div class="empty"><h2>${esc($("model").value.replace(/:latest$/, "") || "weaver")}</h2>Ask anything. Nothing you type leaves this computer.</div>`;
+    return;
+  }
+  for (const m of messages) log.appendChild(turnEl(m));
+  scroll.scrollTop = scroll.scrollHeight;
+}
+
+log.addEventListener("click", (e) => {
+  if (e.target.tagName === "BUTTON" && e.target.parentElement.tagName === "PRE") {
+    navigator.clipboard.writeText(e.target.nextSibling.textContent);
+    e.target.textContent = "copied";
+    setTimeout(() => (e.target.textContent = "copy"), 1200);
+  }
+});
+
+function save() { localStorage.setItem(KEY, JSON.stringify(messages)); }
+
+function setBusy(on) {
+  send.textContent = on ? "Stop" : "Send";
+  send.className = on ? "stop" : "";
+}
+
+async function ask(text) {
+  messages.push({ role: "user", content: text });
+  const reply = { role: "assistant", content: "", thinking: "" };
+  messages.push(reply);
+  draw();
+  const el = log.lastChild;
+  busy = new AbortController();
+  setBusy(true);
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      signal: busy.signal,
+      body: JSON.stringify({
+        model: $("model").value,
+        stream: true,
+        messages: messages.slice(0, -1).map(({ role, content }) => ({ role, content })),
+      }),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const j = JSON.parse(line);
+        if (j.error) throw new Error(j.error);
+        if (j.message) {
+          reply.content += j.message.content || "";
+          reply.thinking += j.message.thinking || "";
+        }
+        if (j.done) {
+          reply.note = speedNote(j) + (j.done_reason === "length" ? " · stopped at the length limit" : "");
+        }
+        el.replaceWith(turnEl(reply));
+        log.lastChild && (scroll.scrollTop = scroll.scrollHeight);
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") {
+      reply.note = "stopped";
+    } else {
+      reply.role = "error";
+      reply.content = "Something went wrong: " + e.message;
+    }
+  }
+  busy = null;
+  setBusy(false);
+  save();
+  draw();
+  input.focus();
+  checkModel();
+}
+
+// The server keeps the model the first message loaded unless it was started
+// with WEAVER_SERVE_SWITCH=1. Say so when the pick and the answer differ.
+async function checkModel() {
+  try {
+    const ps = await fetch("/api/ps").then((r) => r.json());
+    const loaded = (ps.models[0] || {}).name;
+    const sel = $("model");
+    if (loaded && loaded !== sel.value) {
+      $("meta").textContent = `answered by ${loaded.replace(/:latest$/, "")}: this server keeps one model loaded (restart it with WEAVER_SERVE_SWITCH=1 to switch per message)`;
+      sel.value = loaded;
+    } else {
+      $("meta").textContent = "";
+    }
+  } catch (e) {}
+}
+
+$("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (busy) { busy.abort(); return; }
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  input.style.height = "auto";
+  ask(text);
+});
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("form").requestSubmit(); }
+});
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = input.scrollHeight + "px";
+});
+$("new").addEventListener("click", () => {
+  if (busy) busy.abort();
+  messages = [];
+  save();
+  draw();
+  input.focus();
+});
+
+(async function init() {
+  try {
+    const [tags, ps] = await Promise.all([fetch("/api/tags").then((r) => r.json()), fetch("/api/ps").then((r) => r.json())]);
+    const loaded = (ps.models[0] || {}).name;
+    const sel = $("model");
+    for (const m of tags.models) {
+      const o = document.createElement("option");
+      o.value = m.name;
+      o.textContent = m.name.replace(/:latest$/, "");
+      if (m.name === loaded) o.selected = true;
+      sel.appendChild(o);
+    }
+    $("meta").textContent = loaded ? "" : "the model loads with your first message";
+    sel.addEventListener("change", () => { $("meta").textContent = "loading a different model can take a minute"; draw(); });
+  } catch (e) {
+    $("meta").textContent = "could not reach weaver serve";
+  }
+  draw();
+})();
+</script>
+</body>
+</html>

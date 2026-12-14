@@ -98,7 +98,10 @@ pub(crate) fn run(opts: super::Opts) -> Result<(), String> {
         .map(|a| a.to_string())
         .unwrap_or_else(|_| format!("{host}:{port}"));
 
-    eprintln!("weaver serve · http://{addr}/v1 · {} checkpoints", server.slots.len());
+    eprintln!("weaver serve · {} models", server.slots.len());
+    eprintln!("  chat in your browser:  http://{addr}/");
+    eprintln!("  for apps (OpenAI API): http://{addr}/v1");
+    eprintln!("  for apps (Ollama API): http://{addr}  (most expect Ollama's port: --port 11434)");
     for slot in &server.slots {
         eprintln!("  {:<28} {:>7} tokens", slot.id, slot.ctx);
     }
@@ -174,13 +177,40 @@ fn handle(stream: &mut TcpStream, server: &mut Server, seq: u64) -> io::Result<(
             let body = model_list(server);
             write_json(stream, 200, &body)
         }
-        ("GET", "/health") | ("GET", "/") => write_json(stream, 200, "{\"status\":\"ok\"}"),
+        ("GET", "/health") => write_json(stream, 200, "{\"status\":\"ok\"}"),
+        // A chat page in the browser, for people who never open a terminal.
+        ("GET", "/") | ("GET", "/index.html") => write_html(stream, include_str!("web.html")),
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
-            completions(stream, server, &req.body, seq)
+            completions(stream, server, &req.body, seq, Wire::OpenAi)
+        }
+        // Ollama's API, so apps written for Ollama (Open WebUI, Continue,
+        // editor and notes plugins) work when pointed at weaver.
+        ("POST", "/api/chat") => completions(stream, server, &req.body, seq, Wire::OllamaChat),
+        ("POST", "/api/generate") => completions(stream, server, &req.body, seq, Wire::OllamaGenerate),
+        ("GET", "/api/tags") => write_json(stream, 200, &ollama_tags(server)),
+        ("GET", "/api/ps") => write_json(stream, 200, &ollama_ps(server)),
+        ("GET", "/api/version") => {
+            write_json(stream, 200, &format!("{{\"version\":{}}}", quote(env!("CARGO_PKG_VERSION"))))
+        }
+        ("POST", "/api/show") => ollama_show(stream, server, &req.body),
+        ("POST", "/api/pull") | ("POST", "/api/push") | ("POST", "/api/create") | ("POST", "/api/copy")
+        | ("DELETE", "/api/delete") => write_ollama_error(
+            stream,
+            501,
+            "weaver manages models itself: `weaver pull <org/name>` downloads one, `weaver models` lists them",
+        ),
+        ("POST", "/api/embed") | ("POST", "/api/embeddings") => {
+            write_ollama_error(stream, 501, "weaver does not compute embeddings")
         }
         ("OPTIONS", _) => write_json(stream, 200, "{}"),
-        ("GET", _) | ("POST", _) => {
-            write_error(stream, 404, "no such endpoint; try /v1/chat/completions")
+        // A person who opens the API address (`/v1`, printed for apps) or a
+        // mistyped one in a browser gets the chat page, not a JSON error.
+        ("GET", "/favicon.ico") => write!(stream, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
+        ("GET", p) if !p.starts_with("/api/") && !p.starts_with("/v1/") => {
+            write_html(stream, include_str!("web.html"))
+        }
+        ("GET", _) | ("POST", _) | ("DELETE", _) => {
+            write_error(stream, 404, "no such endpoint; try /v1/chat/completions or /api/chat")
         }
         _ => write_error(stream, 405, "method not allowed"),
     }
@@ -255,6 +285,15 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, String> {
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn write_html(stream: &mut TcpStream, body: &str) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()
 }
 
 fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
@@ -469,6 +508,8 @@ impl Server {
     /// a harness that has the model name slightly wrong still gets an answer
     /// instead of a 404.
     fn pick(&self, want: Option<&str>) -> usize {
+        // Ollama clients add a tag (`name:latest`); the checkpoints have none.
+        let want = want.map(|w| w.strip_suffix(":latest").unwrap_or(w));
         if let Some(w) = want {
             if let Some(i) = self.slots.iter().position(|s| s.id == w) {
                 return i;
@@ -2441,10 +2482,47 @@ fn completions(
     server: &mut Server,
     body: &[u8],
     seq: u64,
+    wire: Wire,
 ) -> io::Result<()> {
-    let req = match parse_request(body) {
+    let parsed = match wire {
+        Wire::OpenAi => parse_request(body),
+        Wire::OllamaChat => parse_ollama(body, false),
+        Wire::OllamaGenerate => parse_ollama(body, true),
+    };
+    let req = match parsed {
         Ok(r) => r,
-        Err(e) => return write_error(stream, 400, &e),
+        Err(e) if wire == Wire::OpenAi => return write_error(stream, 400, &e),
+        Err(e) => return write_ollama_error(stream, 400, &e),
+    };
+    // Ollama's way to load a model ahead of use: a request with nothing to say.
+    if wire != Wire::OpenAi && req.messages.is_empty() {
+        return match server.session(req.model.as_deref()) {
+            Ok(sess) => {
+                let model = ollama_name(&sess.name);
+                let body = if wire == Wire::OllamaChat {
+                    format!(
+                        "{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done_reason\":\"load\",\"done\":true}}",
+                        quote(&model),
+                        quote(&iso_now())
+                    )
+                } else {
+                    format!(
+                        "{{\"model\":{},\"created_at\":{},\"response\":\"\",\"done_reason\":\"load\",\"done\":true}}",
+                        quote(&model),
+                        quote(&iso_now())
+                    )
+                };
+                write_json(stream, 200, &body)
+            }
+            Err(e) => write_ollama_error(stream, 500, &e),
+        };
+    }
+    let fail = |stream: &mut TcpStream, status: u16, e: &str| {
+        if wire == Wire::OpenAi {
+            write_error(stream, status, e)
+        } else {
+            write_ollama_error(stream, status, e)
+        }
     };
 
     // `req.model` decides which checkpoint serves this conversation. Switching
@@ -2455,7 +2533,7 @@ fn completions(
     };
     let sess = match server.session(req.model.as_deref()) {
         Ok(s) => s,
-        Err(e) => return write_error(stream, 500, &e),
+        Err(e) => return fail(stream, 500, &e),
     };
 
     let mut sys_ids: Option<Vec<u32>> = None;
@@ -2500,7 +2578,7 @@ fn completions(
     }
 
     if ids.len() + 1 > sess.max_ctx {
-        return write_error(
+        return fail(
             stream,
             400,
             &format!(
@@ -2525,6 +2603,9 @@ fn completions(
         sys_ids,
     };
     let model_id = sess.name.clone();
+    if wire != Wire::OpenAi {
+        return ollama_reply(stream, sess, &ids, &params, &req, wire);
+    }
 
     if !req.stream {
         let mut content = String::new();
@@ -2540,7 +2621,7 @@ fn completions(
             };
             match generate(sess, &ids, &params, &mut emit, &mut think) {
                 Ok(o) => o,
-                Err(e) => return write_error(stream, 500, &e),
+                Err(e) => return fail(stream, 500, &e),
             }
         };
         log_turn(&outcome);
@@ -2656,6 +2737,328 @@ fn completions(
         }
     }
     sse(stream, "[DONE]");
+    log_turn(&outcome);
+    Ok(())
+}
+
+/// Which API a request came in on, and so how its answer is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    OpenAi,
+    OllamaChat,
+    OllamaGenerate,
+}
+
+/// An Ollama `/api/chat` or `/api/generate` body as a chat request. Ollama
+/// streams unless told not to, puts sampling under `options`, gives tool-call
+/// arguments as objects, and `/api/generate` sends one prompt (plus `system`).
+fn parse_ollama(body: &[u8], generate: bool) -> Result<ChatRequest, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string())?;
+    let root = Json::parse(text).map_err(|e| format!("bad JSON: {e}"))?;
+    let opt = |k: &str| root.get_path(&["options", k]);
+    let mut req = ChatRequest {
+        model: root.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        tools: root.get("tools").cloned(),
+        // -1 and -2 mean "until done" / "fill the context".
+        max_tokens: opt("num_predict").and_then(|v| v.as_f64()).filter(|n| *n > 0.0).map(|n| n as usize),
+        temperature: opt("temperature").and_then(|v| v.as_f64()).map(|v| v as f32),
+        top_p: opt("top_p").and_then(|v| v.as_f64()).map(|v| v as f32),
+        seed: opt("seed").and_then(|v| v.as_u64()),
+        stream: !matches!(root.get("stream"), Some(Json::Bool(false))),
+        ..Default::default()
+    };
+    if let Some(Json::Arr(a)) = opt("stop") {
+        req.stop = a.iter().filter_map(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from).collect();
+    }
+    let msg = |role: &str, content: String| Msg { role: role.to_string(), content, calls: Vec::new(), call_id: None };
+    if generate {
+        if let Some(sys) = root.get("system").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            req.messages.push(msg("system", sys.to_string()));
+        }
+        if let Some(p) = root.get("prompt").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            req.messages.push(msg("user", p.to_string()));
+        }
+        // A system prompt alone has nothing to answer.
+        if req.messages.iter().all(|m| m.role == "system") {
+            req.messages.clear();
+        }
+        return Ok(req);
+    }
+    for m in root.get("messages").and_then(|v| v.as_array()).into_iter().flatten() {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let calls = m
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let f = c.get("function")?;
+                        let name = f.get("name")?.as_str()?.to_string();
+                        let arguments = match f.get("arguments") {
+                            Some(Json::Str(s)) => s.clone(),
+                            Some(v) => dump(v),
+                            None => "{}".into(),
+                        };
+                        Some(Call { id: format!("call_{i}"), name, arguments })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        req.messages.push(Msg {
+            role: role.to_string(),
+            content: m.get("content").map(content_text).unwrap_or_default(),
+            calls,
+            call_id: None,
+        });
+    }
+    Ok(req)
+}
+
+/// The name Ollama clients show and send back: the checkpoint and a tag.
+fn ollama_name(id: &str) -> String {
+    format!("{id}:latest")
+}
+
+/// UTC now as RFC 3339, the timestamp Ollama puts on every reply.
+fn iso_now() -> String {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    iso_time(t.as_secs(), t.subsec_nanos())
+}
+
+fn iso_time(secs: u64, nanos: u32) -> String {
+    // Days to a civil date (Howard Hinnant's algorithm), no dependencies.
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+fn write_ollama_error(stream: &mut TcpStream, status: u16, message: &str) -> io::Result<()> {
+    write_json(stream, status, &format!("{{\"error\":{}}}", quote(message)))
+}
+
+/// Bytes a checkpoint takes on disk, for `/api/tags`.
+fn slot_bytes(s: &Slot) -> u64 {
+    fn walk(p: &std::path::Path) -> u64 {
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(m) if m.is_dir() => std::fs::read_dir(p)
+                .map(|it| it.flatten().map(|e| walk(&e.path())).sum())
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+    [&s.model, &s.dense, &s.experts].iter().filter_map(|p| p.as_deref()).map(walk).sum()
+}
+
+fn ollama_details() -> &'static str {
+    "{\"format\":\"weaver\",\"family\":\"\",\"families\":null,\"parameter_size\":\"\",\"quantization_level\":\"Q4\"}"
+}
+
+fn ollama_model_entry(s: &Slot, extra: &str) -> String {
+    let name = ollama_name(&s.id);
+    format!(
+        "{{\"name\":{},\"model\":{},\"modified_at\":{},\"size\":{},\"digest\":\"\",\"details\":{}{extra}}}",
+        quote(&name),
+        quote(&name),
+        quote(&iso_now()),
+        slot_bytes(s),
+        ollama_details()
+    )
+}
+
+fn ollama_tags(server: &Server) -> String {
+    let items: Vec<String> = server.slots.iter().map(|s| ollama_model_entry(s, "")).collect();
+    format!("{{\"models\":[{}]}}", items.join(","))
+}
+
+fn ollama_ps(server: &Server) -> String {
+    let items: Vec<String> = server
+        .resident
+        .map(|r| &server.slots[r])
+        .into_iter()
+        .map(|s| ollama_model_entry(s, ",\"expires_at\":\"2100-01-01T00:00:00Z\",\"size_vram\":0"))
+        .collect();
+    format!("{{\"models\":[{}]}}", items.join(","))
+}
+
+/// `/api/show`: what clients read from it is the context length and whether
+/// the model takes tools.
+fn ollama_show(stream: &mut TcpStream, server: &mut Server, body: &[u8]) -> io::Result<()> {
+    let want = std::str::from_utf8(body)
+        .ok()
+        .and_then(|t| Json::parse(t).ok())
+        .and_then(|j| j.get("model").or_else(|| j.get("name")).and_then(|v| v.as_str()).map(String::from));
+    let idx = server.pick(want.as_deref());
+    let s = &server.slots[idx];
+    let body = format!(
+        "{{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"\",\"details\":{},\"model_info\":{{\"general.architecture\":\"weaver\",\"weaver.context_length\":{}}},\"capabilities\":[\"completion\",\"tools\"],\"modified_at\":{}}}",
+        ollama_details(),
+        s.ctx,
+        quote(&iso_now())
+    );
+    write_json(stream, 200, &body)
+}
+
+/// The timing and count fields Ollama ends every answer with (nanoseconds).
+fn ollama_stats(o: &Outcome) -> String {
+    let ns = |ms: f64| (ms.max(0.0) * 1e6) as u64;
+    format!(
+        "\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":{},\"eval_count\":{},\"eval_duration\":{}",
+        ns(o.elapsed_ms),
+        o.prompt_tokens,
+        ns(o.prefill_ms),
+        o.completion_tokens,
+        ns(o.elapsed_ms - o.prefill_ms)
+    )
+}
+
+/// Tool calls as Ollama writes them: arguments as an object.
+fn ollama_calls(calls: &[Call]) -> String {
+    let items: Vec<String> = calls
+        .iter()
+        .map(|c| {
+            let args = Json::parse(&c.arguments).map(|j| dump(&j)).unwrap_or_else(|_| quote(&c.arguments));
+            format!("{{\"function\":{{\"name\":{},\"arguments\":{args}}}}}", quote(&c.name))
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// Generate and answer in Ollama's shape: one JSON object, or with `stream`
+/// (Ollama's default) one object per line as text arrives, then a closing
+/// object with `done: true` and the run's numbers.
+fn ollama_reply(
+    stream: &mut TcpStream,
+    sess: &mut Session,
+    ids: &[u32],
+    params: &Params,
+    req: &ChatRequest,
+    wire: Wire,
+) -> io::Result<()> {
+    let model = ollama_name(&sess.name);
+    let chat = wire == Wire::OllamaChat;
+    // The text-bearing part of one line: answer text or reasoning.
+    let piece = |text: &str, thinking: bool| -> String {
+        let (c, t) = if thinking { ("", text) } else { (text, "") };
+        if chat {
+            let think = if t.is_empty() { String::new() } else { format!(",\"thinking\":{}", quote(t)) };
+            format!("\"message\":{{\"role\":\"assistant\",\"content\":{}{think}}}", quote(c))
+        } else {
+            let think = if t.is_empty() { String::new() } else { format!(",\"thinking\":{}", quote(t)) };
+            format!("\"response\":{}{think}", quote(c))
+        }
+    };
+    let head = |stream: &mut TcpStream| -> io::Result<()> {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
+        )?;
+        stream.flush()
+    };
+    let line = |stream: &mut TcpStream, body: &str| -> bool {
+        write!(stream, "{body}\n").is_ok() && stream.flush().is_ok()
+    };
+
+    if !req.stream {
+        let (mut content, mut reasoning) = (String::new(), String::new());
+        let outcome = {
+            let mut emit = |t: &str| {
+                content.push_str(t);
+                true
+            };
+            let mut think = |t: &str| {
+                reasoning.push_str(t);
+                true
+            };
+            match generate(sess, ids, params, &mut emit, &mut think) {
+                Ok(o) => o,
+                Err(e) => return write_ollama_error(stream, 500, &e),
+            }
+        };
+        log_turn(&outcome);
+        let mut text = piece(&content, false);
+        if !reasoning.is_empty() {
+            // Both fields in one object: put the reasoning beside the answer.
+            text = if chat {
+                text.trim_end_matches('}').to_string() + &format!(",\"thinking\":{}}}", quote(&reasoning))
+            } else {
+                text + &format!(",\"thinking\":{}", quote(&reasoning))
+            };
+        }
+        if chat && !outcome.calls.is_empty() {
+            text = text.trim_end_matches('}').to_string() + &format!(",\"tool_calls\":{}}}", ollama_calls(&outcome.calls));
+        }
+        let body = format!(
+            "{{\"model\":{},\"created_at\":{},{text},\"done_reason\":{},\"done\":true,{}}}",
+            quote(&model),
+            quote(&iso_now()),
+            quote(outcome.finish),
+            ollama_stats(&outcome)
+        );
+        return write_json(stream, 200, &body);
+    }
+
+    head(stream)?;
+    let out = std::cell::RefCell::new(stream);
+    let failed = std::cell::Cell::new(false);
+    // Both sinks write to the one socket; the generator calls them one at a
+    // time, so the socket sits behind a RefCell and the failure flag a Cell.
+    let send = |t: &str, thinking: bool| -> bool {
+        let body = format!(
+            "{{\"model\":{},\"created_at\":{},{},\"done\":false}}",
+            quote(&model),
+            quote(&iso_now()),
+            piece(t, thinking)
+        );
+        let ok = line(&mut out.borrow_mut(), &body);
+        if !ok {
+            failed.set(true);
+        }
+        ok
+    };
+    let generated = {
+        let mut answer = |t: &str| send(t, false);
+        let mut think = |t: &str| send(t, true);
+        generate(sess, ids, params, &mut answer, &mut think)
+    };
+    let stream = out.into_inner();
+    let outcome = match generated {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = line(stream, &format!("{{\"error\":{}}}", quote(&e)));
+            return Ok(());
+        }
+    };
+    if failed.get() {
+        return Ok(());
+    }
+    let mut last = piece("", false);
+    if chat && !outcome.calls.is_empty() {
+        last = last.trim_end_matches('}').to_string() + &format!(",\"tool_calls\":{}}}", ollama_calls(&outcome.calls));
+    }
+    let tail = format!(
+        "{{\"model\":{},\"created_at\":{},{last},\"done_reason\":{},\"done\":true,{}}}",
+        quote(&model),
+        quote(&iso_now()),
+        quote(outcome.finish),
+        ollama_stats(&outcome)
+    );
+    line(stream, &tail);
     log_turn(&outcome);
     Ok(())
 }
@@ -2810,6 +3213,59 @@ fn dump(j: &Json) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ollama_chat_body_becomes_a_chat_request() {
+        let body = br#"{"model":"qwen:latest","messages":[
+            {"role":"system","content":"Be brief."},
+            {"role":"user","content":"Weather?"},
+            {"role":"assistant","content":"","tool_calls":[{"function":{"name":"weather","arguments":{"city":"Oslo"}}}]},
+            {"role":"tool","content":"cold"}],
+            "options":{"temperature":0.2,"top_p":0.5,"seed":7,"num_predict":64,"stop":["END",""]},
+            "tools":[{"type":"function","function":{"name":"weather"}}]}"#;
+        let r = parse_ollama(body, false).unwrap();
+        assert_eq!(r.model.as_deref(), Some("qwen:latest"));
+        assert!(r.stream, "Ollama streams unless told not to");
+        assert_eq!((r.temperature, r.top_p, r.seed, r.max_tokens), (Some(0.2), Some(0.5), Some(7), Some(64)));
+        assert_eq!(r.stop, vec!["END".to_string()]);
+        assert_eq!(r.messages.len(), 4);
+        assert_eq!(r.messages[2].calls.len(), 1);
+        assert_eq!(r.messages[2].calls[0].name, "weather");
+        assert_eq!(r.messages[2].calls[0].arguments, r#"{"city":"Oslo"}"#);
+        assert!(r.tools.is_some());
+        // `num_predict: -1` means no limit, and `stream: false` is honoured.
+        let r = parse_ollama(br#"{"messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":-1}}"#, false).unwrap();
+        assert!(!r.stream);
+        assert_eq!(r.max_tokens, None);
+    }
+
+    #[test]
+    fn an_ollama_generate_body_is_a_system_and_a_user_turn() {
+        let r = parse_ollama(br#"{"model":"m","prompt":"Why?","system":"Short."}"#, true).unwrap();
+        let roles: Vec<&str> = r.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user"]);
+        assert_eq!(r.messages[1].content, "Why?");
+        // No prompt: Ollama's "load the model" request, answered without generating.
+        assert!(parse_ollama(br#"{"model":"m"}"#, true).unwrap().messages.is_empty());
+        assert!(parse_ollama(br#"{"model":"m","system":"x"}"#, true).unwrap().messages.is_empty());
+        assert!(parse_ollama(br#"{"model":"m","messages":[]}"#, false).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn ollama_timestamps_are_rfc3339_utc() {
+        assert_eq!(iso_time(0, 0), "1970-01-01T00:00:00.000000000Z");
+        assert_eq!(iso_time(951_782_400, 5), "2000-02-29T00:00:00.000000005Z");
+        assert_eq!(iso_time(1_797_035_445, 123_456_789), "2026-12-12T00:30:45.123456789Z");
+    }
+
+    #[test]
+    fn ollama_tool_calls_carry_arguments_as_objects() {
+        let calls = [Call { id: "call_0".into(), name: "f".into(), arguments: r#"{"a":1}"#.into() }];
+        assert_eq!(ollama_calls(&calls), r#"[{"function":{"name":"f","arguments":{"a":1}}}]"#);
+        // Arguments that are not JSON travel as a string rather than breaking the reply.
+        let bad = [Call { id: "x".into(), name: "f".into(), arguments: "not json".into() }];
+        assert_eq!(ollama_calls(&bad), r#"[{"function":{"name":"f","arguments":"not json"}}]"#);
+    }
 
     fn req(body: &str) -> ChatRequest {
         parse_request(body.as_bytes()).unwrap()
